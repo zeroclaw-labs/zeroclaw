@@ -743,6 +743,9 @@ pub struct AppState {
     /// `RpcContext::config_authority` in the RPC path.
     pub config_authority: zeroclaw_runtime::LiveConfigAuthority,
     pub agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
+    /// Shared ACP finalization gates and exclusive live-session leases for
+    /// every `/acp` WebSocket on this gateway run.
+    pub acp_lifecycle: Arc<zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain>,
     pub model_provider: Arc<dyn ModelProvider>,
     pub model: String,
     /// `None` means "let the provider decide" — required for models
@@ -2751,6 +2754,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         config: config_state,
         config_authority: authority.clone(),
         agent_lifecycle: authority.agent_lifecycle(),
+        acp_lifecycle: Arc::new(
+            zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+        ),
         model_provider,
         model,
         temperature,
@@ -7392,6 +7398,9 @@ mod tests {
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider::default()),
             model: "test-model".into(),
             temperature: None,
@@ -11473,6 +11482,9 @@ path = "{trigger_path}"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider::default()),
             model: "test-model".into(),
             temperature: None,
@@ -11565,6 +11577,9 @@ path = "{trigger_path}"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider::default()),
             model: "test-model".into(),
             temperature: None,
@@ -11965,6 +11980,9 @@ path = "{trigger_path}"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             pairing: Arc::new(guard),
             ..crate::api::tests::test_state(Config::default())
         }
@@ -12320,6 +12338,9 @@ path = "{trigger_path}"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -14865,6 +14886,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -15838,6 +15862,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -15966,6 +15993,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "startup-model".into(),
             temperature: None,
@@ -16073,6 +16103,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16287,6 +16320,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16381,6 +16417,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16480,6 +16519,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16584,6 +16626,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16684,6 +16729,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16790,6 +16838,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -16937,6 +16988,9 @@ data: [DONE]\n\n";
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: provider,
             model: "test-model".into(),
             temperature: None,
@@ -17987,6 +18041,9 @@ backend = "markdown"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -18078,6 +18135,9 @@ backend = "markdown"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -18921,6 +18981,9 @@ backend = "markdown"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,
@@ -19486,6 +19549,9 @@ backend = "markdown"
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider,
             model: "test-model".into(),
             temperature: None,

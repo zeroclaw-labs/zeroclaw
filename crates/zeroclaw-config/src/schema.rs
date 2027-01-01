@@ -26191,9 +26191,9 @@ pub(crate) fn install_data_dir(config_dir: &Path) -> PathBuf {
 /// exists. Group and other access stay closed whatever the process umask.
 /// ACL entries inherited on macOS or NFSv4 are outside the mode bits.
 ///
-/// `Config::load_or_init` and `ConfigOwnershipGuard` create the install data
-/// directory through here, and the guard also creates its `.lifecycle`
-/// subdirectory, so a umask such as `0002` no longer leaves either `0775`.
+/// `Config::load_or_init` and `ConfigOwnershipGuard` create the install
+/// directory and its `data` directory through here. The guard also creates
+/// the `.lifecycle` subdirectory.
 /// Missing parents keep the default mode, and an existing directory is left
 /// as it is: this helper does not change the permissions of a directory it
 /// did not just create.
@@ -28239,8 +28239,12 @@ impl Config {
 
         let config_path = zeroclaw_dir.join("config.toml");
 
-        // The install dir is the only directory `load_or_init` creates
-        // unconditionally. Per-agent workspaces (`agents/<alias>/workspace/`)
+        // Create the install directory before a child can create it with
+        // the default mode, which may be group-writable under umask 0002.
+        create_owner_only_dir(&zeroclaw_dir)
+            .with_context(|| config_dir_creation_error(&zeroclaw_dir))?;
+
+        // Per-agent workspaces (`agents/<alias>/workspace/`)
         // are seeded lazily at agent-loop entry by
         // `Agent::from_config_with_session_cwd_and_mcp`, which runs
         // `ensure_bootstrap_files` for the agent it is starting. There
@@ -28274,10 +28278,6 @@ impl Config {
                 shared_dir.display()
             )
         })?;
-
-        fs::create_dir_all(&zeroclaw_dir)
-            .await
-            .with_context(|| config_dir_creation_error(&zeroclaw_dir))?;
 
         if config_path.exists() {
             // Warn if config file is world-readable (may contain API keys)
@@ -49815,11 +49815,15 @@ scope = "zeroclaw"
 
         assert_eq!(config.data_dir, install.join("data"));
         assert_eq!(mode(&config.data_dir), 0o700);
-        assert_eq!(mode(&install), 0o775, "parents keep the default mode");
+        assert_eq!(mode(&install), 0o700);
         assert!(
             !config.data_dir.join(".lifecycle").exists(),
             "only the ownership guard creates .lifecycle"
         );
+
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o775)).unwrap();
+        Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(mode(&install), 0o775, "preserve an existing install");
     }
 
     #[cfg(unix)]
@@ -57781,41 +57785,54 @@ channel = "notion"
     /// `xai`, a `custom:` URL is `custom`) do not make a V2 profile's own
     /// map field look like a V3 alias: each loads, migrates and saves as the
     /// same file stated as V1.
-    #[test]
-    async fn v4_review_r4_legacy_provider_synonyms_still_load() {
-        for family in [
-            "grok",
-            "together-ai",
-            "lm-studio",
-            "github-copilot",
-            "qwen-intl",
-            "anthropic-custom",
-            "custom:https://llm.example.invalid/v1",
-        ] {
-            let raw = format!(
-                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
-                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
-            );
-            assert_eq!(
-                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
-                Some(1),
-                "{raw}"
-            );
-            reads_like(
-                &raw,
-                &format!("schema_version = 1\n{raw}"),
-                &["providers", "agents"],
-                None,
-            )
-            .await;
-        }
-        // Negative control: content that cannot be the field still makes an
-        // alias beside V2 fields, under a canonical name too.
-        refused_on_every_path(
-            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
-             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
-        )
-        .await;
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_legacy_provider_synonyms_still_load() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        for family in [
+                            "grok",
+                            "together-ai",
+                            "lm-studio",
+                            "github-copilot",
+                            "qwen-intl",
+                            "anthropic-custom",
+                            "custom:https://llm.example.invalid/v1",
+                        ] {
+                            let raw = format!(
+                                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
+                                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
+                            );
+                            assert_eq!(
+                                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
+                                Some(1),
+                                "{raw}"
+                            );
+                            reads_like(
+                                &raw,
+                                &format!("schema_version = 1\n{raw}"),
+                                &["providers", "agents"],
+                                None,
+                            )
+                            .await;
+                        }
+                        // Negative control: content that cannot be the field still makes an
+                        // alias beside V2 fields, under a canonical name too.
+                        refused_on_every_path(
+                            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
+                             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
+                        )
+                        .await;
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// The shared `[transcription]` table beside a V3 alias of the family its
