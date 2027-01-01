@@ -2513,6 +2513,10 @@ impl GitOperationsTool {
             "--no-ext-diff",
             "--no-textconv",
             "--unified=3",
+            // Pin the header prefixes the hunk parser expects, overriding
+            // repository `diff.noprefix` / `diff.mnemonicPrefix`.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ];
         if cached {
             git_args.push("--cached");
@@ -2539,9 +2543,8 @@ impl GitOperationsTool {
                     lines = Vec::new();
                     current_hunk = serde_json::Map::new();
                 }
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    current_file = parts[3].trim_start_matches("b/").to_string();
+                if let Some(path) = Self::diff_git_header_path(line) {
+                    current_file = path;
                     current_hunk.insert("file".to_string(), json!(current_file));
                 }
             } else if line.starts_with("@@ ") {
@@ -2582,6 +2585,81 @@ impl GitOperationsTool {
                 .into(),
             error: None,
         })
+    }
+
+    /// Destination path from a `diff --git a/<old> b/<new>` header line.
+    ///
+    /// Paths may contain spaces, so the line cannot be split on whitespace.
+    /// When both sides name the same path (everything but renames and
+    /// copies) the two halves are identical; otherwise fall back to the
+    /// last ` b/` separator. Git C-quotes a side whose path has control
+    /// characters, `"`, `\`, or (under `core.quotePath`) non-ASCII bytes,
+    /// so a quoted destination is decoded.
+    fn diff_git_header_path(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("diff --git ")?;
+        let new = if rest.starts_with('"') {
+            let (_, used) = Self::unquote_git_path(rest)?;
+            rest.get(used..)?.strip_prefix(' ')?
+        } else if rest.ends_with('"') {
+            rest.get(rest.rfind(" \"b/")? + 1..)?
+        } else {
+            if let Some((old, new)) = rest.split_at_checked(rest.len() / 2)
+                && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
+                && old == new
+            {
+                return Some(new.to_string());
+            }
+            return rest.rsplit_once(" b/").map(|(_, new)| new.to_string());
+        };
+        if new.starts_with('"') {
+            let (path, used) = Self::unquote_git_path(new)?;
+            if used != new.len() {
+                return None;
+            }
+            path.strip_prefix("b/").map(str::to_string)
+        } else {
+            new.strip_prefix("b/").map(str::to_string)
+        }
+    }
+
+    /// Decode a C-style quoted path as Git prints it (`"b/caf\303\251"`),
+    /// returning the path and the number of bytes the quoted form spans.
+    fn unquote_git_path(s: &str) -> Option<(String, usize)> {
+        let bytes = s.as_bytes();
+        if bytes.first() != Some(&b'"') {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = 1;
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), i + 1)),
+                b'\\' => {
+                    let esc = *bytes.get(i + 1)?;
+                    if esc.is_ascii_digit() {
+                        out.push(u8::from_str_radix(s.get(i + 1..i + 4)?, 8).ok()?);
+                        i += 4;
+                        continue;
+                    }
+                    out.push(match esc {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b't' => b'\t',
+                        b'n' => b'\n',
+                        b'v' => 0x0b,
+                        b'f' => 0x0c,
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                    i += 2;
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        None
     }
 
     async fn git_log(
@@ -8860,6 +8938,102 @@ mod tests {
             "a permitted pathspec must still diff normally: {:?}",
             result.error
         );
+    }
+
+    #[tokio::test]
+    async fn git_diff_reports_full_path_for_files_with_spaces() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["release notes.txt"]).await;
+        std::fs::write(tmp.path().join("release notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "release notes.txt", "{parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_diff_decodes_quoted_file_names() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt", "r\u{e9}sum\u{e9} v2.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "core.quotePath", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+        std::fs::write(root.join("r\u{e9}sum\u{e9} v2.txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let mut files: Vec<&str> = parsed["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hunk| hunk["file"].as_str().unwrap())
+            .collect();
+        files.dedup();
+        assert_eq!(files, ["notes.txt", "r\u{e9}sum\u{e9} v2.txt"], "{parsed}");
+    }
+
+    // Names with a literal `"` can't be created on Windows, so the escaped
+    // quote and control-character cases are checked against the header
+    // parser directly instead of through a real repository.
+    #[test]
+    fn diff_git_header_path_decodes_escaped_quotes_and_controls() {
+        let cases = [
+            (
+                r#"diff --git "a/say \"hi\".txt" "b/say \"hi\".txt""#,
+                "say \"hi\".txt",
+            ),
+            (
+                r#"diff --git "a/r\303\251sum\303\251 \"v2\".txt" "b/r\303\251sum\303\251 \"v2\".txt""#,
+                "r\u{e9}sum\u{e9} \"v2\".txt",
+            ),
+            (r#"diff --git "a/tab\there" "b/tab\there""#, "tab\there"),
+            (
+                r#"diff --git "a/back\\slash" "b/back\\slash""#,
+                "back\\slash",
+            ),
+            (
+                r#"diff --git a/plain.txt "b/re\"named\".txt""#,
+                "re\"named\".txt",
+            ),
+            (r#"diff --git "a/was\"quoted\"" b/plain.txt"#, "plain.txt"),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                GitOperationsTool::diff_git_header_path(line).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_diff_keeps_file_names_when_repository_disables_prefixes() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "diff.noprefix", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "notes.txt", "{parsed}");
+        }
     }
 
     #[tokio::test]

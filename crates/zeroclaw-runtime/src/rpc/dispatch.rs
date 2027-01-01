@@ -52378,8 +52378,23 @@ mod tests {
     /// tracker at its next budget check. The tracker keeps its own copy of
     /// `[cost]`; before the accepted section was handed to it, RPC turns kept
     /// enforcing the startup limit until the daemon restarted.
-    #[tokio::test]
-    async fn config_set_cost_limit_applies_to_live_cost_tracker() {
+    #[test]
+    fn config_set_cost_limit_applies_to_live_cost_tracker() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(config_set_cost_limit_applies_to_live_cost_tracker_body());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn config_set_cost_limit_applies_to_live_cost_tracker_body() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage};
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -52445,8 +52460,25 @@ mod tests {
     /// spend already recorded today must make the next budget check refuse,
     /// and the recorded usage must survive the swap untouched. Together with
     /// the raised-limit case this pins both directions of the live refresh.
-    #[tokio::test]
-    async fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage() {
+    #[test]
+    fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage_body(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage_body() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage, UsagePeriod};
         use zeroclaw_infra::session_queue::SessionActorQueue;
 

@@ -2672,6 +2672,32 @@ test('known limit: a conversation deleted elsewhere keeps its last exchange in t
   await unmount(second.renderer);
 });
 
+test('a busy operator tab offers Retry without a configuration error or transcript entry', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await settle();
+  const socket = runtime.sockets[0]!;
+  const before = mounted.context().messages;
+  await act(async () => {
+    socket.emitClose(1000);
+    socket.emitMessage({ type: 'session_busy' });
+  });
+  assert.equal(mounted.context().error, null);
+  assert.deepEqual(mounted.context().messages, before);
+  assert.equal(mounted.context().conversationLimited, false);
+  const page = mounted.renderer.root;
+  assert.match(nodeText(page), /This conversation is open in another tab/);
+  const retry = page.findAllByType('button').find((b) => nodeText(b) === 'Retry');
+  assert.ok(retry);
+  const connects = socket.connectCalls;
+  await act(async () => { retry.props.onClick(); });
+  assert.equal(socket.connectCalls, connects + 1);
+  assert.doesNotMatch(nodeText(page), /This conversation is open in another tab/);
+  await openSocket(runtime, 0);
+  assert.equal(mounted.context().connected, true);
+  await unmount(mounted.renderer);
+});
+
 test('at the conversation limit the chat says so, without a config error, and Retry reconnects', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime, true);
