@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
-use zeroclaw_config::alias_refs::{wechat_alias_dir, wechat_dir_claimed, wechat_state_dir};
+pub use zeroclaw_config::alias_refs::WECHAT_PAIRING_ROOT as PAIRING_ROOT;
+use zeroclaw_config::alias_refs::{
+    PREVIOUS_WECHAT_DIR, wechat_alias_dir, wechat_dir_claimed, wechat_state_dir,
+};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 use zeroclaw_config::schema::Config;
 use zeroclaw_config::schema::WeChatTextFormat;
@@ -57,6 +60,8 @@ const WECHAT_BIND_COMMAND: &str = "/bind";
 /// State-dir file holding the persisted bot token / account identity.
 /// Single source of truth for every reader, writer, and the relink purge.
 const ACCOUNT_FILE: &str = "account.json";
+const ACCOUNT_LOCK: &str = ".account.lock";
+const PREVIOUS_GRANT: &str = ".zeroclaw-wechat-grant.json";
 /// State-dir file holding the persisted sync cursor and context tokens.
 const SYNC_FILE: &str = "sync.json";
 
@@ -755,6 +760,7 @@ pub struct WeChatChannel {
     /// Workspace directory used for storing inbound attachments and resolving
     /// `/workspace/...` paths from generated replies.
     workspace_dir: Option<PathBuf>,
+    listener_health: Mutex<zeroclaw_api::channel::ListenerHealth>,
 }
 
 /// Persistent account data (token + metadata).
@@ -773,6 +779,12 @@ struct AccountData {
     /// Owner of a CLI login in the legacy shared root. Explicit directories take precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login_alias: Option<String>,
+    /// Group that received a new grant from this scan. An existing manual
+    /// grant must survive a later account change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dashboard_grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expired_at: Option<String>,
 }
 
 /// Persistent sync cursor and context tokens.
@@ -876,12 +888,47 @@ fn markdown_to_plain_text(text: &str) -> String {
     result.trim().to_string()
 }
 
+/// Read-only state of the iLink account file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeChatLoginState {
+    Absent,
+    Present,
+    Expired,
+}
+
 /// The credentials returned after the phone confirms a QR login.
 pub struct WeChatLogin {
     token: String,
     account_id: String,
     user_id: Option<String>,
     api_base_url: String,
+}
+
+/// A dropped staging directory rolls back an uncommitted account.
+pub struct StagedWeChatLogin(tempfile::TempDir);
+
+impl StagedWeChatLogin {
+    /// Run only after the config writer has committed this login. An external
+    /// CLI may have added another reference while the QR was being confirmed.
+    pub async fn commit(self, before: &Config, alias: &str) {
+        let new = self.0.keep();
+        if WeChatChannel::managed_pairing(before, alias).is_none() {
+            return;
+        }
+        let Ok(saved) = WeChatChannel::read_login_config(before).await else {
+            return;
+        };
+        if WeChatChannel::managed_pairing(&saved, alias).is_some_and(|(_, path)| path == new)
+            && let Some(dir) = WeChatChannel::exclusive_state_dir(before, alias)
+            && WeChatChannel::unshared(&saved, alias, &dir)
+            && WeChatChannel::clear_persisted_login(&dir).is_ok()
+        {
+            let _ = std::fs::remove_file(dir.join(PREVIOUS_GRANT));
+            let _ = std::fs::remove_file(dir.join(PREVIOUS_WECHAT_DIR));
+            let _ = std::fs::remove_file(dir.join(ACCOUNT_LOCK));
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 }
 
 impl WeChatLogin {
@@ -893,13 +940,61 @@ impl WeChatLogin {
             .filter(|uid| !uid.is_empty())
     }
 
-    /// Persist a confirmed login through the same account format used by the listener.
+    #[cfg(test)]
     fn persist(&self, state_dir: &Path) -> anyhow::Result<()> {
-        self.persist_account(state_dir, None)
+        self.persist_account(state_dir, None, None)
     }
 
-    fn persist_account(&self, state_dir: &Path, login_alias: Option<String>) -> anyhow::Result<()> {
+    /// Stage a fresh account without disturbing a running listener's cursor.
+    pub fn stage(
+        &self,
+        config: &mut Config,
+        alias: &str,
+        id: uuid::Uuid,
+        grant: Option<String>,
+    ) -> anyhow::Result<StagedWeChatLogin> {
+        let root = config.data_dir.join(PAIRING_ROOT);
+        zeroclaw_config::schema::create_owner_only_dir(&root)?;
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{id}-"))
+            .tempdir_in(root)?;
+        let old = WeChatChannel::instance_state_dir(config, alias);
+        let reservation = dir.path().join(PREVIOUS_WECHAT_DIR);
+        if WeChatChannel::managed_pairing(config, alias).is_some() {
+            let previous = old.join(PREVIOUS_WECHAT_DIR);
+            if previous.try_exists()? {
+                write_private(&reservation, &std::fs::read(previous)?)?;
+            }
+        } else if old.join(ACCOUNT_FILE).is_file() {
+            write_private(
+                &reservation,
+                old.to_str()
+                    .context("Invalid WeChat state path")?
+                    .as_bytes(),
+            )?;
+        }
+        WeChatChannel::pin_directory(config, alias, dir.path())?;
+        self.persist_account(dir.path(), grant, None)?;
+        Ok(StagedWeChatLogin(dir))
+    }
+
+    fn persist_account(
+        &self,
+        state_dir: &Path,
+        group: Option<String>,
+        login_alias: Option<String>,
+    ) -> anyhow::Result<()> {
         zeroclaw_config::schema::create_owner_only_dir(state_dir)?;
+        let _lock = lock_account(state_dir)?;
+        self.write_locked(state_dir, group, login_alias)
+    }
+
+    fn write_locked(
+        &self,
+        state_dir: &Path,
+        group: Option<String>,
+        login_alias: Option<String>,
+    ) -> anyhow::Result<()> {
         let data = AccountData {
             login_alias,
             token: Some(self.token.clone()),
@@ -907,10 +1002,27 @@ impl WeChatLogin {
             base_url: Some(self.api_base_url.clone()),
             user_id: self.user_id.clone(),
             saved_at: Some(chrono::Utc::now().to_rfc3339()),
+            dashboard_grant: group,
+            expired_at: None,
         };
         replace_account(state_dir, &serde_json::to_vec_pretty(&data)?)?;
         Ok(())
     }
+}
+
+// A stable sidecar also covers replacement by rename. Never block an async
+// worker waiting for a CLI or gateway writer in another process.
+fn lock_account(dir: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(dir.join(ACCOUNT_LOCK))?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 fn replace_account(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -923,13 +1035,26 @@ fn replace_account(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn render_login_qr(code: &str) -> anyhow::Result<String> {
+/// QR modules with a four-module quiet zone for client-side canvas rendering.
+pub fn login_qr_modules(payload: &str) -> anyhow::Result<Vec<String>> {
+    Ok(encode_login_qr(payload)?
+        .render::<char>()
+        .quiet_zone(true)
+        .dark_color('1')
+        .light_color('0')
+        .build()
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn encode_login_qr(code: &str) -> anyhow::Result<qrcode::QrCode> {
     let payload = code.trim();
     if payload.is_empty() {
         anyhow::bail!("QR payload is empty");
     }
 
-    let qr = qrcode::QrCode::new(payload.as_bytes()).map_err(|err| {
+    qrcode::QrCode::new(payload.as_bytes()).map_err(|err| {
         ::zeroclaw_log::record!(
             ERROR,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -938,9 +1063,11 @@ fn render_login_qr(code: &str) -> anyhow::Result<String> {
             "Failed to encode WeChat QR payload"
         );
         anyhow::Error::msg(format!("Failed to encode WeChat QR payload: {err}"))
-    })?;
+    })
+}
 
-    Ok(qr
+fn render_login_qr(code: &str) -> anyhow::Result<String> {
+    Ok(encode_login_qr(code)?
         .render::<qrcode::render::unicode::Dense1x2>()
         .quiet_zone(true)
         .build())
@@ -1157,6 +1284,7 @@ impl WeChatChannel {
             typing_handle: Mutex::new(None),
             state_dir,
             workspace_dir: None,
+            listener_health: Mutex::new(zeroclaw_api::channel::ListenerHealth::Pending),
         };
 
         // Try to load persisted state
@@ -1262,16 +1390,33 @@ impl WeChatChannel {
         serde_json::from_str::<AccountData>(&data).ok()
     }
 
-    /// Channel-owned persisted-login probe: reports whether this state
-    /// directory holds the same signal [`Self::load_persisted_state`] uses
-    /// to resume a session without a fresh QR scan — an `account.json`
-    /// carrying a non-empty bot token. Read-only; never creates files.
+    /// Keep the existing CLI and channel-list probe contract.
     pub fn has_persisted_login(state_dir: &Path) -> bool {
-        Self::read_account_data(state_dir)
-            .and_then(|account| account.token)
-            .is_some_and(|token| !token.is_empty())
+        Self::login_state(state_dir) == WeChatLoginState::Present
     }
 
+    /// The dashboard also distinguishes a rejected token from an unpaired account.
+    pub fn login_state(state_dir: &Path) -> WeChatLoginState {
+        match Self::read_account_data(state_dir) {
+            Some(data) if data.token.as_deref().is_some_and(|token| !token.is_empty()) => {
+                WeChatLoginState::Present
+            }
+            Some(data) if data.expired_at.is_some() => WeChatLoginState::Expired,
+            _ => WeChatLoginState::Absent,
+        }
+    }
+
+    fn previous_scanner(state_dir: &Path) -> Option<(String, Option<String>)> {
+        if let Some(data) = Self::read_account_data(state_dir) {
+            let user = data.user_id?.trim().to_owned();
+            return (!user.is_empty()).then_some((user, data.dashboard_grant));
+        }
+        let bytes = std::fs::read(state_dir.join(PREVIOUS_GRANT)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// A relink deletes the credentials and cursor. Keep only the scanner
+    /// and grant source for the next authorized replacement, including CLI login.
     pub(crate) fn prepare_relink(config: &Config, alias: &str) -> std::io::Result<Vec<String>> {
         let dir = Self::instance_state_dir(config, alias);
         if !dir.try_exists()? {
@@ -1285,7 +1430,29 @@ impl WeChatChannel {
                 .map_err(std::io::Error::other)?;
             Self::verify_login_dir(&saved, alias, &dir)?;
         }
-        Self::clear_persisted_login(&dir)
+        let _lock = lock_account(&dir)?;
+        if Self::managed_pairing(config, alias).is_some()
+            && dir.join(ACCOUNT_FILE).is_file()
+            && let Some(grant) = Self::previous_scanner(&dir)
+        {
+            write_private(&dir.join(PREVIOUS_GRANT), &serde_json::to_vec(&grant)?)?;
+        }
+        Self::clear_locked(&dir)
+    }
+
+    pub fn managed_pairing<'a>(config: &'a Config, alias: &str) -> Option<(uuid::Uuid, &'a Path)> {
+        let path = Path::new(config.channels.wechat.get(alias)?.state_dir.as_deref()?);
+        if path.parent()? != config.data_dir.join(PAIRING_ROOT) {
+            return None;
+        }
+        let (prefix, suffix) = path.file_name()?.to_str()?.split_at_checked(36)?;
+        suffix.strip_prefix('-')?;
+        Some((uuid::Uuid::parse_str(prefix).ok()?, path))
+    }
+
+    fn exclusive_state_dir(config: &Config, alias: &str) -> Option<PathBuf> {
+        let dir = Self::instance_state_dir(config, alias);
+        (dir.is_dir() && Self::unshared(config, alias, &dir)).then_some(dir)
     }
 
     fn unshared(config: &Config, alias: &str, dir: &Path) -> bool {
@@ -1343,6 +1510,69 @@ impl WeChatChannel {
         })
     }
 
+    fn previous_grants(config: &Config, alias: &str) -> Option<(String, Vec<(String, bool)>)> {
+        let (user, recorded) = Self::previous_scanner(&Self::exclusive_state_dir(config, alias)?)?;
+        let groups = Self::scanner_groups(config, &user)
+            .filter(|(_, owner)| *owner == alias)
+            .map(|(key, _)| (key.to_owned(), recorded.as_deref() == Some(key)))
+            .collect();
+        Some((user, groups))
+    }
+
+    pub fn can_revoke_previous(config: &Config, alias: &str) -> bool {
+        Self::previous_grants(config, alias)
+            .is_some_and(|(_, groups)| groups.iter().any(|(_, owned)| !owned))
+    }
+
+    /// Automatic grants follow the scanner. Removing any additional exact
+    /// grant needs an explicit choice, including when several groups match.
+    pub fn bind_login_sender(
+        config: &mut Config,
+        alias: &str,
+        user: &str,
+        revoke_previous: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let mut retained = None;
+        if let Some((old, groups)) = Self::previous_grants(config, alias) {
+            for (key, owned) in groups {
+                if old == user {
+                    if owned {
+                        retained = Some(key);
+                    }
+                } else if (owned || revoke_previous)
+                    && let Some(group) = config.peer_groups.get_mut(&key)
+                {
+                    group
+                        .external_peers
+                        .retain(|peer| !Self::identity_matches(peer.as_str(), &old));
+                    config.mark_dirty(&format!("peer_groups.{key}.external_peers"));
+                }
+            }
+        }
+        let added = crate::identity_persist::merge_and_mark_peer(
+            config,
+            "wechat",
+            alias,
+            user,
+            Self::identity_matches,
+        )?;
+        Ok(added.or(retained))
+    }
+
+    fn expire_login(state_dir: &Path, rejected_token: &str) -> anyhow::Result<()> {
+        let _lock = lock_account(state_dir)?;
+        // An old listener can receive a late rejection after a new login.
+        let Some(mut data) = Self::read_account_data(state_dir)
+            .filter(|data| data.token.as_deref() == Some(rejected_token))
+        else {
+            return Ok(());
+        };
+        data.token = None;
+        data.expired_at = Some(chrono::Utc::now().to_rfc3339());
+        replace_account(state_dir, &serde_json::to_vec_pretty(&data)?)?;
+        Ok(())
+    }
+
     /// Channel-owned relink hook: delete the persisted login state so the
     /// next channel start finds no session and begins a fresh QR pairing.
     ///
@@ -1357,6 +1587,14 @@ impl WeChatChannel {
     /// in-memory token until it is restarted; callers own scheduling that
     /// restart (e.g. a daemon reload).
     pub fn clear_persisted_login(state_dir: &Path) -> std::io::Result<Vec<String>> {
+        if !state_dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let _lock = lock_account(state_dir)?;
+        Self::clear_locked(state_dir)
+    }
+
+    fn clear_locked(state_dir: &Path) -> std::io::Result<Vec<String>> {
         let mut removed = Vec::new();
         for file in [ACCOUNT_FILE, SYNC_FILE] {
             let path = state_dir.join(file);
@@ -1494,11 +1732,15 @@ impl WeChatChannel {
     /// Asked before the pairing transition, because pairing consumes the one-time code.
     fn pairing_deny_conflict(&self, identity: &str) -> Option<String> {
         let config = self.persist.as_ref()?.live_handle();
-        let cfg = config.read();
+        Self::sender_deny_conflict(&config.read(), &self.alias, identity)
+    }
+
+    /// Use the same deny rules for a QR scanner as for an in-chat bind.
+    pub fn sender_deny_conflict(config: &Config, alias: &str, identity: &str) -> Option<String> {
         crate::identity_persist::external_peer_deny_conflict(
-            &cfg,
+            config,
             "wechat",
-            &self.alias,
+            alias,
             &[identity.trim()],
             Self::identity_matches,
         )
@@ -1621,9 +1863,13 @@ impl WeChatChannel {
         }))
     }
 
-    fn api_url(&self, endpoint: &str) -> String {
-        let base = self.api_base_url.trim_end_matches('/');
+    fn ilink_url(base_url: &str, endpoint: &str) -> String {
+        let base = base_url.trim_end_matches('/');
         format!("{base}/ilink/bot/{endpoint}")
+    }
+
+    fn api_url(&self, endpoint: &str) -> String {
+        Self::ilink_url(&self.api_base_url, endpoint)
     }
 
     fn cdn_download_url(&self, encrypted_query_param: &str) -> String {
@@ -2280,8 +2526,14 @@ impl WeChatChannel {
         ))
     }
 
-    /// Perform QR-code login flow. Returns (bot_token, account_id, user_id).
-    async fn qr_login(&self) -> anyhow::Result<(String, String, Option<String>)> {
+    async fn qr_login(
+        client: &reqwest::Client,
+        api_base_url: &str,
+        mut report: impl FnMut(crate::login_events::LoginEvent<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WeChatLogin> {
+        use crate::login_events::LoginEvent;
+
+        let api_url = |method| Self::ilink_url(api_base_url, method);
         let mut qr_refresh_count = 0u32;
 
         loop {
@@ -2292,18 +2544,13 @@ impl WeChatChannel {
                     "cli-wechat-qr-expired-giving-up",
                     &[("max", &max)],
                 );
-                crate::login_events::LoginEvent::Failed { reason: &reason }.emit(
-                    self.name(),
-                    &self.alias,
-                    "WeChat QR login gave up after repeated expiry",
-                );
+                report(LoginEvent::Failed { reason: &reason })?;
                 anyhow::bail!("{reason}");
             }
 
             // Fetch QR code
-            let qr_url = format!("{}?bot_type=3", self.api_url("get_bot_qrcode"));
-            let resp = self
-                .client
+            let qr_url = format!("{}?bot_type=3", api_url("get_bot_qrcode"));
+            let resp = client
                 .get(&qr_url)
                 .timeout(API_TIMEOUT)
                 .send()
@@ -2338,51 +2585,16 @@ impl WeChatChannel {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
 
-            // Display QR code
-            let qr_attempt = qr_refresh_count.to_string();
-            let qr_max = MAX_QR_REFRESH.to_string();
-            println!(
-                "\n  {}",
-                wechat_cli_string_with_args(
-                    "cli-wechat-qr-login",
-                    &[("attempt", &qr_attempt), ("max", &qr_max)],
-                )
-            );
-            println!("  {}\n", wechat_cli_string("cli-wechat-scan-to-connect"));
-            let qr_payload = if qrcode_img_url.is_empty() {
-                qrcode.as_str()
-            } else {
-                qrcode_img_url
-            };
-            crate::login_events::LoginEvent::Qr {
-                payload: qr_payload,
+            report(LoginEvent::Qr {
+                payload: if qrcode_img_url.is_empty() {
+                    &qrcode
+                } else {
+                    qrcode_img_url
+                },
                 image_url: (!qrcode_img_url.is_empty()).then_some(qrcode_img_url),
                 attempt: Some(qr_refresh_count),
                 max_attempts: Some(MAX_QR_REFRESH),
-            }
-            .emit(
-                self.name(),
-                &self.alias,
-                "WeChat login QR code ready (scan with the WeChat app)",
-            );
-            match render_login_qr(qr_payload) {
-                Ok(qr) => println!("{qr}"),
-                Err(err) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
-                        "failed to render terminal QR code"
-                    )
-                }
-            }
-            if !qrcode_img_url.is_empty() {
-                println!(
-                    "  {}",
-                    wechat_cli_string_with_args("cli-wechat-qr-url", &[("url", qrcode_img_url)],)
-                );
-            }
+            })?;
 
             // Poll for scan status
             let deadline = std::time::Instant::now() + QR_SCAN_TIMEOUT;
@@ -2391,7 +2603,7 @@ impl WeChatChannel {
             while std::time::Instant::now() < deadline {
                 let status_url = format!(
                     "{}?qrcode={}",
-                    self.api_url("get_qrcode_status"),
+                    api_url("get_qrcode_status"),
                     urlencoding::encode(&qrcode)
                 );
                 let mut headers = reqwest::header::HeaderMap::new();
@@ -2402,7 +2614,7 @@ impl WeChatChannel {
 
                 let poll_result = tokio::time::timeout(
                     QR_POLL_TIMEOUT + Duration::from_secs(5),
-                    self.client
+                    client
                         .get(&status_url)
                         .headers(headers)
                         .timeout(QR_POLL_TIMEOUT)
@@ -2457,35 +2669,22 @@ impl WeChatChannel {
                     "wait" => {}
                     "scaned" => {
                         if !scanned_printed {
-                            println!("  {}", wechat_cli_string("cli-wechat-scanned-confirm"));
-                            crate::login_events::LoginEvent::Scanned.emit(
-                                self.name(),
-                                &self.alias,
-                                "WeChat QR code scanned — waiting for in-app confirmation",
-                            );
+                            report(LoginEvent::Scanned)?;
                             scanned_printed = true;
                         }
                     }
                     "expired" => {
-                        println!(
-                            "  {}",
-                            wechat_cli_string("cli-wechat-qr-expired-refreshing")
-                        );
-                        crate::login_events::LoginEvent::Expired {
+                        report(LoginEvent::Expired {
                             attempt: qr_refresh_count,
                             max_attempts: MAX_QR_REFRESH,
-                        }
-                        .emit(
-                            self.name(),
-                            &self.alias,
-                            "WeChat login QR code expired",
-                        );
+                        })?;
                         break; // Will loop back and get a new QR code
                     }
                     "confirmed" => {
                         let bot_token = status
                             .get("bot_token")
                             .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
                             .with_context(|| {
                                 wechat_cli_string_with_args(
                                     "cli-wechat-login-confirmed-missing-field",
@@ -2496,6 +2695,7 @@ impl WeChatChannel {
                         let account_id = status
                             .get("ilink_bot_id")
                             .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
                             .with_context(|| {
                                 wechat_cli_string_with_args(
                                     "cli-wechat-login-confirmed-missing-field",
@@ -2508,7 +2708,12 @@ impl WeChatChannel {
                             .and_then(|v| v.as_str())
                             .map(String::from);
 
-                        return Ok((bot_token, account_id, user_id));
+                        return Ok(WeChatLogin {
+                            token: bot_token,
+                            account_id,
+                            user_id,
+                            api_base_url: api_base_url.to_string(),
+                        });
                     }
                     other => {
                         ::zeroclaw_log::record!(
@@ -2530,6 +2735,68 @@ impl WeChatChannel {
         }
     }
 
+    fn report_cli_login(&self, event: crate::login_events::LoginEvent<'_>) {
+        use crate::login_events::LoginEvent;
+
+        let message = match &event {
+            LoginEvent::Qr {
+                payload,
+                image_url,
+                attempt,
+                max_attempts,
+            } => {
+                let attempt = attempt.unwrap_or_default().to_string();
+                let max = max_attempts.unwrap_or_default().to_string();
+                println!(
+                    "\n  {}",
+                    wechat_cli_string_with_args(
+                        "cli-wechat-qr-login",
+                        &[("attempt", &attempt), ("max", &max)],
+                    )
+                );
+                println!("  {}\n", wechat_cli_string("cli-wechat-scan-to-connect"));
+                if let Ok(qr) = render_login_qr(payload) {
+                    println!("{qr}");
+                }
+                if let Some(url) = image_url {
+                    println!(
+                        "  {}",
+                        wechat_cli_string_with_args("cli-wechat-qr-url", &[("url", url)])
+                    );
+                }
+                "WeChat login QR code ready (scan with the WeChat app)"
+            }
+            LoginEvent::Scanned => {
+                println!("  {}", wechat_cli_string("cli-wechat-scanned-confirm"));
+                "WeChat QR code scanned — waiting for in-app confirmation"
+            }
+            LoginEvent::Expired { .. } => {
+                println!(
+                    "  {}",
+                    wechat_cli_string("cli-wechat-qr-expired-refreshing")
+                );
+                "WeChat login QR code expired"
+            }
+            LoginEvent::Connected => {
+                println!("  {}", wechat_cli_string("cli-wechat-connected"));
+                "WeChat login confirmed — channel connected"
+            }
+            LoginEvent::Failed { .. } => "WeChat QR login gave up after repeated expiry",
+            _ => return,
+        };
+        event.emit(self.name(), &self.alias, message);
+    }
+
+    /// Start an explicit pairing without starting a channel listener.
+    pub async fn pair(
+        api_base_url: Option<String>,
+        report: impl FnMut(crate::login_events::LoginEvent<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WeChatLogin> {
+        let api_base_url = https_base_url("api_base_url", api_base_url, DEFAULT_API_BASE_URL)?;
+        let client = zeroclaw_config::schema::build_runtime_proxy_client("channel.wechat");
+        Self::qr_login(&client, &api_base_url, report).await
+    }
+
     /// Ensure we have a valid bot token, performing QR login if needed.
     async fn ensure_logged_in(&self) -> anyhow::Result<()> {
         if self.has_token() {
@@ -2541,13 +2808,12 @@ impl WeChatChannel {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             "no persisted token, starting QR login..."
         );
-        let (token, account_id, user_id) = self.qr_login().await?;
-        let login = WeChatLogin {
-            token,
-            account_id,
-            user_id,
-            api_base_url: self.api_base_url.clone(),
-        };
+        let login = Self::qr_login(&self.client, &self.api_base_url, |event| {
+            self.report_cli_login(event);
+            Ok(())
+        })
+        .await?;
+
         self.accept_cli_login(login).await
     }
 
@@ -2555,13 +2821,14 @@ impl WeChatChannel {
         let scoped = self.persist.as_ref().is_some_and(|authority| {
             let handle = authority.live_handle();
             let config = handle.read();
-            login.user_id().is_some()
-                && config
-                    .channels
-                    .wechat
-                    .get(&self.alias)
-                    .is_some_and(|c| c.state_dir.is_none())
-                && self.state_dir == wechat_alias_dir(&config, &self.alias)
+            Self::managed_pairing(&config, &self.alias).is_some()
+                || (login.user_id().is_some()
+                    && config
+                        .channels
+                        .wechat
+                        .get(&self.alias)
+                        .is_some_and(|c| c.state_dir.is_none())
+                    && self.state_dir == wechat_alias_dir(&config, &self.alias))
         });
         if scoped {
             self.save_scoped_login(&login).await?;
@@ -2584,7 +2851,7 @@ impl WeChatChannel {
             // A normal CLI login remains usable in memory on a read-only disk.
             let owner =
                 (self.state_dir == Self::resolve_state_dir(None)).then(|| self.alias.clone());
-            let saved = login.persist_account(&self.state_dir, owner);
+            let saved = login.persist_account(&self.state_dir, None, owner);
             let result = match (saved, login.user_id()) {
                 (Ok(()), Some(uid)) => self.persist_allowed_identity(uid).await,
                 (result, _) => result,
@@ -2612,12 +2879,7 @@ impl WeChatChannel {
                 }
             }
         }
-        println!("  {}", wechat_cli_string("cli-wechat-connected"));
-        crate::login_events::LoginEvent::Connected.emit(
-            self.name(),
-            &self.alias,
-            "WeChat login confirmed — channel connected",
-        );
+        self.report_cli_login(crate::login_events::LoginEvent::Connected);
         Ok(())
     }
 
@@ -2661,29 +2923,34 @@ impl WeChatChannel {
             self.check_cli_target(&config, &mut saved)?;
             config.peer_groups = saved.peer_groups;
         }
+        zeroclaw_config::schema::create_owner_only_dir(&dir)?;
+        let lock = lock_account(&dir)?;
         let previous = match std::fs::read(dir.join(ACCOUNT_FILE)) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        crate::identity_persist::merge_and_mark_peer(
-            &mut config,
-            "wechat",
-            &self.alias,
-            uid,
-            Self::identity_matches,
-        )?;
-        Self::pin_directory(&mut config, &self.alias, &dir)?;
-        login.persist(&dir)?;
-        crate::identity_persist::save_peer_update(commit, config, "wechat", move || {
-            if let Some(bytes) = previous {
-                replace_account(&dir, &bytes)?;
-            } else {
-                std::fs::remove_file(dir.join(ACCOUNT_FILE))?;
-            }
-            Ok(())
-        })
-        .await
+        let group = Self::bind_login_sender(&mut config, &self.alias, uid, false)?;
+        if Self::managed_pairing(&config, &self.alias).is_some() {
+            login.write_locked(&dir, group, None)?;
+        } else {
+            Self::pin_directory(&mut config, &self.alias, &dir)?;
+            login.write_locked(&dir, None, None)?;
+        }
+        if !config.dirty_paths.is_empty() {
+            crate::identity_persist::save_peer_update(commit, config, "wechat", move || {
+                let _lock = lock;
+                if let Some(bytes) = previous {
+                    replace_account(&dir, &bytes)?;
+                } else {
+                    std::fs::remove_file(dir.join(ACCOUNT_FILE))?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        let _ = std::fs::remove_file(self.state_dir.join(PREVIOUS_GRANT));
+        Ok(())
     }
 
     async fn send_message_items(
@@ -3111,6 +3378,9 @@ impl Channel for WeChatChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        use zeroclaw_api::channel::ListenerHealth;
+
+        *self.listener_health.lock() = ListenerHealth::Pending;
         // Ensure we're logged in (QR scan if needed)
         self.ensure_logged_in().await?;
 
@@ -3181,6 +3451,7 @@ impl Channel for WeChatChannel {
             let resp = match result {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    *self.listener_health.lock() = ListenerHealth::Unhealthy;
                     consecutive_failures += 1;
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"consecutive_failures": consecutive_failures, "MAX_CONSECUTIVE_FAILURES": MAX_CONSECUTIVE_FAILURES, "e": e.to_string()})), "getUpdates error (/)");
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
@@ -3202,9 +3473,13 @@ impl Channel for WeChatChannel {
                 }
             };
 
+            // iLink can explain an expired session in a non-2xx response.
+            // Decode that body before handling a generic HTTP failure.
+            let http_ok = resp.status().is_success();
             let data: serde_json::Value = match resp.json().await {
                 Ok(v) => v,
                 Err(e) => {
+                    *self.listener_health.lock() = ListenerHealth::Unhealthy;
                     consecutive_failures += 1;
                     ::zeroclaw_log::record!(
                         WARN,
@@ -3226,9 +3501,8 @@ impl Channel for WeChatChannel {
             // Check for API errors
             let ret = data.get("ret").and_then(|v| v.as_i64()).unwrap_or(0);
             let errcode = data.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
-            let is_error = ret != 0 || errcode != 0;
-
-            if is_error {
+            if !http_ok || ret != 0 || errcode != 0 {
+                *self.listener_health.lock() = ListenerHealth::Unhealthy;
                 if errcode == SESSION_EXPIRED_ERRCODE || ret == SESSION_EXPIRED_ERRCODE {
                     ::zeroclaw_log::record!(
                         ERROR,
@@ -3239,6 +3513,16 @@ impl Channel for WeChatChannel {
                             SESSION_PAUSE_DURATION.as_secs() / 60
                         )
                     );
+                    if Self::expire_login(&self.state_dir, &token).is_err() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Fail
+                            ),
+                            "Unable to persist the expired WeChat login"
+                        );
+                    }
                     // Clear token so we re-login after pause
                     if let Ok(mut t) = self.bot_token.write() {
                         *t = None;
@@ -3275,6 +3559,18 @@ impl Channel for WeChatChannel {
                 continue;
             }
 
+            // Require a recognizable update response before claiming liveness.
+            *self.listener_health.lock() = if data.get("ret").and_then(|value| value.as_i64())
+                == Some(0)
+                || data.get("msgs").is_some_and(serde_json::Value::is_array)
+                || data
+                    .get("get_updates_buf")
+                    .is_some_and(serde_json::Value::is_string)
+            {
+                ListenerHealth::Healthy
+            } else {
+                ListenerHealth::Unhealthy
+            };
             consecutive_failures = 0;
 
             // Capture the response cursor but defer committing it (both the
@@ -3700,6 +3996,10 @@ impl Channel for WeChatChannel {
         }
     }
 
+    fn listener_health(&self) -> Option<zeroclaw_api::channel::ListenerHealth> {
+        Some(*self.listener_health.lock())
+    }
+
     async fn health_check(&self) -> bool {
         let token = match self.get_token() {
             Some(t) => t,
@@ -3901,6 +4201,85 @@ mod tests {
         assert_eq!(authority.config_epoch(), stored.config_epoch());
     }
 
+    #[tokio::test]
+    async fn qr_login_refreshes_expired_code_and_persists_confirmed_account() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let codes = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/ilink/bot/get_bot_qrcode"))
+            .respond_with(move |_: &Request| {
+                let code = if codes.fetch_add(1, Ordering::Relaxed) == 0 {
+                    "first"
+                } else {
+                    "second"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "qrcode": code }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let polls = AtomicUsize::new(0);
+        Mock::given(path("/ilink/bot/get_qrcode_status"))
+            .and(query_param("qrcode", "first"))
+            .respond_with(move |_: &Request| {
+                let status = if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    "scaned"
+                } else {
+                    "expired"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "status": status }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/ilink/bot/get_qrcode_status"))
+            .and(query_param("qrcode", "second"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "confirmed",
+                "bot_token": "fake-test-token",
+                "ilink_bot_id": "test-bot",
+                "ilink_user_id": "test-user"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut events = Vec::new();
+        let login = WeChatChannel::qr_login(&reqwest::Client::new(), &server.uri(), |event| {
+            events.push(event.state());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(events, ["qr", "scanned", "expired", "qr"]);
+        assert_eq!(login.user_id(), Some("test-user"));
+
+        let directory = tempfile::tempdir().unwrap();
+        login.persist(directory.path()).unwrap();
+        let data = WeChatChannel::read_account_data(directory.path()).unwrap();
+        assert_eq!(data.account_id.as_deref(), Some("test-bot"));
+        assert!(WeChatChannel::has_persisted_login(directory.path()));
+
+        let modules = login_qr_modules("second").unwrap();
+        let qr = encode_login_qr("second").unwrap();
+        assert_eq!(modules.len(), qr.width() + 8);
+        assert!(modules.iter().all(|row| row.len() == modules.len()));
+        for (y, row) in modules.iter().enumerate() {
+            for (x, bit) in row.bytes().enumerate() {
+                let dark = (4..qr.width() + 4).contains(&x)
+                    && (4..qr.width() + 4).contains(&y)
+                    && qr[(x - 4, y - 4)] == qrcode::Color::Dark;
+                assert_eq!(bit, if dark { b'1' } else { b'0' });
+            }
+        }
+        assert!(login_qr_modules("  ").is_err());
+    }
+
     #[test]
     fn cli_directory_ownership_survives_alias_toggles() {
         let root = tempdir().unwrap();
@@ -3947,7 +4326,9 @@ mod tests {
         for name in ["office", "personal"] {
             bind_channel_identity_into(&mut cfg, "wechat", name, "owner").unwrap();
         }
-        login.persist_account(&legacy, Some("old".into())).unwrap();
+        login
+            .persist_account(&legacy, None, Some("old".into()))
+            .unwrap();
         assert_eq!(resolve(&cfg), legacy);
         WeChatChannel::pin_directory(&mut cfg, "office", &legacy.join("../legacy")).unwrap();
         let other = resolve(&cfg);
@@ -3984,7 +4365,9 @@ mod tests {
             channel_type: "wechat".into(),
         };
         let login = fixture_login("owner");
-        login.persist_account(&legacy, Some("old".into())).unwrap();
+        login
+            .persist_account(&legacy, None, Some("old".into()))
+            .unwrap();
         rename_with_cascade(&mut cfg, &kind, "old", "office").unwrap();
         let office = cfg.channels.wechat.get_mut("office").unwrap();
         assert_eq!(office.state_dir.as_deref(), legacy.to_str());
@@ -4028,6 +4411,66 @@ mod tests {
             account_id: "bot".into(),
             user_id: Some(user.into()),
             api_base_url: DEFAULT_API_BASE_URL.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_rolls_back_and_cleanup_rechecks_disk_ownership() {
+        for case in ["shared", "unreadable", "replaced", "custom", "exclusive"] {
+            let root = tempdir().unwrap();
+            let mut before = cli_config(root.path(), &[]);
+            let old = root
+                .path()
+                .join(if case == "custom" {
+                    "custom"
+                } else {
+                    PAIRING_ROOT
+                })
+                .join(format!("{}-test", uuid::Uuid::new_v4()));
+            fixture_login("old").persist(&old).unwrap();
+            std::fs::write(old.join(SYNC_FILE), b"cursor").unwrap();
+            before
+                .channels
+                .wechat
+                .entry("office".into())
+                .or_default()
+                .state_dir = Some(old.to_str().unwrap().into());
+            let login = fixture_login("new");
+            let mut next = before.clone();
+            let stage = |cfg: &mut Config| {
+                login
+                    .stage(cfg, "office", uuid::Uuid::new_v4(), None)
+                    .unwrap()
+            };
+            drop(stage(&mut next));
+            assert!(!WeChatChannel::instance_state_dir(&next, "office").exists());
+            assert!(old.join(ACCOUNT_FILE).exists());
+
+            let staged = stage(&mut next);
+            let new = WeChatChannel::instance_state_dir(&next, "office");
+            // A separate CLI writer can change the on-disk config after the
+            // dashboard takes its snapshot and before it retires the login.
+            let quote = |p: &Path| toml::Value::String(p.to_str().unwrap().into()).to_string();
+            let mut raw = format!("[channels.wechat.office]\nstate_dir = {}\n", quote(&new));
+            match case {
+                "shared" => raw.push_str(&format!(
+                    "[channels.wechat.other]\nstate_dir = {}\n",
+                    quote(&old)
+                )),
+                "unreadable" => raw = "[".into(),
+                "replaced" => {
+                    raw = format!("[channels.wechat.office]\nstate_dir = {}\n", quote(&old))
+                }
+                _ => {}
+            }
+            std::fs::write(&before.config_path, raw).unwrap();
+            staged.commit(&before, "office").await;
+            assert!(WeChatChannel::has_persisted_login(&new));
+            assert_eq!(old.exists(), case != "exclusive", "{case}");
+            if old.exists() {
+                assert!(WeChatChannel::has_persisted_login(&old));
+                assert_eq!(std::fs::read(old.join(SYNC_FILE)).unwrap(), b"cursor");
+            }
         }
     }
 
@@ -4112,6 +4555,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_cli_scan_cannot_overwrite_a_dashboard_login() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let mut config = cli_config(root.path(), &["office", "work"]);
+        let dir = WeChatChannel::instance_state_dir(&config, "office");
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config.clone());
+        let cli = WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
+            .unwrap()
+            .with_persistence_authority(authority.clone());
+        let staged = fixture_login("dashboard")
+            .stage(&mut config, "office", uuid::Uuid::new_v4(), None)
+            .unwrap();
+        config.mark_dirty("channels.wechat");
+        config.save_dirty().await.unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let new = WeChatChannel::instance_state_dir(&config, "office");
+        assert!(cli.accept_cli_login(fixture_login("cli")).await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert!(!dir.join(ACCOUNT_FILE).exists());
+        assert_eq!(
+            WeChatChannel::previous_scanner(&new).unwrap().0,
+            "dashboard"
+        );
+        assert!(authority.snapshot_config().peer_groups.is_empty());
+        drop(staged);
+    }
+
+    #[tokio::test]
     async fn late_cli_confirmation_leaves_an_explicit_directory_untouched() {
         let root = tempdir().unwrap();
         let dir = root.path().join("manual");
@@ -4146,6 +4617,70 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_reconnect_and_rename_never_restore_a_retired_cli_login() {
+        for scoped in [false, true] {
+            let root = tempdir().unwrap();
+            let mut cfg = Config {
+                data_dir: root.path().into(),
+                ..Config::default()
+            };
+            let legacy = root.path().join("legacy");
+            let old = if scoped {
+                wechat_alias_dir(&cfg, "office")
+            } else {
+                legacy.clone()
+            };
+            fixture_login("old")
+                .persist_account(&old, None, Some("office".into()))
+                .unwrap();
+            cfg.channels
+                .wechat
+                .entry("office".into())
+                .or_default()
+                .state_dir = Some(old.to_string_lossy().into_owned());
+            let login = fixture_login("new");
+            let _first = login
+                .stage(&mut cfg, "office", uuid::Uuid::new_v4(), None)
+                .unwrap();
+            let _again = login
+                .stage(&mut cfg, "office", uuid::Uuid::new_v4(), None)
+                .unwrap();
+            let kind = AliasKind::Channel {
+                channel_type: "wechat".into(),
+            };
+            rename_with_cascade(&mut cfg, &kind, "office", "work").unwrap();
+            cfg.channels
+                .wechat
+                .entry("office".into())
+                .or_default()
+                .enabled = true;
+            let reused = WeChatChannel::implicit_state_dir(&cfg, "office", legacy);
+            assert_ne!(reused, old);
+            assert!(!WeChatChannel::has_persisted_login(&reused));
+            assert!(WeChatChannel::has_persisted_login(&old));
+        }
+    }
+
+    #[test]
+    fn switching_to_dashboard_does_not_give_a_new_alias_the_previous_cli_login() {
+        let root = tempdir().unwrap();
+        let legacy = root.path().join("legacy");
+        fixture_login("first").persist(&legacy).unwrap();
+        let mut cfg = cli_config(root.path(), &["office"]);
+        let resolve =
+            |cfg: &Config, name: &str| WeChatChannel::implicit_state_dir(cfg, name, legacy.clone());
+        assert_eq!(resolve(&cfg, "office"), legacy);
+        let _staged = fixture_login("second")
+            .stage(&mut cfg, "office", uuid::Uuid::new_v4(), None)
+            .unwrap();
+        cfg.channels.wechat.entry("new".into()).or_default().enabled = true;
+        assert_ne!(resolve(&cfg, "new"), legacy);
+        WeChatChannel::bind_login_sender(&mut cfg, "office", "first", false).unwrap();
+        assert_ne!(resolve(&cfg, "new"), legacy);
+        assert!(WeChatChannel::has_persisted_login(&legacy));
+    }
+
+    #[test]
     fn relink_refuses_to_clear_another_alias_login() {
         let dir = tempdir().unwrap();
         let mut config = cli_config(dir.path(), &["one", "two"]);
@@ -4162,6 +4697,63 @@ mod tests {
         config.channels.wechat.remove("two");
         let removed = WeChatChannel::prepare_relink(&config, "one").unwrap();
         assert_eq!(removed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_managed_cli_relink_keeps_previous_login_and_grant() {
+        let root = tempdir().unwrap();
+        let blocker = root.path().join("blocked");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut cfg = Config {
+            data_dir: root.path().into(),
+            config_path: blocker.join("config.toml"),
+            ..Config::default()
+        };
+        let dir = cfg
+            .data_dir
+            .join(PAIRING_ROOT)
+            .join(format!("{}-test", uuid::Uuid::new_v4()));
+        cfg.channels
+            .wechat
+            .entry("office".into())
+            .or_default()
+            .state_dir = Some(dir.to_string_lossy().into_owned());
+        let grant = WeChatChannel::bind_login_sender(&mut cfg, "office", "old", false).unwrap();
+        fixture_login("old")
+            .persist_account(&dir, grant, None)
+            .unwrap();
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(cfg);
+        let channel =
+            WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
+                .unwrap()
+                .with_persistence_authority(authority.clone());
+        assert!(
+            channel
+                .accept_cli_login(fixture_login("new"))
+                .await
+                .is_err()
+        );
+        assert_eq!(channel.get_token().as_deref(), Some("fixture-old"));
+        assert_eq!(WeChatChannel::previous_scanner(&dir).unwrap().0, "old");
+        assert_eq!(
+            authority
+                .snapshot_config()
+                .channel_external_peers("wechat", "office"),
+            ["old"]
+        );
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir(&blocker).unwrap();
+        channel
+            .accept_cli_login(fixture_login("new"))
+            .await
+            .unwrap();
+        assert_eq!(WeChatChannel::previous_scanner(&dir).unwrap().0, "new");
+        assert_eq!(
+            authority
+                .snapshot_config()
+                .channel_external_peers("wechat", "office"),
+            ["new"]
+        );
     }
 
     #[tokio::test]
@@ -4189,18 +4781,63 @@ mod tests {
         assert!(!std::fs::read_to_string(path).unwrap().contains("second"));
     }
 
-    fn test_wechat_channel_for_api(api_base_url: String, state_dir: &Path) -> WeChatChannel {
-        let mut channel = WeChatChannel::new(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            None,
-            None,
-            Some(state_dir.to_path_buf()),
-        )
-        .unwrap();
-        channel.api_base_url = api_base_url;
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
-        channel
+    #[test]
+    fn relink_keeps_only_scanner_provenance_and_rotates_the_grant_once() {
+        let root = tempdir().unwrap();
+        let mut config = cli_config(root.path(), &[]);
+        config.channels.wechat.entry("office".into()).or_default();
+        let dir = root
+            .path()
+            .join(PAIRING_ROOT)
+            .join(format!("{}-test", uuid::Uuid::new_v4()));
+        config.channels.wechat.get_mut("office").unwrap().state_dir =
+            Some(dir.to_string_lossy().into_owned());
+        let grant = WeChatChannel::bind_login_sender(&mut config, "office", "old", false).unwrap();
+        let login = fixture_login("old");
+        login.persist_account(&dir, grant, None).unwrap();
+        WeChatChannel::prepare_relink(&config, "office").unwrap();
+        assert!(
+            WeChatChannel::prepare_relink(&config, "office")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!dir.join(ACCOUNT_FILE).exists());
+        let receipt = std::fs::read_to_string(dir.join(PREVIOUS_GRANT)).unwrap();
+        assert_eq!(receipt, r#"["old","wechat_office"]"#);
+        WeChatChannel::bind_login_sender(&mut config, "office", "new", false).unwrap();
+        assert_eq!(config.channel_external_peers("wechat", "office"), ["new"]);
+    }
+
+    #[test]
+    fn expiry_only_retires_the_rejected_login_and_preserves_grant_provenance() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let login = WeChatLogin {
+            token: "fixture-current".into(),
+            account_id: "fixture".into(),
+            user_id: Some("scanner".into()),
+            api_base_url: DEFAULT_API_BASE_URL.into(),
+        };
+        login
+            .persist_account(path, Some("office".into()), None)
+            .unwrap();
+        let lock = lock_account(path).unwrap();
+        assert!(WeChatChannel::expire_login(path, "fixture-current").is_err());
+        assert!(WeChatChannel::clear_persisted_login(path).is_err());
+        assert!(fixture_login("other").persist(path).is_err());
+        drop(lock);
+        WeChatChannel::expire_login(path, "fixture-previous").unwrap();
+        assert!(WeChatChannel::has_persisted_login(path));
+        assert_eq!(WeChatChannel::login_state(path), WeChatLoginState::Present);
+        WeChatChannel::expire_login(path, "fixture-current").unwrap();
+        assert!(!WeChatChannel::has_persisted_login(path));
+        assert_eq!(WeChatChannel::login_state(path), WeChatLoginState::Expired);
+        assert_eq!(
+            WeChatChannel::previous_scanner(path),
+            Some(("scanner".into(), Some("office".into())))
+        );
+        login.persist(path).unwrap();
+        assert_eq!(WeChatChannel::login_state(path), WeChatLoginState::Present);
     }
 
     #[tokio::test]
@@ -4221,7 +4858,7 @@ mod tests {
             .await;
 
         let state = tempdir().unwrap();
-        let channel = test_wechat_channel_for_api(server.uri(), state.path());
+        let channel = wechat_channel_for_mock(state.path().into(), server.uri());
         let err = channel
             .send_text("recipient", "hello", None)
             .await
@@ -4402,7 +5039,7 @@ mod tests {
         });
 
         let state = tempdir().unwrap();
-        let channel = test_wechat_channel_for_api(format!("http://{address}"), state.path());
+        let channel = wechat_channel_for_mock(state.path().into(), format!("http://{address}"));
         let err = tokio::time::timeout(
             Duration::from_secs(5),
             channel.send_text("recipient", "hello", None),
@@ -5599,6 +6236,32 @@ mod tests {
         ch
     }
 
+    #[tokio::test]
+    async fn non_success_http_response_still_handles_ilink_expiry() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "errcode": SESSION_EXPIRED_ERRCODE
+            })))
+            .mount(&server)
+            .await;
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join(ACCOUNT_FILE), br#"{"token":"test-token"}"#).unwrap();
+        let ch = wechat_channel_for_mock(root.path().into(), server.uri());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tokio::select! {
+            result = ch.listen(tx) => panic!("listener exited: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("expiry not handled"),
+            () = async {
+                while WeChatChannel::login_state(root.path()) != WeChatLoginState::Expired {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert!(!ch.has_token());
+    }
+
     fn getupdates_batch(cursor: &str, msgs: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "ret": 0,
@@ -6047,7 +6710,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let channel = test_wechat_channel_for_api(mock_server.uri(), temp.path());
+        let channel = wechat_channel_for_mock(temp.path().into(), mock_server.uri());
         assert_eq!(
             channel.reserve_pending_pairing_attempt("cursor", "new_user", "message-1"),
             None
