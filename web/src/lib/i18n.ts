@@ -1905,6 +1905,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agents_list.available_description': 'Agents you can chat with.',
     'agents_list.available_empty': 'No agents are available to your account.',
     'agent.availability_load_failed': "Couldn't check whether your account can use this agent.",
+    'agent.session_busy': 'This conversation is open in another tab. Close it there, then retry here.',
     'agent.conversation_limit': 'All your conversations are open in other tabs or panes. Close one, then try again.',
     'agent.conversation_ended': 'This conversation has ended. Its messages stay here; send a message to start a new conversation.',
     'agent.conversation_ends_with_page': 'This conversation ends when you leave or reload this page, or sign out.',

@@ -67,6 +67,9 @@ fn test_state(config: Config) -> AppState {
         config: authority.live_handle(),
         config_authority: authority.clone(),
         agent_lifecycle: authority.agent_lifecycle(),
+        acp_lifecycle: Arc::new(
+            zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+        ),
         model_provider: Arc::new(MockModelProvider),
         model: "test-model".into(),
         temperature: None,

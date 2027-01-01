@@ -3334,6 +3334,157 @@ mod tests {
         assert!(model_requests_with(&fixture._model, marker).await > 0);
     }
 
+    #[tokio::test]
+    async fn scoped_acp_second_reconnect_answers_pending_approval() {
+        let fixture = Fixture::with_config(asking_file_read).await;
+        let note = fixture
+            .config
+            .agent_workspace_dir("support")
+            .join("note.txt");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "second reconnect note").unwrap();
+        let addr = serve(fixture.router()).await;
+        let (cookie, _) = fixture.sign_in("alice").await;
+        let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap();
+        send_acp(
+            &mut origin,
+            2,
+            "session/prompt",
+            json!({
+                "sessionId":sid,"prompt":[{"type":"text","text":"please read the note"}],
+            }),
+        )
+        .await;
+        receive_acp_method(&mut origin, "session/request_permission").await;
+        origin.close(None).await.unwrap();
+        read_to_close(&mut origin).await;
+
+        let mut first = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+            .await
+            .unwrap();
+        let resume = call_acp(&mut first, 3, "session/resume", json!({"sessionId":sid})).await;
+        assert!(resume["result"].is_object(), "{resume}");
+        first.close(None).await.unwrap();
+        read_to_close(&mut first).await;
+
+        let mut second = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+            .await
+            .unwrap();
+        let resume = call_acp(&mut second, 4, "session/resume", json!({"sessionId":sid})).await;
+        assert!(resume["result"].is_object(), "{resume}");
+        let reattach = call_acp(
+            &mut second,
+            5,
+            "_zeroclaw/session/reattach",
+            json!({"sessionId":sid}),
+        )
+        .await;
+        assert_eq!(reattach["result"]["inFlight"], true, "{reattach}");
+        let replay = receive_acp_method(&mut second, "session/request_permission").await;
+        let allowed = replay["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["kind"] == "allow_once")
+            .unwrap();
+        second
+            .send(ClientMessage::Text(
+                json!({
+                    "jsonrpc":"2.0","id":replay["id"],
+                    "result":{"outcome":{"outcome":"selected","optionId":allowed["optionId"]}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let done = receive_acp_method(&mut second, "_zeroclaw/turn_complete").await;
+        assert_eq!(done["params"]["result"]["stopReason"], "end_turn", "{done}");
+    }
+
+    #[tokio::test]
+    async fn scoped_acp_adopted_load_sends_history_before_the_result() {
+        let fixture = Fixture::with_config(asking_file_read).await;
+        let note = fixture
+            .config
+            .agent_workspace_dir("support")
+            .join("note.txt");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "adopted load history").unwrap();
+        let addr = serve(fixture.router()).await;
+        let (cookie, _) = fixture.sign_in("alice").await;
+        let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+        let store =
+            zeroclaw_infra::acp_session_store::AcpSessionStore::new(&fixture.config.data_dir)
+                .unwrap();
+        store
+            .append_turn(
+                &sid,
+                &[
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(
+                        zeroclaw_api::model_provider::ChatMessage::user("saved hello"),
+                    ),
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(
+                        zeroclaw_api::model_provider::ChatMessage::assistant("saved reply"),
+                    ),
+                ],
+            )
+            .unwrap();
+        send_acp(
+            &mut origin,
+            2,
+            "session/prompt",
+            json!({
+                "sessionId":sid,"prompt":[{"type":"text","text":"please read the note"}],
+            }),
+        )
+        .await;
+        receive_acp_method(&mut origin, "session/request_permission").await;
+        origin.close(None).await.unwrap();
+        read_to_close(&mut origin).await;
+
+        let mut replacement = open_scoped_acp(addr, &cookie, Some("support"), Some(&sid))
+            .await
+            .unwrap();
+        send_acp(
+            &mut replacement,
+            3,
+            "session/load",
+            json!({"sessionId":sid}),
+        )
+        .await;
+        let mut saw_history = false;
+        let load = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = replacement.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+                if frame["method"] == "session/update"
+                    && frame["params"]["update"]["content"]["text"] == "saved hello"
+                {
+                    saw_history = true;
+                }
+                if frame["id"] == 3 {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("adopted session/load response");
+        assert!(load["result"].is_object(), "{load}");
+        assert!(
+            saw_history,
+            "adopted session/load must deliver saved history before the result: {load}"
+        );
+    }
+
     /// Drive `open` until the core has started creating its session behind
     /// the armed start gate, then drop it there, as a caller that gives up
     /// mid-creation does. Waiting on the gate, not a fixed timeout, keeps a
@@ -8598,6 +8749,14 @@ mod tests {
         }
     }
 
+    // For completed turns, wait for the live claim to be released before
+    // resuming on another socket. Dropping the socket alone races cleanup.
+    async fn close_acp_before_resume(mut socket: ChatSocket, sid: &str) {
+        let closed = call_acp(&mut socket, 4, "session/close", json!({"sessionId": sid})).await;
+        assert!(closed["result"].is_object(), "{closed}");
+        socket.close(None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn acp_codex_usage_availability_is_reported_to_operators_only() {
         use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
@@ -8637,6 +8796,7 @@ mod tests {
                 "{frame}"
             );
         }
+        close_acp_before_resume(scoped, sid).await;
         let mut scoped_resumed = open(addr, &alice, Some(sid)).await;
         let resumed = call_acp(
             &mut scoped_resumed,
@@ -8645,6 +8805,7 @@ mod tests {
             json!({"sessionId": sid}),
         )
         .await;
+        assert!(resumed["result"].is_object(), "{resumed}");
         assert!(
             resumed["result"]["_meta"]["zeroclaw"]
                 .get("codexUsageAvailable")
@@ -8668,6 +8829,7 @@ mod tests {
         assert_eq!(flag(&done["result"]), Some(false), "{done}");
 
         // The completion a reconnected socket replays carries it too.
+        close_acp_before_resume(admin, admin_sid).await;
         let mut replacement = open(addr, &root, Some(admin_sid)).await;
         let params = json!({"sessionId": admin_sid});
         let resumed = call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
@@ -8696,6 +8858,7 @@ mod tests {
         // After config moves the route onto Codex, reattaching to the earlier
         // turn must re-stamp the replay from the receiving socket's fresh route
         // rather than replaying the stale `false`.
+        close_acp_before_resume(replacement, admin_sid).await;
         let mut replayed_after_switch = open(addr, &root, Some(admin_sid)).await;
         let params = json!({"sessionId": admin_sid});
         let resumed = call_acp(
@@ -8725,6 +8888,7 @@ mod tests {
         let created = call_acp(&mut native, 2, "session/new", new_session).await;
         assert_eq!(flag(&created["result"]), Some(true), "{created}");
         let sid = created["result"]["sessionId"].as_str().unwrap();
+        close_acp_before_resume(native, sid).await;
         let mut restored = open(addr, &root, Some(sid)).await;
         let resumed = call_acp(
             &mut restored,
@@ -8769,13 +8933,15 @@ mod tests {
         );
 
         // A replayed failure is re-stamped from the receiving socket's route.
+        close_acp_before_resume(failing, failed_sid).await;
         for (provider, available) in [("openai.codex", true), ("openai.test-provider", false)] {
             fixture.state.publish_test_config(|config| {
                 config.agents.get_mut("support").unwrap().model_provider = provider.into();
             });
             let mut replacement = open(addr, &root, Some(failed_sid)).await;
             let params = json!({"sessionId": failed_sid});
-            call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+            let resumed = call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+            assert!(resumed["result"].is_object(), "{resumed}");
             call_acp(&mut replacement, 3, "_zeroclaw/session/reattach", params).await;
             let replayed = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
             assert_eq!(
@@ -8783,6 +8949,7 @@ mod tests {
                 Some(available),
                 "{replayed}"
             );
+            close_acp_before_resume(replacement, failed_sid).await;
         }
     }
 
@@ -8816,6 +8983,7 @@ mod tests {
             json!({"sessionId": sid, "prompt": "operator turn"}),
         )
         .await;
+        close_acp_before_resume(admin, sid).await;
         let mut restored = open_scoped_acp(addr, &root, Some("support"), Some(sid))
             .await
             .unwrap();
@@ -8855,6 +9023,7 @@ mod tests {
         )
         .await;
         assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        close_acp_before_resume(scoped, sid).await;
         let mut restored = open_scoped_acp(addr, &alice, Some("support"), Some(sid))
             .await
             .unwrap();
@@ -8954,9 +9123,11 @@ mod tests {
             provider.model = Some("replacement-model".into());
             config.agents.get_mut("support").unwrap().model_provider = "openai.replacement".into();
         });
+        close_acp_before_resume(origin, sid).await;
         let mut replacement = open_paired(addr, Some(sid)).await;
         let params = json!({"sessionId": sid});
-        call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+        let resumed = call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+        assert!(resumed["result"].is_object(), "{resumed}");
         let replayed = replay(&mut replacement, sid).await;
         assert_eq!(
             replayed["params"]["result"]["_meta"]["zeroclaw"]["activeRoute"],
@@ -8970,8 +9141,10 @@ mod tests {
 
         // A socket that stops being the operator before it reattaches gets the
         // completion without the route the originating socket was sent.
+        close_acp_before_resume(replacement, sid).await;
         let mut revoked = open_paired(addr, Some(sid)).await;
-        call_acp(&mut revoked, 2, "session/resume", params).await;
+        let resumed = call_acp(&mut revoked, 2, "session/resume", params).await;
+        assert!(resumed["result"].is_object(), "{resumed}");
         assert!(fixture.state.pairing.revoke_token("zc_paired"));
         let replayed = replay(&mut revoked, sid).await;
         let meta = &replayed["params"]["result"]["_meta"]["zeroclaw"];
