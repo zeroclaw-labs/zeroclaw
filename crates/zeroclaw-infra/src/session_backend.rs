@@ -153,6 +153,45 @@ pub struct SessionQuery {
     pub limit: Option<usize>,
 }
 
+/// Minimum number of message hits returned by a session search.
+pub const SESSION_SEARCH_MIN_LIMIT: usize = 1;
+/// Default number of message hits returned by a session search.
+pub const SESSION_SEARCH_DEFAULT_LIMIT: usize = 10;
+/// Upper bound on message hits returned by a session search.
+pub const SESSION_SEARCH_MAX_LIMIT: usize = 50;
+
+/// Parameters for [`SessionBackend::search_messages`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionMessageQuery {
+    /// Search terms. Whitespace separates terms, and any term may match.
+    pub query: String,
+    /// Maximum number of hits to return, clamped to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`].
+    pub limit: usize,
+    /// Restrict hits to one session key.
+    pub session_key: Option<String>,
+    /// Restrict hits to these message roles.
+    pub roles: Vec<String>,
+    /// Restrict hits to sessions owned by this agent alias. `None` leaves the
+    /// search unscoped and is for internal callers only.
+    pub agent_alias: Option<String>,
+}
+
+/// One message-level hit from [`SessionBackend::search_messages`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionMessageHit {
+    /// Session that holds the matching message.
+    pub session_key: String,
+    /// Row id of the matching message in the session transcript.
+    pub message_id: i64,
+    /// Author role stored with the message (`user`, `assistant`, or `tool`).
+    pub role: String,
+    /// Time the message was first persisted.
+    pub created_at: DateTime<Utc>,
+    /// Content around the first match, at most 300 characters.
+    pub snippet: String,
+}
+
 /// One persisted message with the optional `created_at` the backend
 /// stamped on it. JSONL / in-memory backends return `None`; SQLite
 /// returns the row's `created_at` column: the time that row was first
@@ -299,6 +338,28 @@ pub enum StaleSettlement {
     /// The backend cannot settle conditionally, so nothing was written.
     Unsupported,
 }
+
+/// What [`SessionBackend::reconcile_conversation_state`] should write, decided
+/// from the transcript and breadcrumb flag it was handed.
+#[derive(Debug)]
+pub enum ConversationReconciliation {
+    /// Leave the durable state as it is.
+    Unchanged,
+    /// Keep the stored rows, optionally adding one and setting the flag.
+    Amend {
+        append: Option<ChatMessage>,
+        breadcrumb_present: Option<bool>,
+    },
+    /// Replace the whole transcript and its flag.
+    Replace {
+        messages: Vec<ChatMessage>,
+        breadcrumb_present: bool,
+    },
+}
+
+/// Decision callback for [`SessionBackend::reconcile_conversation_state`].
+pub type ConversationDecision<'a> =
+    dyn FnMut(Vec<ChatMessage>, Option<bool>) -> ConversationReconciliation + 'a;
 
 /// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
@@ -622,6 +683,22 @@ pub trait SessionBackend: Send + Sync {
     /// Search sessions by keyword. Default returns empty (backends with FTS override).
     fn search(&self, _query: &SessionQuery) -> Vec<SessionMetadata> {
         Vec::new()
+    }
+
+    /// Search message content across sessions, newest first.
+    ///
+    /// Implementations must clamp `limit` to
+    /// [`SESSION_SEARCH_MIN_LIMIT`]..=[`SESSION_SEARCH_MAX_LIMIT`], honour the
+    /// optional session-key and role filters, and return hits only from
+    /// sessions owned by `query.agent_alias` when it is set. The default
+    /// returns no hits for backends without a searchable transcript index.
+    /// Search or storage failures must be returned as an error instead of an
+    /// empty hit list.
+    fn search_messages(
+        &self,
+        _query: &SessionMessageQuery,
+    ) -> std::io::Result<Vec<SessionMessageHit>> {
+        Ok(Vec::new())
     }
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
@@ -982,6 +1059,55 @@ pub trait SessionBackend: Send + Sync {
         }
         self.replace_conversation_state(session_key, messages, breadcrumb_present)?;
         Ok(true)
+    }
+
+    /// Read a session's transcript and breadcrumb flag, let `decide` choose
+    /// the correction, and write it. A backend that overrides this writes only
+    /// a decision taken on the state it replaces, with no other write to the
+    /// session in between.
+    ///
+    /// Nothing is created for an empty or missing transcript, and `decide` is
+    /// not called for one. It may be called twice: a first look that takes no
+    /// write lock, whose `Unchanged` is final, then the guarded one. If the
+    /// transcript is gone by then,
+    /// the second call receives an empty one and nothing is written. It runs
+    /// with the backend's guard possibly held and must not reenter storage.
+    ///
+    /// The JSONL backend excludes writers in this process only, and its
+    /// closing row and flag are two file writes, not one.
+    ///
+    /// The default implementation is a sequence of separate calls and is NOT
+    /// atomic: a write between the read and the replacement is lost. Both
+    /// built-in backends override it.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = self.get_session_trim_breadcrumb(session_key)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    self.append(session_key, &message)?;
+                }
+                match breadcrumb_present {
+                    Some(present) => self.set_session_trim_breadcrumb(session_key, present),
+                    None => Ok(()),
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => self.replace_conversation_state(session_key, &messages, breadcrumb_present),
+        }
     }
 
     /// Delete the recorded owner of `session_key` if it is still owned by

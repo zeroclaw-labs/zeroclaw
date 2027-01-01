@@ -9,6 +9,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSearchProvider {
     DuckDuckGo,
+    DuckDuckGoLite,
     Brave,
     SearXNG,
     Tavily,
@@ -30,12 +31,14 @@ pub enum WebSearchProvider {
     Codex,
     Exa,
     Gainflow,
+    AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::DuckDuckGo,
+        Self::DuckDuckGoLite,
         Self::Brave,
         Self::Tavily,
         Self::SearXNG,
@@ -57,6 +60,7 @@ impl WebSearchProvider {
         Self::Codex,
         Self::Exa,
         Self::Gainflow,
+        Self::AimlApi,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -66,6 +70,7 @@ impl WebSearchProvider {
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::DuckDuckGo => "duckduckgo",
+            Self::DuckDuckGoLite => "duckduckgo-lite",
             Self::Brave => "brave",
             Self::SearXNG => "searxng",
             Self::Tavily => "tavily",
@@ -87,6 +92,7 @@ impl WebSearchProvider {
             Self::Codex => "codex",
             Self::Exa => "exa",
             Self::Gainflow => "gainflow",
+            Self::AimlApi => "aimlapi",
         }
     }
 
@@ -99,6 +105,7 @@ impl WebSearchProvider {
             "" | "default" | "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => {
                 Self::DuckDuckGo
             }
+            "duckduckgo-lite" | "duckduckgo_lite" | "ddg-lite" | "ddg_lite" => Self::DuckDuckGoLite,
             "brave" | "brave-search" | "brave_search" => Self::Brave,
             "searxng" | "searx" | "searx-ng" | "searx_ng" => Self::SearXNG,
             "tavily" | "tavily-search" | "tavily_search" => Self::Tavily,
@@ -124,6 +131,7 @@ impl WebSearchProvider {
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
             "gainflow" | "gainflow-search" | "gainflow_search" => Self::Gainflow,
+            "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
         Some(provider)

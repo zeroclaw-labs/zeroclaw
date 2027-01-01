@@ -114,6 +114,10 @@ impl Acp {
         self.inner.focus_session(session_id).await
     }
 
+    pub(crate) fn finish_mouse_drag(&mut self) {
+        self.inner.finish_mouse_drag();
+    }
+
     pub(crate) fn finish_transcript_drag_if_released(&mut self, mouse: &MouseEvent) {
         self.inner.finish_transcript_drag_if_released(mouse);
     }

@@ -205,6 +205,56 @@ struct AgentTotals {
     request_count: u64,
 }
 
+/// Only the attempt recorder knows whether the adapter reported zero or
+/// omitted the counter. Existing tracker callers supply normalized usage.
+#[derive(Default)]
+struct LedgerContext {
+    conversation_id: Option<String>,
+    cached_input_tokens_reported: Option<bool>,
+}
+
+/// Dashboard projection; keep the public normalized record and stats types unchanged.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ConversationUsageReport {
+    #[serde(flatten)]
+    pub stats: ConversationCostStats,
+    /// Input tokens in requests with an observed cache-read count, including zero.
+    pub cache_reported_input_tokens: u64,
+    /// Sum over reporting requests only. Never added to output, total or spend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_request_count: usize,
+}
+
+/// Mirror `CostRecord` at the ledger boundary. Deserialize the nested usage
+/// directly: flattening here would buffer every record under the storage lock.
+#[derive(serde::Deserialize)]
+struct ConversationRow {
+    id: String,
+    usage: TokenUsage,
+    session_id: String,
+    conversation_id: Option<String>,
+    agent_alias: Option<String>,
+    #[serde(rename = "goal_task_id", alias = "task_id")]
+    task_id: Option<String>,
+    // A non-boolean extension must not make an otherwise readable cost disappear.
+    #[serde(default)]
+    cached_input_tokens_reported: serde_json::Value,
+}
+
+impl ConversationRow {
+    fn into_record(self) -> CostRecord {
+        CostRecord {
+            id: self.id,
+            usage: self.usage,
+            session_id: self.session_id,
+            conversation_id: self.conversation_id,
+            agent_alias: self.agent_alias,
+            task_id: self.task_id,
+        }
+    }
+}
+
 impl CostTracker {
     /// Create a new cost tracker.
     pub fn new(config: CostConfig, workspace_dir: &Path) -> Result<Self> {
@@ -642,7 +692,36 @@ impl CostTracker {
             usage,
             agent_alias,
             task_id,
-            conversation_id,
+            LedgerContext {
+                conversation_id,
+                ..Default::default()
+            },
+            true,
+            File::sync_all,
+        )
+    }
+
+    /// As `record_usage_attributed`, preserving the presence of a cache-read
+    /// count before pricing normalized it. A positive count is always reported.
+    /// The flag affects the ledger only.
+    pub fn record_provider_usage_attributed(
+        &self,
+        usage: TokenUsage,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+        cached_input_tokens_reported: bool,
+    ) -> Result<()> {
+        let cached_input_tokens_reported =
+            cached_input_tokens_reported || usage.cached_input_tokens > 0;
+        self.record_usage_with_owned_task_attribution_inner_with_sync(
+            usage,
+            agent_alias,
+            task_id,
+            LedgerContext {
+                conversation_id,
+                cached_input_tokens_reported: Some(cached_input_tokens_reported),
+            },
             true,
             File::sync_all,
         )
@@ -668,7 +747,7 @@ impl CostTracker {
             usage,
             agent_alias,
             task_id,
-            None,
+            LedgerContext::default(),
             honor_enabled,
             File::sync_all,
         )
@@ -679,7 +758,7 @@ impl CostTracker {
         usage: TokenUsage,
         agent_alias: Option<&str>,
         task_id: Option<String>,
-        conversation_id: Option<String>,
+        context: LedgerContext,
         honor_enabled: bool,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -711,7 +790,7 @@ impl CostTracker {
         let recorded_alias = effective_alias.clone();
         let record =
             CostRecord::with_attribution(&self.session_id, effective_alias.clone(), task_id, usage)
-                .with_conversation_id(conversation_id);
+                .with_conversation_id(context.conversation_id);
         // The UTC day this record belongs to. The ledger's rebuild folds
         // the row into this day's aggregates and no other day's, so the
         // descendant accumulator keys on the same day and the two agree
@@ -719,7 +798,11 @@ impl CostTracker {
         let record_day = record.usage.timestamp.naive_utc().date();
 
         let mut storage = self.lock_storage();
-        let append_outcome = storage.add_record_with_sync(record, sync_file)?;
+        let append_outcome = storage.add_record_with_sync(
+            record,
+            context.cached_input_tokens_reported,
+            sync_file,
+        )?;
 
         {
             let mut totals = self.lock_session_totals();
@@ -902,17 +985,43 @@ impl CostTracker {
         &self,
         conversation_ids: &[&str],
     ) -> Result<ConversationCostStats> {
+        Ok(self.get_conversation_usage(conversation_ids)?.stats)
+    }
+
+    /// Include reporting coverage in the same ledger scan as the chat totals.
+    pub fn get_conversation_usage(
+        &self,
+        conversation_ids: &[&str],
+    ) -> Result<ConversationUsageReport> {
         let storage = self.lock_storage();
-        let mut stats = ConversationCostStats::default();
-        storage.for_each_record(|record| {
-            if !record
+        let mut report = ConversationUsageReport::default();
+        let stats = &mut report.stats;
+        storage.for_each_row(|row: ConversationRow| {
+            if !row
                 .conversation_id
                 .as_deref()
                 .is_some_and(|id| conversation_ids.contains(&id))
             {
                 return;
             }
+            let reported = row.cached_input_tokens_reported.as_bool() == Some(true);
+            let record = row.into_record();
             let usage = &record.usage;
+            // Positive counts predate the marker. A legacy zero is ambiguous.
+            if usage.cached_input_tokens > 0 || reported {
+                report.cache_reported_input_tokens = report
+                    .cache_reported_input_tokens
+                    .saturating_add(usage.input_tokens);
+            }
+            if let Some(tokens) = usage.reasoning_tokens {
+                report.reasoning_tokens = Some(
+                    report
+                        .reasoning_tokens
+                        .unwrap_or_default()
+                        .saturating_add(tokens),
+                );
+                report.reasoning_request_count += 1;
+            }
             stats.cost_usd += usage.cost_usd;
             stats.input_tokens += usage.input_tokens;
             stats.output_tokens += usage.output_tokens;
@@ -926,7 +1035,7 @@ impl CostTracker {
         stats.unpriced_tokens = stats.by_model.values().fold(0, |total, model| {
             total.saturating_add(model.unpriced_tokens)
         });
-        Ok(stats)
+        Ok(report)
     }
 
     fn get_summary_filtered(&self, agent_filter: Option<&str>) -> Result<CostSummary> {
@@ -1390,14 +1499,11 @@ impl CostStorage {
         })
     }
 
-    fn recover_concatenated_records<F>(
+    fn recover_concatenated_records<T: serde::de::DeserializeOwned>(
         input: &str,
-        mut on_record: F,
-    ) -> Result<(), serde_json::Error>
-    where
-        F: FnMut(CostRecord),
-    {
-        for value in serde_json::Deserializer::from_str(input).into_iter::<CostRecord>() {
+        mut on_record: impl FnMut(T),
+    ) -> Result<(), serde_json::Error> {
+        for value in serde_json::Deserializer::from_str(input).into_iter::<T>() {
             on_record(value?);
         }
         Ok(())
@@ -1409,10 +1515,14 @@ impl CostStorage {
     /// concatenated-record recovery also fails leaves unreadable bytes
     /// behind. Callers use that count to report the ledger as incomplete;
     /// the raw lines are never rewritten.
-    fn for_each_record<F>(&self, mut on_record: F) -> Result<usize>
-    where
-        F: FnMut(CostRecord),
-    {
+    fn for_each_record(&self, on_record: impl FnMut(CostRecord)) -> Result<usize> {
+        self.for_each_row(on_record)
+    }
+
+    fn for_each_row<T: serde::de::DeserializeOwned>(
+        &self,
+        mut on_record: impl FnMut(T),
+    ) -> Result<usize> {
         if !self.path.exists() {
             return Ok(0);
         }
@@ -1436,7 +1546,7 @@ impl CostStorage {
                 continue;
             }
 
-            match serde_json::from_str::<CostRecord>(trimmed) {
+            match serde_json::from_str::<T>(trimmed) {
                 Ok(record) => on_record(record),
                 Err(parse_error) => {
                     if let Err(recovery_error) =
@@ -1531,6 +1641,7 @@ impl CostStorage {
     fn add_record_with_sync(
         &mut self,
         record: CostRecord,
+        cached_input_tokens_reported: Option<bool>,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
@@ -1541,7 +1652,19 @@ impl CostStorage {
             .open(&self.path)
             .with_context(|| format!("Failed to open cost storage at {}", self.path.display()))?;
 
-        let mut line = serde_json::to_string(&record)?;
+        // Ledger-only metadata: keep both published Rust structs source
+        // compatible. Readers aggregating normalized counts ignore the flag.
+        #[derive(serde::Serialize)]
+        struct LedgerRow<'a> {
+            #[serde(flatten)]
+            record: &'a CostRecord,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cached_input_tokens_reported: Option<bool>,
+        }
+        let mut line = serde_json::to_string(&LedgerRow {
+            record: &record,
+            cached_input_tokens_reported,
+        })?;
         line.push('\n');
         file.write_all(line.as_bytes())
             .with_context(|| format!("Failed to write cost record to {}", self.path.display()))?;
@@ -1957,6 +2080,78 @@ mod tests {
     }
 
     #[test]
+    fn conversation_coverage_distinguishes_zero_missing_and_legacy_after_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let row = |chat: &str, input, cached, reported: Option<bool>, reasoning| {
+            let mut usage = TokenUsage::new("fixture", input, 10, cached, 0., 0., 0.);
+            usage.reasoning_tokens = reasoning;
+            let record = CostRecord::new("fixture", usage).with_conversation_id(Some(chat.into()));
+            let mut value = serde_json::to_value(record).unwrap();
+            if let Some(flag) = reported {
+                value["cached_input_tokens_reported"] = flag.into();
+            }
+            value.to_string()
+        };
+        let content = format!(
+            "{}{}\n{}\n{}\n{}\n{}\n",
+            row("gw_a", 30, 0, Some(true), Some(0)),
+            row("a", 70, 20, None, Some(8)),
+            row("a", 100, 0, Some(false), None),
+            row("a", 200, 0, None, None),
+            row("b", 500, 300, Some(true), Some(100)),
+            row("c", 1, 0, None, None)
+        );
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        std::fs::write(&path, &content).unwrap();
+        let report = tracker.get_conversation_usage(&["gw_a", "a"]).unwrap();
+        assert_eq!(report.stats.request_count, 4);
+        assert_eq!(report.stats.input_tokens, 400);
+        assert_eq!(report.stats.cached_input_tokens, 20);
+        assert_eq!(report.cache_reported_input_tokens, 100);
+        assert_eq!(report.reasoning_tokens, Some(8));
+        assert_eq!(report.reasoning_request_count, 2);
+        assert_eq!(report.stats.output_tokens, 40);
+        assert_eq!(report.stats.total_tokens, 440);
+        let unknown = tracker.get_conversation_usage(&["c"]).unwrap();
+        assert_eq!(unknown.cache_reported_input_tokens, 0);
+        assert_eq!(unknown.reasoning_tokens, None);
+        assert_eq!(unknown.reasoning_request_count, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn conversation_report_keeps_valid_prefix_and_ignores_non_boolean_markers() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let mut usage = TokenUsage::new("fixture", 10, 3, 0, 0., 0., 0.);
+        usage.reasoning_tokens = Some(2);
+        let record = CostRecord::new("fixture", usage).with_conversation_id(Some("a".into()));
+        let mut row = serde_json::to_value(record).unwrap();
+        let mut content = String::new();
+        for marker in serde_json::json!(["true", 1, {}, null, true])
+            .as_array()
+            .unwrap()
+        {
+            row["cached_input_tokens_reported"] = marker.clone();
+            content.push_str(&row.to_string());
+        }
+        content.push_str("{bad tail\n");
+        std::fs::write(&path, &content).unwrap();
+        let report = tracker.get_conversation_usage(&["a"]).unwrap();
+        assert_eq!(report.stats.request_count, 5);
+        assert_eq!(report.stats.input_tokens, 50);
+        assert_eq!(report.cache_reported_input_tokens, 10);
+        assert_eq!(report.reasoning_tokens, Some(10));
+        assert_eq!(report.reasoning_request_count, 5);
+        let storage = tracker.lock_storage();
+        assert_eq!(storage.for_each_row(|_: ConversationRow| {}).unwrap(), 1);
+        assert_eq!(storage.for_each_record(|_| {}).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
     fn recovers_concatenated_records_from_legacy_ledger() {
         let tmp = TempDir::new().unwrap();
         // Write two real, valid records through the normal (now-atomic) path.
@@ -2001,8 +2196,9 @@ mod tests {
         );
         let mut recovered = Vec::new();
 
-        let result =
-            CostStorage::recover_concatenated_records(&input, |record| recovered.push(record));
+        let result = CostStorage::recover_concatenated_records::<CostRecord>(&input, |record| {
+            recovered.push(record)
+        });
 
         assert!(result.is_ok());
         assert_eq!(recovered.len(), 2);
@@ -2016,8 +2212,9 @@ mod tests {
         let input = format!("{}{{malformed", serde_json::to_string(&record).unwrap());
         let mut recovered = Vec::new();
 
-        let result =
-            CostStorage::recover_concatenated_records(&input, |record| recovered.push(record));
+        let result = CostStorage::recover_concatenated_records::<CostRecord>(&input, |record| {
+            recovered.push(record)
+        });
 
         assert!(result.is_err());
         assert_eq!(recovered.len(), 1);
@@ -2029,10 +2226,72 @@ mod tests {
         let mut recovered = Vec::new();
 
         let result =
-            CostStorage::recover_concatenated_records("not-json", |record| recovered.push(record));
+            CostStorage::recover_concatenated_records::<CostRecord>("not-json", |record| {
+                recovered.push(record)
+            });
 
         assert!(result.is_err());
         assert!(recovered.is_empty());
+    }
+
+    #[test]
+    fn normalized_usage_keeps_the_original_ledger_shape() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        tracker
+            .record_usage_attributed(
+                TokenUsage::new("fixture", 10, 2, 0, 1.0, 1.0, 1.0),
+                Some("fixture"),
+                Some("job".into()),
+                Some("conversation".into()),
+            )
+            .unwrap();
+        let line = std::fs::read_to_string(tmp.path().join("state/costs.jsonl")).unwrap();
+        let record: CostRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(record.conversation_id.as_deref(), Some("conversation"));
+        assert_eq!(record.task_id.as_deref(), Some("job"));
+        assert_eq!(line.trim_end(), serde_json::to_string(&record).unwrap());
+        assert!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("cached_input_tokens_reported")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ledger_cache_marker_preserves_recovery_and_positive_counts() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        for cached in [0, 4] {
+            let usage = TokenUsage::new("fixture", 10, 2, cached, 1.0, 1.0, 1.0);
+            tracker
+                .record_provider_usage_attributed(usage, None, None, None, false)
+                .unwrap();
+        }
+        drop(tracker);
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let flags: Vec<_> = original.lines().map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["cached_input_tokens_reported"].as_bool()
+        }).collect();
+        assert_eq!(flags, [Some(false), Some(true)]);
+        let storage = CostStorage::new(&path).unwrap();
+        let mut counts = Vec::new();
+        assert_eq!(
+            storage
+                .for_each_record(|r| counts.push(r.usage.cached_input_tokens))
+                .unwrap(),
+            0
+        );
+        assert_eq!(counts, [0, 4]);
+        let mut recovered = Vec::new();
+        CostStorage::recover_concatenated_records::<CostRecord>(&original.replace('\n', ""), |r| {
+            recovered.push(r.usage.cached_input_tokens)
+        })
+        .unwrap();
+        assert_eq!(recovered, counts);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
@@ -2064,7 +2323,7 @@ mod tests {
                 usage,
                 None,
                 Some("task-a".to_string()),
-                None,
+                LedgerContext::default(),
                 true,
                 fail_sync,
             )

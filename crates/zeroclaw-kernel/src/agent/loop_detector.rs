@@ -44,8 +44,8 @@ impl Default for LoopDetectorConfig {
 pub enum LoopDetectionResult {
     /// No pattern detected — continue normally.
     Ok,
-    /// A suspicious pattern was detected; the caller should inject a
-    /// system-level nudge message into the conversation.
+    /// A suspicious pattern was detected; the caller should pass
+    /// this advice to the model with the next request.
     Warning(String),
     /// The tool call should be refused (output replaced with an error).
     Block(String),

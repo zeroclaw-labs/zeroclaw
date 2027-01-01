@@ -38,6 +38,7 @@ image = { version = "0.25", default-features = false, features = ["png", "tiff",
 infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
 nanohtml2text = "0.2"
+html5ever = { version = "0.40", optional = true }
 parking_lot = "0.12"
 probe-rs = { version = "0.32", optional = true }
 regex = "1.10"
@@ -53,6 +54,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # response caps.
 flate2 = "1.1"
 brotli = "8.0"
+# Non-UTF-8 `charset` decoding for the same two readers.
+encoding_rs = "0.8"
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 sha2 = "0.10"
@@ -87,7 +90,7 @@ libc = "0.2"
 task-ssh-broker = ["tokio/signal"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
-tools-external = ["zeroclaw-config/tools-external"]
+tools-external = ["zeroclaw-config/tools-external", "dep:html5ever"]
 probe = ["dep:probe-rs"]
 # SaaS and coding-CLI integrations. Each is opt-in; the root crate forwards
 # one `tool-*` feature per integration and bundles them as `tools-saas` and

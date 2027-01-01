@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 /// and the wording is not.
 pub const VERIFIABLE_INTENT_TOOL_WITHHELD: &str = "verifiable_intent_tool_withheld";
 
+/// Stable code for `memory.backend = "mysql.<alias>"` resolving to the legacy
+/// `[storage.mariadb.<alias>]` entry because `[storage.mysql.<alias>]` is
+/// absent.
+pub const MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK: &str = "memory_mysql_legacy_storage_fallback";
+
 /// Stable code for the empty `server_fallback_models` entry notice.
 pub const EMPTY_SERVER_FALLBACK_MODEL: &str = "empty_server_fallback_model";
 
@@ -89,6 +94,10 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   notice about lost capability, not a fail-open alarm. `"all"` admits every
 ///   group before and after, and `"ignore"` rejects every group before and
 ///   after under BOTH modes, so neither is reported.
+/// - `memory_mysql_legacy_storage_fallback`: `memory.backend` names
+///   `mysql.<alias>` and only `[storage.mariadb.<alias>]` exists, so the
+///   canonical `[storage.mysql.<alias>]` entry is missing. The config still
+///   resolves for backward compatibility, but the path is deprecated.
 /// - `email_smtp_partially_configured`: exactly one of `smtp_host` and
 ///   `from_address` is set on an enabled email channel. SMTP needs both, so
 ///   the channel loads and reads mail but refuses every outbound send until
@@ -145,6 +154,15 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   this condition; the warning carries the same removal notice and
 ///   migration path to surfaces that do not run validation, such as
 ///   `zeroclaw doctor`.
+/// - `speech_to_speech_provider_retention`: a `[channels.speech_to_speech.<alias>]`
+///   is `enabled = true`. A live session sends caller audio, and the
+///   transcripts/prompts derived from it, to the configured speech backend
+///   provider (e.g. Google Gemini Live), which may retain that data; session
+///   resumption can extend retention (on the order of ~24h beyond a single
+///   session). The notice also states that enabled input/output transcription
+///   is billed as text tokens on top of the audio usage. Raised once per
+///   enabled alias (see `Config::collect_speech_to_speech_warnings` in
+///   `schema.rs`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ValidationWarning {

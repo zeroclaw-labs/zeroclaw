@@ -68,6 +68,8 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 tool-composio-params-argument = 'params' must be a JSON object keyed by the action's parameter names
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
+tool-content-search-bool-argument = '{ $param }' must be a boolean (true or false)
+tool-content-search-integer-argument = '{ $param }' must be a non-negative whole number
 
 tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', use schedule={"{"}"kind":"after","after_seconds":...{"}"}; the runtime resolves it with the live clock when the tool executes. To deliver output to a configured channel, set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. For webhook deliveries that must thread through the originating conversation, also set delivery.thread_id="<reply_target>". Omitted delivery defaults to the current conversation only in supported channel turns with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
 tool-cron-add-param-delivery = Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.
@@ -227,7 +229,7 @@ tool-memory-purge-session = Purged { $count } memories from session '{ $session_
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
-tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). Private memory and other backends keep their native search.
+tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). On shared SQLite memory, explicitly requesting embedding or hybrid can send the query text to the configured embedding provider, even when bm25 is the default. Private memory and other backends keep their native search.
 tool-memory-recall-invalid-search-mode = Invalid search_mode. Use bm25, embedding, or hybrid.
 
 tool-memory-store = Store a fact, preference, or note in long-term memory. Use category 'core' for permanent facts, 'daily' for session notes, 'conversation' for chat context, or a custom category name.
@@ -285,6 +287,13 @@ tool-sessions-send-output-appended-alias = Legacy content appended to session '{
 tool-sessions-send-error-append = Failed to append content to session history: { $error }
 tool-sessions-send-error-acp-unsupported = { $tool } does not support { $channel } sessions because durable transcript writes do not deliver messages to the live { $product } session.
 tool-sessions-current-channel = Channel: { $channel }
+tool-sessions-search = Search the calling agent's past session messages by keyword. Returns a JSON array of hits, newest first, with session key, message id, role, creation time, and a short content snippet.
+tool-sessions-search-param-query = Search terms to match against message content
+tool-sessions-search-param-limit = Max hits to return, from { $min } to { $max } (default: { $default })
+tool-sessions-search-param-session-key = Restrict the search to one session key
+tool-sessions-search-param-roles = Restrict hits to these message roles
+tool-sessions-search-error-empty-query = query must not be empty
+tool-sessions-search-error-search = Session search failed: { $err }
 
 tool-screenshot = Capture a screenshot of the current screen. Returns the saved file path.
 tool-browser-screenshot-error-path-not-allowed = Screenshot path '{ $path }' is not in the workspace allowlist
@@ -438,6 +447,15 @@ tool-web-search-tool-error-gainflow-config-parse = Failed to parse config file {
 tool-web-search-tool-error-gainflow-config-parse-line = , line={ $line }
 tool-web-search-tool-error-gainflow-invalid-response = Invalid Gainflow API response
 tool-web-search-tool-gainflow-no-title = No title
+tool-web-search-tool-error-aimlapi-api-key-not-configured = AI/ML API key not configured. Set [web_search] aimlapi_api_key in config.toml (or ZEROCLAW_web_search__aimlapi_api_key). Obtain one at https://aimlapi.com/app/keys
+tool-web-search-tool-error-aimlapi-api-key-decrypted-empty = AI/ML API key not configured (decrypted value is empty)
+tool-web-search-tool-error-aimlapi-config-read = Failed to read config file { $path } for AI/ML API key: { $error }
+tool-web-search-tool-error-aimlapi-config-parse = Failed to parse config file { $path } for AI/ML API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-aimlapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-aimlapi-invalid-response = Invalid AI/ML API Toolbox response
+tool-web-search-tool-error-aimlapi-api = AI/ML API web search returned an error: { $message }
+tool-web-search-tool-aimlapi-no-title = No title
+tool-web-search-tool-aimlapi-no-error-details = (no message)
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 
