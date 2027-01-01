@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
 
+pub mod dispatch;
+
 // Re-export from zeroclaw-config.
 pub use crate::autonomy::AutonomyLevel;
 
@@ -335,13 +337,20 @@ impl Clone for PerSenderTracker {
     }
 }
 
+/// Equal when they count into the same buckets.
+impl PartialEq for PerSenderTracker {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.buckets, &other.buckets)
+    }
+}
+
 impl Default for PerSenderTracker {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SecurityPolicy {
     pub autonomy: AutonomyLevel,
     /// Name of the risk profile this policy was built from. Used to gate
@@ -664,6 +673,12 @@ pub(crate) fn default_allowed_commands() -> Vec<String> {
 }
 
 /// Default forbidden paths for Unix platforms.
+///
+/// `/mnt`, `/media` and `/run/media` cover WSL DrvFs mounts (`/mnt/c`, …),
+/// removable volumes and udisks mounts so a Full-autonomy agent cannot roam
+/// Windows homes or other host volumes the Unix defaults would otherwise leave
+/// open. A more-specific workspace or `allowed_roots` entry under those trees
+/// still wins by depth.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
     vec![
@@ -687,6 +702,9 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         // secrets mounts, per-user runtime dirs), so it needs its own entry.
         "/run".into(),
         "/tmp".into(),
+        "/mnt".into(),
+        "/media".into(),
+        "/run/media".into(),
         "~/.ssh".into(),
         "~/.gnupg".into(),
         "~/.aws".into(),
@@ -749,6 +767,7 @@ fn is_default_forbidden_entry(entry: &str) -> bool {
 
 /// Default forbidden paths for Windows platforms.
 ///
+/// All drive roots are denied unless a narrower workspace or allowed root wins.
 /// System roots come from the environment (`SYSTEMROOT`, `ProgramFiles`, …)
 /// with English `C:\…` fallbacks so relocated installs stay covered. Secret
 /// trees that Unix defaults protect via `~/.gnupg` / `~/.config` are named
@@ -760,7 +779,9 @@ fn is_default_forbidden_entry(entry: &str) -> bool {
 pub(crate) fn windows_default_forbidden_paths_with(
     getenv: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = (b'A'..=b'Z')
+        .map(|letter| format!("{}:\\", letter as char))
+        .collect();
 
     let push_unique = |paths: &mut Vec<String>, value: String| {
         if !value.is_empty()
@@ -862,6 +883,145 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
     windows_default_forbidden_paths_with(&|key| std::env::var(key).ok())
 }
 
+/// True when `text` names a Windows UNC share (`\\server\share` / `//server/share`,
+/// including the `\\?\UNC\` long form).
+///
+/// Local extended paths such as `\\?\D:\data\report.txt` are **not** UNC.
+/// Comparison is byte-oriented so malformed UTF-8 / emoji after `\\?\` cannot panic.
+fn path_text_is_unc(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let unc_style =
+        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    if !unc_style {
+        return false;
+    }
+    let rest = &bytes[2..];
+    // Device namespace `\\.\...` is not a network share.
+    if rest.len() >= 2 && rest[0] == b'.' && (rest[1] == b'\\' || rest[1] == b'/') {
+        return false;
+    }
+    // Extended path `\\?\...`
+    if rest.len() >= 2 && rest[0] == b'?' && (rest[1] == b'\\' || rest[1] == b'/') {
+        let after = &rest[2..];
+        // `\\?\UNC\server\share` (and `\\?\unc\...`)
+        if after.len() >= 3 && after[..3].eq_ignore_ascii_case(b"UNC") {
+            return after.len() == 3 || after.get(3).is_some_and(|b| *b == b'\\' || *b == b'/');
+        }
+        // `\\?\C:\...` and other local extended spellings are not UNC.
+        return false;
+    }
+    // Ordinary UNC: at least `\\server\share` (two non-empty components).
+    let mut components = 0usize;
+    let mut i = 0usize;
+    while i < rest.len() {
+        while i < rest.len() && (rest[i] == b'\\' || rest[i] == b'/') {
+            i += 1;
+        }
+        if i >= rest.len() {
+            break;
+        }
+        while i < rest.len() && rest[i] != b'\\' && rest[i] != b'/' {
+            i += 1;
+        }
+        components += 1;
+        if components >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_is_unc(path: &Path) -> bool {
+    // `cfg!` keeps `path_text_is_unc` referenced on every target so non-Windows
+    // builds do not warn about an unused helper that Windows path checks need.
+    if cfg!(windows) {
+        path_text_is_unc(&path.to_string_lossy())
+    } else {
+        let _ = path;
+        false
+    }
+}
+
+/// Normalize genuine Windows spellings into the same policy namespace on both
+/// sides of a comparison. Native Unix paths retain literal backslashes and case.
+/// Drive paths also occur in string-only checks on non-Windows hosts.
+fn windows_policy_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let mut normalized = text.replace('/', "\\");
+    let mut extended = false;
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        if has_windows_drive_prefix(rest) && !is_windows_drive_relative(rest) {
+            normalized = rest.to_owned();
+            extended = true;
+        } else if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            normalized = format!(r"\\{}", &rest[4..]);
+            extended = true;
+        }
+    }
+    if cfg!(windows)
+        || extended
+        || has_windows_drive_prefix(text)
+        || (text.starts_with(r"\\") && path_text_is_unc(text))
+    {
+        Some(collapse_windows_dot_segments(&normalized).to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// `D:\work\.\private` and `D:\work\\private` name the same file as
+/// `D:\work\private`, but a plain string comparison would not see the nested
+/// forbid they belong to. Drop `.` and empty segments so both sides of a prefix
+/// comparison use the same spelling. `..` is deliberately kept: the callers
+/// that reject traversal still need to see it.
+fn collapse_windows_dot_segments(normalized: &str) -> String {
+    let (unc_prefix, rest) = match normalized.strip_prefix(r"\\") {
+        Some(rest) => (r"\\", rest),
+        None => ("", normalized),
+    };
+    let mut collapsed = String::with_capacity(normalized.len());
+    collapsed.push_str(unc_prefix);
+    let mut has_segment = false;
+    for segment in rest.split('\\') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if has_segment {
+            collapsed.push('\\');
+        }
+        collapsed.push_str(segment);
+        has_segment = true;
+    }
+    collapsed
+}
+
+/// Prefix matching and specificity must use the same path namespace. A single
+/// backslash in a Unix filename is not a separator or a reason to fold case.
+fn path_starts_with_policy_prefix(path: &Path, prefix: &Path) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+    match (windows_policy_path(path), windows_policy_path(prefix)) {
+        (Some(path), Some(prefix)) => {
+            let prefix = prefix.trim_end_matches('\\');
+            if prefix.is_empty() {
+                return path == prefix;
+            }
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('\\'))
+        }
+        _ => false,
+    }
+}
+
 fn roots_contain(roots: &[PathBuf], expanded: &Path) -> bool {
     roots.iter().any(|root| {
         let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
@@ -885,16 +1045,32 @@ fn path_contains(parent: &Path, child: &Path) -> bool {
 /// broad `allowed_roots` entry denies, while an `allowed_roots` entry nested
 /// under a broad default forbidden root (e.g. `/home`) still allows.
 fn prefix_match_depth(prefix: &Path, target: &Path) -> Option<usize> {
-    if target.starts_with(prefix) {
-        Some(
-            prefix
-                .components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .count(),
-        )
-    } else {
-        None
+    if !path_starts_with_policy_prefix(target, prefix) {
+        return None;
     }
+    if let Some(windows) = windows_policy_path(prefix) {
+        // Drive and UNC prefixes identify a namespace, not a child directory.
+        // Count Windows components even when reviewing lexical paths on Unix.
+        let (rest, skip) = if has_windows_drive_prefix(&windows) {
+            (&windows[2..], 0)
+        } else if let Some(rest) = windows.strip_prefix(r"\\") {
+            (rest, 2) // server and share form the UNC root
+        } else {
+            (windows.as_str(), 0)
+        };
+        return Some(
+            rest.split('\\')
+                .filter(|part| !part.is_empty() && *part != ".")
+                .skip(skip)
+                .count(),
+        );
+    }
+    Some(
+        prefix
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count(),
+    )
 }
 
 /// Namespace in which competing path-policy rules are compared.
@@ -4905,6 +5081,15 @@ fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
     }
 }
 
+/// Whether `allowed` already grants what `entry` does. A blank entry grants
+/// nothing, so any list covers it.
+fn allowlist_covers(allowed: &[String], entry: &str) -> bool {
+    parse_allowlist_entry(entry).is_none()
+        || allowed
+            .iter()
+            .any(|other| command_allowlist_entries_equivalent(other, entry))
+}
+
 fn is_allowlist_entry_match(
     entry: AllowlistEntry<'_>,
     executable: &str,
@@ -6700,7 +6885,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Expand "~" for consistent matching with forbidden paths and allowlists.
+        // Expand "~"; the matcher normalizes Windows targets and roots together.
         let expanded_path = expand_user_path(path);
 
         // The host null device is always permitted regardless of workspace or
@@ -6710,20 +6895,34 @@ impl SecurityPolicy {
             return true;
         }
 
-        if expanded_path.is_absolute() {
-            let in_workspace = expanded_path.starts_with(&self.workspace_dir);
+        let windows_path = windows_policy_path(&expanded_path);
+        // Native Path::components does not split Windows separators on Unix.
+        // Keep the traversal refusal above when a lexical drive/share path is
+        // checked on another host, including its local extended spelling.
+        if windows_path
+            .as_deref()
+            .is_some_and(|path| path.split('\\').any(|part| part == ".."))
+        {
+            return false;
+        }
+        let windows_absolute = windows_path.as_deref().is_some_and(|path| {
+            (has_windows_drive_prefix(path) && !is_windows_drive_relative(path))
+                || path_text_is_unc(path)
+        });
+        if expanded_path.is_absolute() || windows_absolute {
+            let in_workspace = path_starts_with_policy_prefix(&expanded_path, &self.workspace_dir);
             let in_allowed_root = self
                 .allowed_roots
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
             let in_read_only_root = self
                 .allowed_roots_read_only
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
             let in_write_only_root = self
                 .allowed_roots_write_only
                 .iter()
-                .any(|root| expanded_path.starts_with(root));
+                .any(|root| path_starts_with_policy_prefix(&expanded_path, root));
 
             if in_workspace || in_allowed_root || in_read_only_root || in_write_only_root {
                 // Deny-before-allow when a `forbidden_paths` entry is at least
@@ -6775,12 +6974,13 @@ impl SecurityPolicy {
         // Block forbidden paths using path-component-aware matching
         for forbidden in &self.forbidden_paths {
             let forbidden_path = expand_user_path(forbidden);
-            if expanded_path.starts_with(forbidden_path) {
+            if path_starts_with_policy_prefix(&expanded_path, &forbidden_path) {
                 return false;
             }
         }
 
-        true
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        !path_is_unc(&expanded_path)
     }
 
     /// Deepest (most specific) forbidden match depth for `resolved`, with each
@@ -7006,6 +7206,10 @@ impl SecurityPolicy {
         if self.deepest_resolved_forbidden_depth(resolved).is_some() {
             return false;
         }
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        if path_is_unc(resolved) {
+            return false;
+        }
 
         if !self.workspace_only {
             return true;
@@ -7226,7 +7430,7 @@ impl SecurityPolicy {
     /// location and apply wherever they land; relative entries are gated on
     /// [`Self::under_writable_root`].
     fn write_guardrail_denies(&self, resolved: &Path) -> bool {
-        use crate::sandbox_policy::guardrail_entry_matches;
+        use crate::sandbox_policy::{guardrail_entry_is_anchored, guardrail_entry_matches};
 
         // A matching exception lifts the DEFAULT guardrail deny effect for
         // this specific path only: siblings stay denied (the exception entry
@@ -7241,9 +7445,7 @@ impl SecurityPolicy {
 
         let gated_off_covered_roots = !self.under_writable_root(resolved);
         for entry in crate::schema::MANDATORY_DENY_WRITE {
-            let expanded = shellexpand::tilde(entry);
-            let anchored = expanded.starts_with('/') || expanded.starts_with('~');
-            if gated_off_covered_roots && !anchored {
+            if gated_off_covered_roots && !guardrail_entry_is_anchored(entry) {
                 continue;
             }
             if guardrail_entry_matches(entry, resolved, &self.workspace_dir) {
@@ -7441,6 +7643,11 @@ impl SecurityPolicy {
             if resolved.starts_with(&forbidden_path) {
                 return false;
             }
+        }
+
+        // UNC shares stay outside Full autonomy unless an allow entry matched above.
+        if path_is_unc(resolved) {
+            return false;
         }
 
         // Legacy behavior: workspace_only = false with an OMITTED allow_write
@@ -7929,11 +8136,7 @@ impl SecurityPolicy {
             }
         }
         for cmd in &self.allowed_commands {
-            if !parent
-                .allowed_commands
-                .iter()
-                .any(|p| command_allowlist_entries_equivalent(p, cmd))
-            {
+            if !allowlist_covers(&parent.allowed_commands, cmd) {
                 return Err(EscalationViolation::CommandNotInParent {
                     command: cmd.clone(),
                 });
@@ -8037,13 +8240,23 @@ impl SecurityPolicy {
                 parent: parent.max_actions_per_hour,
             });
         }
-        if self.max_cost_per_day_cents > parent.max_cost_per_day_cents {
+        // Zero inherits the global limit. An explicit cap can only tighten
+        // that limit, so a child must not drop or raise its parent's cap.
+        if parent.max_cost_per_day_cents > 0
+            && (self.max_cost_per_day_cents == 0
+                || self.max_cost_per_day_cents > parent.max_cost_per_day_cents)
+        {
             return Err(EscalationViolation::MaxCostExceeded {
                 child: self.max_cost_per_day_cents,
                 parent: parent.max_cost_per_day_cents,
             });
         }
-        if self.shell_timeout_secs > parent.shell_timeout_secs {
+        // An explicit timeout replaces the global timeout. Without that
+        // global value, neither switch between explicit and inherited
+        // timeouts can be proven to preserve the parent's ceiling.
+        if self.shell_timeout_secs > parent.shell_timeout_secs
+            || (self.shell_timeout_secs == 0 && parent.shell_timeout_secs > 0)
+        {
             return Err(EscalationViolation::ShellTimeoutExceeded {
                 child: self.shell_timeout_secs,
                 parent: parent.shell_timeout_secs,
@@ -8080,6 +8293,17 @@ impl SecurityPolicy {
         runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
         workspace_dir: &Path,
     ) -> Self {
+        let policy = Self::project_profiles(risk_profile, runtime_profile, workspace_dir);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
+        policy
+    }
+
+    /// [`Self::from_profiles`] without its warning.
+    fn project_profiles(
+        risk_profile: &crate::schema::RiskProfileConfig,
+        runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
+        workspace_dir: &Path,
+    ) -> Self {
         let runtime_default = crate::schema::RuntimeProfileConfig::default();
         let runtime = runtime_profile.unwrap_or(&runtime_default);
 
@@ -8099,8 +8323,7 @@ impl SecurityPolicy {
         // `effective_workspace_only` (the Full-autonomy ⇒ `false` rule) is
         // decided INSIDE the resolver, not re-derived here, so both surfaces
         // consume the same decision (RFC 6996 single-resolver contract).
-        let sandbox_inputs =
-            crate::sandbox_policy::EffectiveSandboxInputs::from_profile(risk_profile);
+        let sandbox_inputs = crate::sandbox_policy::EffectiveSandboxInputs::resolve(risk_profile);
         let effective_workspace_only = sandbox_inputs.effective_workspace_only;
         let tiers = sandbox_derived_tiers(&sandbox_inputs, workspace_dir);
 
@@ -8194,7 +8417,6 @@ impl SecurityPolicy {
                 "agents.{agent_alias} has no resolvable risk_profile (load-time validation should have caught this)"
             ))
         })?;
-        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
         // Per-agent workspace becomes the SecurityPolicy boundary so
         // file_read/write/edit and the shell tool jail to the agent's
         // own dir, not the install-wide legacy path.
@@ -8209,7 +8431,30 @@ impl SecurityPolicy {
                 agent_workspace.display()
             )
         })?;
-        let mut policy = Self::from_profiles(risk_profile, runtime_profile, &agent_workspace);
+        let policy =
+            Self::project_agent_policy(config, agent_alias, risk_profile, &agent_workspace);
+        // RFC 6996 upgrade boundary: a profile with effective
+        // `workspace_only = false` and a non-empty legacy `allowed_roots` went
+        // from unrestricted writes to a compat-derived write allowlist. Warn
+        // once per profile per UPGRADE — deduped in-process by a latch and
+        // across restarts by a marker under `data_dir` — naming the profile
+        // and the restoring edit, so the narrowing is never silent.
+        warn_once_compat_allowlist_narrowing(&policy);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
+        Ok(policy)
+    }
+
+    // Pure projection shared with dispatch admission. Never create a
+    // workspace, write a marker or repeat a warning while holding the live
+    // configuration read guard.
+    fn project_agent_policy(
+        config: &crate::schema::Config,
+        agent_alias: &str,
+        risk_profile: &crate::schema::RiskProfileConfig,
+        agent_workspace: &std::path::Path,
+    ) -> Self {
+        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
+        let mut policy = Self::project_profiles(risk_profile, runtime_profile, agent_workspace);
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
         }
@@ -8219,19 +8464,11 @@ impl SecurityPolicy {
         // (`webauthn_credentials.json` for WebAuthnManager) are protected
         // from agent overwrites when `data_dir` overlaps an allowed root.
         //
-        // Assigned BEFORE the compat-narrowing warning below, which reads it
-        // to find its persistent once-per-upgrade marker; with `data_dir`
-        // still `None` the marker would be neither read nor written and the
-        // warning would silently fall back to once-per-process.
+        // The compat-narrowing warning in `for_agent` also reads it to find its
+        // persistent once-per-upgrade marker; with `data_dir` still `None` the
+        // marker would be neither read nor written and the warning would
+        // silently fall back to once-per-process.
         policy.data_dir = Some(config.data_dir.clone());
-        // RFC 6996 upgrade boundary: a profile with effective
-        // `workspace_only = false` and a non-empty legacy `allowed_roots` went
-        // from unrestricted writes to a compat-derived write allowlist. Warn
-        // once per profile per UPGRADE — deduped in-process by a latch and
-        // across restarts by a marker under `data_dir` — naming the profile
-        // and the restoring edit, so the narrowing is never silent.
-        warn_once_compat_allowlist_narrowing(&policy);
-
         policy
             .allowed_roots_read_only
             .push(config.shared_workspace_dir().join("skills"));
@@ -8260,7 +8497,17 @@ impl SecurityPolicy {
             }
         }
 
-        Ok(policy)
+        policy
+    }
+
+    /// The shell timeout in force under `config`: this policy's own, or the
+    /// `[shell_tool]` one when it is zero.
+    pub fn effective_shell_timeout_secs(&self, config: &crate::schema::Config) -> u64 {
+        if self.shell_timeout_secs > 0 {
+            self.shell_timeout_secs
+        } else {
+            config.shell_tool.timeout_secs
+        }
     }
 
     pub fn prompt_summary(&self) -> String {
@@ -13640,6 +13887,7 @@ mod tests {
     }
 
     /// A policy with its sandbox off, so the host program runs.
+    #[cfg(unix)]
     fn unsandboxed_wildcard_policy() -> SecurityPolicy {
         SecurityPolicy {
             allowed_commands: vec!["*".into()],
@@ -13811,6 +14059,7 @@ mod tests {
     }
 
     /// A config with one agent on a sandbox-free risk profile.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn one_agent_config(dir: &Path) -> crate::schema::Config {
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
@@ -14305,7 +14554,7 @@ mod tests {
         let p = SecurityPolicy {
             workspace_dir: canonical_workspace.clone(),
             workspace_only: false,
-            forbidden_paths: vec!["/etc".into(), "/var".into()],
+            forbidden_paths: vec![tp_sys().into(), "/var".into()],
             ..SecurityPolicy::default()
         };
 
@@ -14327,7 +14576,9 @@ mod tests {
         // of the forbidden entries on platforms where these are symlinks
         // (e.g. macOS `/etc` -> `/private/etc`).
         assert!(
-            !p.is_resolved_path_allowed(&canonicalize_best_effort(Path::new("/etc/passwd"))),
+            !p.is_resolved_path_allowed(&canonicalize_best_effort(
+                &Path::new(tp_sys()).join("passwd")
+            )),
             "forbidden paths must be blocked even when workspace_only=false"
         );
 
@@ -15171,7 +15422,18 @@ mod tests {
         let p = SecurityPolicy::default();
         #[cfg(not(target_os = "windows"))]
         {
-            for dir in ["/etc", "/root", "/proc", "/sys", "/dev", "/var", "/tmp"] {
+            for dir in [
+                "/etc",
+                "/root",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/var",
+                "/tmp",
+                "/mnt",
+                "/media",
+                "/run/media",
+            ] {
                 assert!(
                     p.forbidden_paths.iter().any(|f| f == dir),
                     "Default forbidden_paths must include {dir} on Unix"
@@ -17132,17 +17394,19 @@ mod tests {
 
     #[test]
     fn legacy_forbidden_paths_with_default_spelling_keeps_workspace_grant() {
-        // The compat side of the same rule: the identical "/tmp" string
+        // The compat side of the same rule: the identical default string
         // arriving through the legacy top-level `forbidden_paths` field — the
         // way `RiskProfileConfig::default()` and the presets ship the default
         // safety list — remains the built-in default root, and a workspace
         // rooted exactly there keeps its read grant.
-        let workspace = PathBuf::from("/tmp");
+        let default_root = if cfg!(windows) { r"C:\" } else { "/tmp" };
+        assert!(is_default_forbidden_entry(default_root));
+        let workspace = PathBuf::from(default_root);
         if !workspace.exists() {
             return;
         }
         let profile = crate::schema::RiskProfileConfig {
-            forbidden_paths: vec!["/tmp".to_string()],
+            forbidden_paths: vec![default_root.to_string()],
             ..Default::default()
         };
         let policy = SecurityPolicy::from_risk_profile(&profile, &workspace);
@@ -17467,17 +17731,18 @@ mod tests {
     fn default_forbidden_root_deeper_than_the_grant_still_blocks_the_write() {
         // The default safety list loses only a TIE. A default root that is
         // strictly more specific than the grant keeps denying, so a broad
-        // operator `allow_write` cannot open `/etc`.
+        // operator `allow_write` cannot open the system directory.
         let workspace = Path::new("/workspace");
         let mut profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
             ..crate::schema::RiskProfileConfig::default()
         };
-        profile.sandbox_policy.allow_write = Some(vec!["/".to_string()]);
+        let filesystem_root = if cfg!(windows) { r"C:\" } else { "/" };
+        profile.sandbox_policy.allow_write = Some(vec![filesystem_root.to_string()]);
         let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
 
         assert!(
-            !policy.is_resolved_path_allowed(Path::new("/etc/shadow")),
+            !policy.is_resolved_path_allowed(&Path::new(tp_sys()).join("shadow")),
             "a default forbidden root deeper than the grant must still deny"
         );
     }
@@ -17706,6 +17971,8 @@ mod tests {
         let workspace = Path::new("/workspace");
         let profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             ..crate::schema::RiskProfileConfig::default()
         };
         let policy = SecurityPolicy::from_risk_profile(&profile, workspace);
@@ -17962,6 +18229,8 @@ mod tests {
         let workspace = Path::new("/workspace");
         let profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             allowed_roots: vec![],
             ..crate::schema::RiskProfileConfig::default()
         };
@@ -18291,6 +18560,8 @@ mod tests {
         let target_ws = Path::new("/target_ws");
         let mut profile = crate::schema::RiskProfileConfig {
             workspace_only: false,
+            // Windows denies every drive by default, which is not under test.
+            forbidden_paths: Vec::new(),
             ..crate::schema::RiskProfileConfig::default()
         };
         profile.sandbox_policy.allow_read = Some(vec!["rel_grant".to_string()]);
@@ -18931,6 +19202,237 @@ mod tests {
         assert_eq!(attached_short_option_value("--long"), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn policy_prefix_preserves_native_unix_components_and_case() {
+        assert!(!path_starts_with_policy_prefix(
+            Path::new(r"/srv/project\secret"),
+            Path::new("/srv/project"),
+        ));
+        assert!(!path_starts_with_policy_prefix(
+            Path::new(r"/srv/project\Root/file"),
+            Path::new(r"/srv/Project\Root"),
+        ));
+        assert!(path_starts_with_policy_prefix(
+            Path::new(r"/srv/Project\Root/file"),
+            Path::new(r"/srv/Project\Root"),
+        ));
+        // Leading double slashes do not turn a native Unix path into UNC.
+        assert!(!path_starts_with_policy_prefix(
+            Path::new("//srv/Project/file"),
+            Path::new("//srv/project"),
+        ));
+        assert_eq!(
+            prefix_match_depth(Path::new("/"), Path::new("/work/file")),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_match_depth(Path::new("/work"), Path::new("/work/file")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn policy_prefix_counts_windows_components_on_every_host() {
+        for (root, target, depth) in [
+            (r"D:\", r"D:\work\file", 0),
+            (r"D:\work", r"D:\work\file", 1),
+            ("D:/work/nested", r"d:\WORK\nested\file", 2),
+            (r"\\?\D:\", r"D:\work\file", 0),
+            (r"\\?\D:\work", r"D:\work\file", 1),
+            (r"\\server\share", r"\\?\UNC\SERVER\share\file", 0),
+            (r"\\?\UNC\server\share\work", r"\\server\share\work\file", 1),
+        ] {
+            assert_eq!(
+                prefix_match_depth(Path::new(root), Path::new(target)),
+                Some(depth),
+                "{root} -> {target}"
+            );
+        }
+        assert_eq!(
+            prefix_match_depth(Path::new(r"D:\work"), Path::new(r"D:\workspace\file")),
+            None
+        );
+        assert_eq!(
+            prefix_match_depth(
+                Path::new(r"D:\work"),
+                Path::new(r"\\server\share\work\file")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_policy_roots_override_drive_denial_without_losing_equal_depth_denies() {
+        for root in [r"D:\work", r"\\?\D:\work", "//?/D:/work"] {
+            for workspace_grant in [true, false] {
+                let mut policy = SecurityPolicy {
+                    workspace_only: false,
+                    workspace_dir: PathBuf::from(r"C:\workspace"),
+                    ..SecurityPolicy::default()
+                };
+                // Windows keeps its actual defaults. Other hosts use the same
+                // drive deny to exercise the lexical Windows path namespace.
+                #[cfg(not(windows))]
+                policy.forbidden_paths.push(r"D:\".into());
+                assert!(policy.forbidden_paths.iter().any(|path| path == r"D:\"));
+                if workspace_grant {
+                    policy.workspace_dir = PathBuf::from(root);
+                } else {
+                    policy.allowed_roots.push(PathBuf::from(root));
+                }
+                for target in [
+                    r"D:\work\file",
+                    r"\\?\d:\WORK\file",
+                    "//?/D:/work/file",
+                    "d:/WORK/file",
+                ] {
+                    assert!(
+                        policy.is_path_allowed(target),
+                        "root {root}, target {target}, workspace {workspace_grant}"
+                    );
+                }
+                for target in [
+                    r"D:\work\..\elsewhere\file",
+                    r"\\?\D:\work\..\elsewhere\file",
+                    "//?/D:/work/../elsewhere/file",
+                ] {
+                    assert!(!policy.is_path_allowed(target), "traversal: {target}");
+                }
+                assert!(policy.is_path_allowed(r"D:\work\..suffix"));
+                assert!(!policy.is_path_allowed(r"D:\elsewhere\file"));
+                assert!(!policy.is_path_allowed(r"D:\workspace\file"));
+                policy.forbidden_paths.push(r"\\?\D:\work\private".into());
+                assert!(!policy.is_path_allowed(r"D:\work\private\secret"));
+                // A dotted or repeated separator spelling still names the
+                // nested forbid, so it must not slip past it.
+                for target in [
+                    r"d:\WORK\.\private\secret",
+                    r"\\?\d:\WORK\.\private\secret",
+                    "//?/d:/WORK/./private/secret",
+                    r"D:\work\private\secret",
+                    r"\\?\D:\work\\private\secret",
+                    "D:\\work\\private\\secret",
+                    "D:\\work//private/secret",
+                ] {
+                    assert!(
+                        !policy.is_path_allowed(target),
+                        "dotted or doubled separator: {target}"
+                    );
+                }
+                policy.forbidden_paths.push(root.into());
+                assert!(
+                    !policy.is_path_allowed(r"D:\work\file"),
+                    "equal-depth deny must win"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_policy_refuses_unix_backslash_sibling_for_reads_and_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let child = workspace.join(r"literal\name");
+        let sibling = root.path().join(r"project\secret");
+        std::fs::write(&child, "inside").unwrap();
+        std::fs::write(&sibling, "outside").unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: workspace,
+            ..SecurityPolicy::default()
+        };
+        let child = child.canonicalize().unwrap();
+        let sibling = sibling.canonicalize().unwrap();
+        assert!(policy.is_path_allowed(child.to_str().unwrap()));
+        assert!(policy.is_resolved_path_readable(&child));
+        assert!(policy.is_resolved_path_allowed(&child));
+        assert!(!policy.is_path_allowed(sibling.to_str().unwrap()));
+        assert!(!policy.is_resolved_path_readable(&sibling));
+        assert!(!policy.is_resolved_path_allowed(&sibling));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolved_windows_first_level_grants_beat_default_drive_denial() {
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("policy-control.txt");
+        std::fs::write(&file, "control").unwrap();
+        let file = file.canonicalize().unwrap();
+        let mut first_level = PathBuf::new();
+        for component in file.components() {
+            first_level.push(component.as_os_str());
+            if matches!(component, std::path::Component::Normal(_)) {
+                break;
+            }
+        }
+        for workspace_grant in [true, false] {
+            let mut policy = SecurityPolicy::default();
+            // Keep the drive roots only: the temporary folder is normally
+            // under `%LOCALAPPDATA%`, a deeper default denial.
+            policy.forbidden_paths.retain(|path| path.ends_with(r":\"));
+            assert!(!policy.forbidden_paths.is_empty());
+            if workspace_grant {
+                policy.workspace_dir = first_level.clone();
+            } else {
+                policy.workspace_dir = temporary.path().join("unrelated");
+                policy.allowed_roots.push(first_level.clone());
+            }
+            assert!(policy.is_resolved_path_readable(&file));
+            assert!(policy.is_resolved_path_allowed(&file));
+            policy
+                .forbidden_paths
+                .push(first_level.to_str().unwrap().into());
+            assert!(!policy.is_resolved_path_readable(&file));
+            assert!(!policy.is_resolved_path_allowed(&file));
+        }
+    }
+
+    #[test]
+    fn local_extended_path_matches_drive_forbidden_roots() {
+        // String-only check (cron): local extended paths must still hit drive forbidden roots.
+        let p = SecurityPolicy {
+            workspace_only: false,
+            forbidden_paths: vec![r"D:\".into(), r"C:\Windows".into()],
+            allowed_roots: Vec::new(),
+            allowed_roots_read_only: Vec::new(),
+            allowed_roots_write_only: Vec::new(),
+            workspace_dir: PathBuf::from(r"C:\workspace"),
+            ..SecurityPolicy::default()
+        };
+        assert!(!p.is_path_allowed(r"\\?\D:\Users\alice\.ssh\id_rsa"));
+        assert!(!p.is_path_allowed(r"//?/D:/secret.txt"));
+        assert!(!p.is_path_allowed(r"D:\Users\alice\.ssh\id_rsa"));
+        let mut allow = p.clone();
+        allow.allowed_roots = vec![PathBuf::from(r"D:\data")];
+        assert!(allow.is_path_allowed(r"\\?\D:\data\report.txt"));
+        // UNC long-form must stay classified as UNC (not stripped to a drive root).
+        assert!(path_text_is_unc(r"\\?\UNC\server\share\file.txt"));
+        assert!(!path_text_is_unc(r"\\?\D:\data\report.txt"));
+        #[cfg(windows)]
+        assert!(!p.is_path_allowed(r"\\?\UNC\server\share\file.txt"));
+    }
+
+    #[test]
+    fn path_text_is_unc_distinguishes_local_extended_and_share_forms() {
+        assert!(path_text_is_unc(r"\\server\share"));
+        assert!(path_text_is_unc(r"\\server\share\file.txt"));
+        assert!(path_text_is_unc("//server/share/file.txt"));
+        assert!(path_text_is_unc(r"\\?\UNC\server\share"));
+        assert!(path_text_is_unc(r"\\?\unc\server\share\x"));
+        // Local extended device paths must stay allowed under custom policy.
+        assert!(!path_text_is_unc(r"\\?\D:\data\report.txt"));
+        assert!(!path_text_is_unc(r"\\?\C:\Users\alice"));
+        assert!(!path_text_is_unc(r"D:\data\report.txt"));
+        assert!(!path_text_is_unc(r"\\.\nul"));
+        // Multibyte after `\\?\` must not panic (char-boundary slice).
+        assert!(!path_text_is_unc("\\\\?\\💩"));
+        assert!(!path_text_is_unc(r"\\"));
+        assert!(!path_text_is_unc(r"\\server"));
+    }
+
     #[test]
     fn windows_default_forbidden_paths_cover_relocated_system_and_profile_secrets() {
         let paths = windows_default_forbidden_paths_with(&|key| match key {
@@ -18946,6 +19448,9 @@ mod tests {
         });
 
         for expected in [
+            r"A:\",
+            r"D:\",
+            r"Z:\",
             r"D:\Win",
             r"D:\Win\System32",
             r"E:\Apps",
@@ -18970,6 +19475,40 @@ mod tests {
                 paths.iter().any(|p| p == expected),
                 "missing {expected:?} in {paths:?}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_workspace_inside_a_denied_profile_root_stays_usable() {
+        let forbidden_paths = windows_default_forbidden_paths_with(&|key| match key {
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+        for (workspace, sibling) in [
+            (
+                r"D:\Users\alice\AppData\Local\Temp\job",
+                r"D:\Users\alice\AppData\Local\Temp\other\file",
+            ),
+            (
+                r"D:\Users\alice\AppData\Roaming\zeroclaw\workspace",
+                r"D:\Users\alice\AppData\Roaming\gnupg\file",
+            ),
+            (r"D:\src\project", r"D:\Users\alice\AppData\Local\file"),
+        ] {
+            for workspace_only in [true, false] {
+                let policy = SecurityPolicy {
+                    workspace_dir: PathBuf::from(workspace),
+                    workspace_only,
+                    forbidden_paths: forbidden_paths.clone(),
+                    ..SecurityPolicy::default()
+                };
+                let file = format!(r"{workspace}\notes.txt");
+                assert!(policy.is_path_allowed(&file), "{file}");
+                let extended = format!(r"\\?\{file}");
+                assert!(policy.is_path_allowed(&extended), "{extended}");
+                assert!(!policy.is_path_allowed(sibling), "{sibling}");
+            }
         }
     }
 

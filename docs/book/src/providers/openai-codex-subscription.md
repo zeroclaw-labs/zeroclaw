@@ -113,11 +113,22 @@ fixed, native Codex OAuth route. It is hidden on non-Codex routes, custom
 endpoints, agents whose route depends on the prompt, and open gateways.
 
 **This conversation · all routes** shows input, output and cached input tokens,
-the share of input served from cache, and estimated spend for the whole chat.
-It works during a reply, including on Codex. **Refresh** in this section reads
-only the gateway's local cost ledger. Without recorded requests, the dashboard
-can show usage observed on this page instead. It warns about unpriced tokens
-and skipped ledger entries when reported.
+plus estimated spend for the whole chat. **Cache hit (reported input)** divides
+cached tokens by the input tokens of requests with a known cache-read count.
+**Cache reporting coverage** shows what share of all input tokens those requests
+represent. A reported zero counts as a miss; a missing count does not. A
+positive count on an older row still counts as reported. An unknown denominator
+shows **Unknown**, not a zero hit rate. This also applies to page-only totals
+and older gateways without coverage data. With partial coverage the hit rate
+can be biased, especially when older records kept hits but not misses.
+If providers report reasoning tokens,
+their sum is shown separately, with a request count for partial data. It is
+not added to the output or charged a second time.
+
+The **Refresh** button at the top of the panel updates these totals from the
+gateway's local cost ledger, even during a reply. Without recorded requests,
+the dashboard can show usage observed on this page instead. It warns about
+unpriced tokens and skipped ledger entries when reported.
 
 On metered routes and after a fallback, **Estimated spend** also shows today's
 and this month's totals across all activity, with a breakdown by model (UTC).
@@ -132,12 +143,14 @@ up configuration changes to the agent's route within a few seconds. After that,
 it follows the route installed for the chat. A change of primary route clears
 any Codex result on screen.
 
-Opening **Usage** on a confirmed, idle Codex route requests one read-only
-subscription check via the current chat socket. **Refresh Codex usage** repeats
-that check. Opening during a turn, reconnection or model switch does not queue a
-later check. There is no polling or persistent storage. The panel shows the
-chat route, percentage used and local reset time for each window, and when the
-check ran. Missing windows and failed checks are not shown as 0%.
+On a confirmed, idle Codex route, opening **Usage** or choosing **Refresh**
+also requests one read-only subscription check via the current chat socket.
+During a reply, **Refresh** updates only local totals. It is disabled until the
+route is confirmed after a reconnect or model switch. None of these transitions
+queues a later subscription check. There is no polling or persistent storage.
+The panel shows the chat route, percentage used and local reset time for each
+window, and when the check ran. Missing windows and failed checks are not
+shown as 0%.
 Starting another check clears the previous result, even if
 an account has been relinked under the same alias. An out-of-band relink does
 not notify the dashboard; check again for the newly linked account.
@@ -310,12 +323,19 @@ The key is derived from the session key with the install's secret key
 (`.secret_key`), so the channel and user identifiers a session key contains are
 not sent, and the backend cannot confirm a guessed session key against it. It is
 the same after a daemon restart and different on every install. An install with
-no secret key sends no key, and so do requests made outside a conversation, such
-as a cron job.
+no secret key sends no key.
+
+For cron agent jobs, the Codex backend receives a separate key derived from
+the current turn ID, not a job name, prompt or conversation identifier. Tool
+rounds and provider retries in that turn reuse the key. A new invocation,
+including a scheduler retry, gets a new key even for the same job. This does
+not attach a job to a chat, change its memory scope or alter cost attribution.
+Outside a cron turn or a conversation the provider sends neither field.
 
 To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
-log (see [Cost tracking](../ops/cost-tracking.md)); the field is omitted when a
-call had no cache hit. Within one conversation, calls after the first normally
+log (see [Cost tracking](../ops/cost-tracking.md)). When the count is absent,
+only `cached_input_tokens_reported = true` establishes a reported zero.
+Within one conversation, calls after the first normally
 show most of their input as cached. An idle gap, a prompt below the provider's
 minimum cacheable size, or a history trim that rewrites the prefix is a
 legitimate miss.

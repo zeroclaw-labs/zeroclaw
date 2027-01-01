@@ -663,8 +663,8 @@ impl XmppChannel {
                     message.id = Some(Id(uuid::Uuid::new_v4().to_string()));
                     #[cfg(target_os = "linux")]
                     let mut reservation = None;
+                    #[cfg(target_os = "linux")]
                     let prepared = (|| -> anyhow::Result<()> {
-                        #[cfg(target_os = "linux")]
                         if let Some(state) = &crypto {
                             let resolve = self
                                 .pins
@@ -701,14 +701,15 @@ impl XmppChannel {
                         } else {
                             message.bodies.insert(Lang::default(), content);
                         }
-                        #[cfg(not(target_os = "linux"))]
-                        message.bodies.insert(Lang::default(), content);
                         Ok(())
                     })();
+                    #[cfg(target_os = "linux")]
                     if let Err(error) = prepared {
                         let _ = result.send(Err(error.to_string()));
                         continue;
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    message.bodies.insert(Lang::default(), content);
                     let sent = write_before_deadline(
                         &mut sink,
                         Stanza::Message(message),
