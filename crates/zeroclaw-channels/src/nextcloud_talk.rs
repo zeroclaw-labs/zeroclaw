@@ -274,17 +274,21 @@ impl NextcloudTalkChannel {
             return messages;
         }
 
-        // Message text is JSON-encoded inside object.content.
+        // Message text is JSON-encoded inside object.content, with rich-object
+        // placeholders such as `{mention-user1}` or `{file}` described in
+        // `parameters`.
         // e.g. content = "{\"message\":\"hello\",\"parameters\":[]}"
         let content = obj
             .get("content")
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             .and_then(|v| {
-                v.get("message")
-                    .and_then(|m| m.as_str())
-                    .map(str::trim)
-                    .map(str::to_string)
+                let message = v.get("message").and_then(|m| m.as_str())?;
+                Some(
+                    render_rich_message(message, v.get("parameters"))
+                        .trim()
+                        .to_string(),
+                )
             })
             .filter(|s| !s.is_empty());
 
@@ -815,6 +819,55 @@ impl Channel for NextcloudTalkChannel {
     }
 }
 
+/// Fills the `{key}` placeholders of a Talk chat message from its rich-object
+/// `parameters`, the way the chat view shows them: a mention becomes `@<name>`
+/// and any other object (a shared file, a poll) its `name`. A placeholder with
+/// no matching parameter or no name is left as written.
+///
+/// A key never contains `{`, so each `{` only looks as far as the next brace.
+/// That keeps the scan linear on room text such as a long run of unmatched
+/// opening braces, and lets an inner placeholder resolve inside literal ones.
+fn render_rich_message(message: &str, parameters: Option<&serde_json::Value>) -> String {
+    let Some(parameters) = parameters.and_then(serde_json::Value::as_object) else {
+        return message.to_string();
+    };
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        let resolved = after
+            .find(['{', '}'])
+            .and_then(|end| {
+                let key = after.get(..end)?;
+                let tail = after.get(end..)?.strip_prefix('}')?;
+                Some((key, tail))
+            })
+            .and_then(|(key, tail)| {
+                let name = parameters
+                    .get(key)?
+                    .get("name")?
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())?;
+                Some((key, name, tail))
+            });
+        match resolved {
+            Some((key, name, tail)) => {
+                if key.starts_with("mention-") {
+                    out.push('@');
+                }
+                out.push_str(name);
+                rest = tail;
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Verify Nextcloud Talk webhook signature.
 /// Signature calculation (official Talk bot docs):
 /// `hex(hmac_sha256(secret, X-Nextcloud-Talk-Random + raw_body))`
@@ -1261,6 +1314,82 @@ mod tests {
         assert_eq!(messages[0].sender, "user_a");
         assert_eq!(messages[0].content, "hallo, bist du da?");
         assert_eq!(messages[0].channel, "nextcloud_talk");
+    }
+
+    fn as2_note_payload(content: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "Create",
+            "actor": { "type": "Person", "id": "users/user_a", "name": "User A" },
+            "object": {
+                "type": "Note",
+                "id": "178",
+                "name": "message",
+                "content": content.to_string(),
+                "mediaType": "text/markdown"
+            },
+            "target": { "type": "Collection", "id": "room-token-123", "name": "HOME" }
+        })
+    }
+
+    #[test]
+    fn nextcloud_talk_parse_as2_fills_rich_object_placeholders() {
+        let channel = NextcloudTalkChannel::new(
+            "https://cloud.example.com".into(),
+            None,
+            "zeroclaw".into(),
+            "nextcloud_talk_test_alias",
+            Arc::new(|| vec!["*".into()]),
+        );
+        let cases = [
+            (
+                serde_json::json!({
+                    "message": "hi {mention-user1}, ask {mention-call1}",
+                    "parameters": {
+                        "mention-user1": { "type": "user", "id": "bob", "name": "Bob B" },
+                        "mention-call1": { "type": "call", "id": "n3xtc10ud", "name": "world", "call-type": "group" }
+                    }
+                }),
+                "hi @Bob B, ask @world",
+            ),
+            (
+                serde_json::json!({
+                    "message": "{file}",
+                    "parameters": {
+                        "file": { "type": "file", "id": "42", "name": "report.pdf", "mimetype": "application/pdf" }
+                    }
+                }),
+                "report.pdf",
+            ),
+            (
+                // A name is not expanded again, and unknown or unnamed
+                // placeholders stay as written.
+                serde_json::json!({
+                    "message": "{mention-user1} {mention-user2} {unknown} {{mention-user1}}",
+                    "parameters": {
+                        "mention-user1": { "type": "user", "id": "eve", "name": "{mention-user2}" },
+                        "mention-user2": { "type": "user", "id": "mallory" }
+                    }
+                }),
+                "@{mention-user2} {mention-user2} {unknown} {@{mention-user2}}",
+            ),
+        ];
+        for (content, expected) in cases {
+            let messages = channel.parse_webhook_payload(&as2_note_payload(content));
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content, expected);
+        }
+
+        // A long run of unmatched opening braces is passed through in one
+        // pass, and a placeholder after it still resolves.
+        let run = "{".repeat(60_000);
+        let messages = channel.parse_webhook_payload(&as2_note_payload(serde_json::json!({
+            "message": format!("{run}{{mention-user1}} {run}"),
+            "parameters": {
+                "mention-user1": { "type": "user", "id": "bob", "name": "Bob" }
+            }
+        })));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, format!("{run}@Bob {run}"));
     }
 
     #[test]
