@@ -682,6 +682,33 @@ pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> PathBuf {
     dir
 }
 
+/// Store name for `[channels.webapp.<alias>]`: its `store` pin, else the
+/// alias. Two entries never share a store: an alias whose name another entry
+/// pins (left behind by a rename) must set its own `store`.
+pub fn webapp_store_name(cfg: &Config, alias: &str) -> Result<String, String> {
+    let own = cfg
+        .channels
+        .webapp
+        .get(alias)
+        .ok_or_else(|| format!("webapp.{alias} is not configured"))?;
+    let name = own.store.as_deref().unwrap_or(alias);
+    crate::helpers::validate_alias_key(name)
+        .map_err(|e| format!("webapp.{alias}: store `{name}`: {e}"))?;
+    if let Some(other) = cfg
+        .channels
+        .webapp
+        .iter()
+        .find(|(k, c)| k.as_str() != alias && c.store.as_deref().unwrap_or(k) == name)
+        .map(|(k, _)| k)
+    {
+        return Err(format!(
+            "webapp.{alias} and webapp.{other} both use store `{name}`; \
+             set a distinct `store` on one of them"
+        ));
+    }
+    Ok(name.to_string())
+}
+
 // The old name can be reused immediately. Pin its directory in the same
 // config change without rewriting account.json outside the config commit.
 fn renamed_wechat_dir(cfg: &Config, old: &str, legacy: PathBuf) -> Option<String> {
@@ -769,6 +796,14 @@ pub fn rename_with_cascade(
         if let Some(channel) = cfg.channels.wechat.get_mut(new_alias) {
             channel.state_dir = dir;
         }
+    }
+
+    // The webapp store is named after the alias: pin the old name so paired
+    // devices and history follow the channel instead of opening an empty store.
+    if section == "channels.webapp"
+        && let Some(channel) = cfg.channels.webapp.get_mut(new_alias)
+    {
+        channel.store.get_or_insert_with(|| old_alias.to_string());
     }
 
     // Rewrite every referrer old → new. Mirrors the `collect_*_refs` walks
@@ -2665,6 +2700,46 @@ mod tests {
             .or_default()
             .state_dir = dir;
         assert_eq!(renamed_wechat_dir(&cfg, "office", legacy), None);
+    }
+
+    #[test]
+    fn webapp_rename_keeps_the_store_and_a_reused_alias_cannot_share_it() {
+        let mut cfg = empty_config();
+        cfg.channels
+            .webapp
+            .insert("home".into(), crate::schema::WebAppConfig::default());
+        let kind = AliasKind::Channel {
+            channel_type: "webapp".to_string(),
+        };
+        rename_with_cascade(&mut cfg, &kind, "home", "work").expect("rename succeeds");
+        assert_eq!(webapp_store_name(&cfg, "work").as_deref(), Ok("home"));
+
+        // Renaming again keeps the original store.
+        rename_with_cascade(&mut cfg, &kind, "work", "office").expect("rename succeeds");
+        assert_eq!(webapp_store_name(&cfg, "office").as_deref(), Ok("home"));
+
+        // A new `home` would open the renamed channel's devices and history.
+        cfg.channels
+            .webapp
+            .insert("home".into(), crate::schema::WebAppConfig::default());
+        assert!(webapp_store_name(&cfg, "home").is_err());
+        assert!(webapp_store_name(&cfg, "office").is_err());
+        cfg.channels.webapp.get_mut("home").unwrap().store = Some("home_new".into());
+        assert_eq!(webapp_store_name(&cfg, "home").as_deref(), Ok("home_new"));
+        assert_eq!(webapp_store_name(&cfg, "office").as_deref(), Ok("home"));
+    }
+
+    #[test]
+    fn webapp_store_pin_cannot_leave_the_store_directory() {
+        let mut cfg = empty_config();
+        cfg.channels.webapp.insert(
+            "home".into(),
+            crate::schema::WebAppConfig {
+                store: Some("../escape".into()),
+                ..Default::default()
+            },
+        );
+        assert!(webapp_store_name(&cfg, "home").is_err());
     }
 
     fn channel_kind() -> AliasKind {
