@@ -1723,6 +1723,10 @@ mod tests {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                // Windows (and BSD/macOS) inherit non-blocking mode from the
+                // listening socket; switch the accepted stream back to blocking
+                // before `read_http_request` calls `Read::read`.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -2026,6 +2030,10 @@ mod tests {
         let server = thread::spawn(move || {
             for index in 0..6 {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Windows (and BSD/macOS) inherit non-blocking mode from the
+                // listening socket; switch the accepted stream back to blocking
+                // before `read_http_request` calls `Read::read`.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -2131,6 +2139,10 @@ mod tests {
             // Two stores: scroll + failed upsert, then scroll + upsert + delete.
             for index in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Windows (and BSD/macOS) inherit non-blocking mode from the
+                // listening socket; switch the accepted stream back to blocking
+                // before `read_http_request` calls `Read::read`.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();

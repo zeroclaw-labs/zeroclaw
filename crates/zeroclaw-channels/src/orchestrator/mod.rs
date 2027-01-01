@@ -9248,7 +9248,7 @@ fn scrub_typing_error(error: &anyhow::Error) -> String {
     zeroclaw_runtime::security::scrub(&error.to_string())
 }
 
-fn spawn_scoped_typing_task(
+pub(super) fn spawn_scoped_typing_task(
     channel: Arc<dyn Channel>,
     recipient: String,
     cancellation_token: CancellationToken,
@@ -9264,7 +9264,12 @@ fn spawn_scoped_typing_task(
                 biased;
                 () = stop_signal.cancelled() => break,
                 _ = interval.tick() => {
-                    if let Err(e) = channel.start_typing(&recipient).await {
+                    let result = tokio::select! {
+                        biased;
+                        () = stop_signal.cancelled() => break,
+                        result = channel.start_typing(&recipient) => result,
+                    };
+                    if let Err(e) = result {
                         ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": scrub_typing_error(&e)})), "failed to start typing");
                     }
                 }

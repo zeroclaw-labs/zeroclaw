@@ -2594,7 +2594,6 @@ pub struct TelegramChannel {
     trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     pairing: Option<PairingGuard>,
-    typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stream_mode: StreamMode,
     draft_update_interval_ms: u64,
     last_draft_edit: Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -4370,7 +4369,6 @@ impl TelegramChannel {
             draft_update_interval_ms: TELEGRAM_DRAFT_UPDATE_INTERVAL_MS,
             last_draft_edit: Mutex::new(std::collections::HashMap::new()),
             multi_message_drafts: Mutex::new(std::collections::HashMap::new()),
-            typing_handle: Mutex::new(None),
             mention_only,
             rich_messages: false,
             send_transcript: false,
@@ -10673,6 +10671,17 @@ impl ::zeroclaw_api::attribution::Attributable for TelegramChannel {
 }
 
 impl TelegramChannel {
+    async fn send_typing(&self, recipient: &str) -> reqwest::Result<()> {
+        let _ = self
+            .http_client()
+            .post(self.api_url("sendChatAction"))
+            .json(&serde_json::json!({"chat_id": recipient, "action": "typing"}))
+            .timeout(self.inline_api_timeout)
+            .send_without_url()
+            .await?;
+        Ok(())
+    }
+
     async fn dispatch_incoming_message(
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -10691,18 +10700,7 @@ impl TelegramChannel {
 
             // Send one typing indicator for the logical inbound message. A media
             // group reaches this helper only after all members are materialized.
-            let typing_body = serde_json::json!({
-                "chat_id": &msg.reply_target,
-                "action": "typing"
-            });
-            if let Err(error) = self
-                .http_client()
-                .post(self.api_url("sendChatAction"))
-                .json(&typing_body)
-                .timeout(self.inline_api_timeout)
-                .send_without_url()
-                .await
-            {
+            if let Err(error) = self.send_typing(&msg.reply_target).await {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -12482,35 +12480,12 @@ Ensure only one `zeroclaw` process is using this bot token."
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        self.stop_typing(recipient).await?;
-
-        let client = self.http_client();
-        let url = self.api_url("sendChatAction");
-        let chat_id = recipient.to_string();
-
-        let handle = zeroclaw_spawn::spawn!(async move {
-            loop {
-                let body = serde_json::json!({
-                    "chat_id": &chat_id,
-                    "action": "typing"
-                });
-                let _ = client.post(&url).json(&body).send_without_url().await;
-                // Telegram typing indicator expires after 5s; refresh at 4s
-                tokio::time::sleep(Duration::from_secs(4)).await;
-            }
-        });
-
-        let mut guard = self.typing_handle.lock();
-        *guard = Some(handle);
-
+        self.send_typing(recipient).await?;
         Ok(())
     }
 
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
-        let mut guard = self.typing_handle.lock();
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
+        // Telegram expires a typing action automatically; the caller owns refresh.
         Ok(())
     }
 
@@ -15197,67 +15172,110 @@ mod tests {
         assert_eq!(pending.len(), 1);
     }
 
-    #[test]
-    fn typing_handle_starts_as_none() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
+    #[tokio::test]
+    async fn bot_typing_is_one_request_per_recipient() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        for (recipient, status) in [("111", 429), ("222", 200)] {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendChatAction$"))
+                .and(body_json(
+                    serde_json::json!({"chat_id": recipient, "action": "typing"}),
+                ))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let channel = TelegramChannel::new(
             "fake-token".into(),
             "telegram_test_alias",
             Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-        let guard = ch.typing_handle.lock();
-        assert!(guard.is_none());
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        // Best-effort typing never retries a vendor rate-limit response.
+        channel.start_typing("111").await.unwrap();
+        channel.start_typing("222").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(4200)).await;
+        channel.stop_typing("111").await.unwrap();
+        channel.stop_typing("222").await.unwrap();
+        server.verify().await;
     }
 
     #[tokio::test]
-    async fn stop_typing_clears_handle() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        );
-
-        // Manually insert a dummy handle
-        {
-            let mut guard = ch.typing_handle.lock();
-            *guard = Some(zeroclaw_spawn::spawn!(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }));
+    async fn scoped_bot_typing_cancels_stalled_recipient_and_refreshes_other() {
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        for (recipient, delay) in [("111", Duration::from_secs(5)), ("222", Duration::ZERO)] {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendChatAction$"))
+                .and(body_json(
+                    serde_json::json!({"chat_id": recipient, "action": "typing"}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_delay(delay))
+                .mount(&server)
+                .await;
         }
-
-        // stop_typing should abort and clear
-        ch.stop_typing("123").await.unwrap();
-
-        let guard = ch.typing_handle.lock();
-        assert!(guard.is_none());
-    }
-
-    #[tokio::test]
-    async fn start_typing_replaces_previous_handle() {
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
+        let channel: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(server.uri()),
         );
-
-        // Insert a dummy handle first
-        {
-            let mut guard = ch.typing_handle.lock();
-            *guard = Some(zeroclaw_spawn::spawn!(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }));
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let a = crate::orchestrator::spawn_scoped_typing_task(
+            channel.clone(),
+            "111".into(),
+            first.clone(),
+        );
+        let b =
+            crate::orchestrator::spawn_scoped_typing_task(channel, "222".into(), second.clone());
+        async fn count(server: &MockServer, recipient: &str) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body)
+                        .is_ok_and(|body| body["chat_id"] == recipient)
+                })
+                .count()
         }
-
-        // start_typing should abort the old handle and set a new one
-        let _ = ch.start_typing("123").await;
-
-        let guard = ch.typing_handle.lock();
-        assert!(guard.is_some());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count(&server, "111").await == 0 || count(&server, "222").await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        first.cancel();
+        tokio::time::timeout(Duration::from_secs(1), a)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while count(&server, "222").await < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        second.cancel();
+        tokio::time::timeout(Duration::from_secs(1), b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(&server, "111").await, 1);
+        assert_eq!(count(&server, "222").await, 2);
     }
 
     #[test]

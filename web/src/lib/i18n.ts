@@ -956,7 +956,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'reload_banner.pending_only': "Config changed — reload daemon to apply",
     'reload_banner.quickstart_saved': "Changes saved. Continue setup.",
     'reload_banner.remote_note_prefix': "Reloading isn’t available from this remote session. Apply it with",
-    'reload_banner.remote_note_suffix': " on the host, or from a loopback (localhost) session.",
+    'reload_banner.remote_note_suffix': " on the host (or restart the daemon the way you run it there), or reload from a dashboard opened at localhost.",
     'reload_banner.secret_label': "(secret)",
     'reload_btn.back': "Daemon back ✓",
     'reload_btn.body_inflight': "In-flight HTTP requests will fail. The dashboard auto-reconnects when the daemon is back.",
