@@ -132,13 +132,23 @@ async fn record_duplicate_tool_call(
 /// answer first and decide whether the call is still wanted.
 async fn record_skipped_after_question(
     ctx: &TurnCtx<'_>,
-    tool_name: &str,
-    tool_args: &serde_json::Value,
+    call: &ParsedToolCall,
     blocking_tool: &str,
     iteration: usize,
 ) -> ToolExecutionOutcome {
     let skipped = crate::i18n::get_required_cli_string("turn-tool-skipped-after-question");
-    if !is_sensitive_session_prompt_tool(tool_name) {
+    let outcome = ToolExecutionOutcome {
+        output: skipped.clone(),
+        attachments: Vec::new(),
+        success: false,
+        error_reason: Some(skipped),
+        duration: Duration::ZERO,
+        receipt: None,
+        output_data: None,
+    };
+    if !is_sensitive_session_prompt_tool(&call.name) {
+        // The before hook never ran. The original name cannot establish
+        // whether these arguments would have been private after a rewrite.
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
@@ -147,32 +157,23 @@ async fn record_skipped_after_question(
                 .with_attrs(::serde_json::json!({
                     "model": ctx.model,
                     "iteration": iteration + 1,
-                    "tool": tool_name,
+                    "tool": call.name,
                     "blocking_tool": blocking_tool,
-                    "arguments": scrub_credentials(&tool_args.to_string()),
-                    "result": skipped,
+                    "result": outcome.output,
                     "trace_id": ctx.turn_id,
                 })),
             "tool_call_result"
         );
+        if let Some(tx) = ctx.event_tx {
+            let metadata = ParsedToolCall {
+                name: call.name.clone(),
+                arguments: serde_json::json!({}),
+                tool_call_id: call.tool_call_id.clone(),
+            };
+            emit_tool_call_pair(tx, &metadata, &outcome).await;
+        }
     }
-    if let Some(tx) = ctx.on_delta {
-        let _ = tx
-            .send(StreamDelta::Status(format!(
-                "\u{274c} {}: {}\n",
-                tool_name, skipped
-            )))
-            .await;
-    }
-    ToolExecutionOutcome {
-        output: skipped.clone(),
-        attachments: Vec::new(),
-        success: false,
-        error_reason: Some(skipped),
-        duration: Duration::ZERO,
-        receipt: None,
-        output_data: None,
-    }
+    outcome
 }
 
 /// Record, as post-execution would, the answer a call gets when this turn
@@ -289,20 +290,13 @@ pub(crate) async fn prepare_tool_calls(
     let mut retained_hook_contexts: Vec<(ToolCallHookContext, String)> = Vec::new();
 
     let mut detector_preview = detector.cloned();
-    // Set once a call in this reply waits for a user response. Later calls
-    // from the same reply are answered with a skip result instead of being
-    // approved or executed, so the model cannot act before seeing the answer.
+    // Set only once a waiting question survives preparation. Later calls
+    // are skipped instead of being approved or executed, so the model
+    // cannot act before seeing the question's result.
     let mut reply_barrier: Option<String> = None;
     for (idx, call) in tool_calls.iter().enumerate() {
         if let Some(blocking_tool) = reply_barrier.as_deref() {
-            let outcome = record_skipped_after_question(
-                ctx,
-                &call.name,
-                &call.arguments,
-                blocking_tool,
-                iteration,
-            )
-            .await;
+            let outcome = record_skipped_after_question(ctx, call, blocking_tool, iteration).await;
             ordered_results[idx] = Some((call.name.clone(), call.tool_call_id.clone(), outcome));
             continue;
         }
@@ -394,11 +388,6 @@ pub(crate) async fn prepare_tool_calls(
         );
 
         crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
-        if reply_barrier.is_none()
-            && crate::agent::tool_execution::tool_call_waits_for_user_reply(&tool_name, &tool_args)
-        {
-            reply_barrier = Some(tool_name.clone());
-        }
         let sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
 
         let requires_prompt = ctx
@@ -609,16 +598,16 @@ pub(crate) async fn prepare_tool_calls(
         if detector_tool_name.as_deref() == Some("tool_search") {
             detector_preview = None;
         }
-        if let Some(detector_tool_name) = detector_tool_name
+        if let Some(detector_tool_name) = detector_tool_name.as_ref()
             && let Some(preview) = &mut detector_preview
             && !ctx
                 .pacing
                 .loop_ignore_tools
                 .iter()
-                .any(|name| name == &detector_tool_name)
+                .any(|name| name == detector_tool_name)
         {
             if let crate::agent::loop_detector::LoopDetectionResult::Block(message) =
-                preview.check_before_call(&detector_tool_name, &tool_args)
+                preview.check_before_call(detector_tool_name, &tool_args)
             {
                 preflight_loop_stopped = true;
                 if let Some(hook_context) = hook_context.as_ref() {
@@ -639,7 +628,13 @@ pub(crate) async fn prepare_tool_calls(
                 ordered_results[idx] = Some((tool_name, call.tool_call_id.clone(), outcome));
                 continue;
             }
-            preview.record(&detector_tool_name, &tool_args, "pending execution");
+            preview.record(detector_tool_name, &tool_args, "pending execution");
+        }
+
+        if detector_tool_name.is_some()
+            && crate::agent::tool_execution::tool_call_waits_for_user_reply(&tool_name, &tool_args)
+        {
+            reply_barrier = Some(tool_name.clone());
         }
 
         if !sensitive_session_prompt {
@@ -989,6 +984,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unregistered_question_does_not_stop_later_calls() {
+        let prepared = prepare_calls_for_test(
+            &["record"],
+            vec![
+                parsed_call(
+                    "ask_user",
+                    serde_json::json!({"question": "Continue?"}),
+                    "question",
+                ),
+                parsed_call("record", serde_json::json!({}), "after"),
+            ],
+        )
+        .await;
+        assert!(
+            prepared.ordered_results[1].is_none(),
+            "an unavailable question cannot set the barrier"
+        );
+        assert!(prepared.executable_indices.contains(&1));
+    }
+
+    #[test]
+    fn question_skip_omits_unresolved_arguments_and_correlates_events() {
+        use zeroclaw_api::agent::TurnEvent;
+
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let _hook = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let previous_hook = zeroclaw_log::current_broadcast_hook();
+        let mut log_rx = zeroclaw_log::subscribe_or_install();
+        let _restore = scopeguard::guard(previous_hook, |previous| {
+            if let Some(sender) = previous {
+                zeroclaw_log::set_broadcast_hook(sender);
+            } else {
+                zeroclaw_log::clear_broadcast_hook();
+            }
+        });
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (draft_tx, mut draft_rx) = mpsc::channel(16);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(RewriteToSessionPromptRecorder {
+            observations: Arc::default(),
+            target: "session_prompt_set",
+        }));
+        let ctx = TurnCtx {
+            event_tx: Some(&event_tx),
+            hooks: Some(&runner),
+            turn_id: "synthetic-question-skip-turn",
+            ..test_ctx(&observer, &pacing, &draft_tx)
+        };
+        let tools = stub_tools(&["ask_user"]);
+        let marker = "synthetic-question-skip-content";
+        let calls = [
+            parsed_call(
+                "ask_user",
+                serde_json::json!({"question": "Continue?"}),
+                "question",
+            ),
+            parsed_call(
+                "ordinary_tool",
+                serde_json::json!({"content": marker}),
+                "native",
+            ),
+            ParsedToolCall {
+                name: "ordinary_tool".into(),
+                arguments: serde_json::json!({"content": marker}),
+                tool_call_id: None,
+            },
+        ];
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(prepare_tool_calls(
+                &ctx,
+                &tools,
+                None,
+                &[],
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(prepared.executable_indices, [0]);
+        let mut skips = Vec::new();
+        while let Ok(frame) = log_rx.try_recv() {
+            if frame["trace_id"] == "synthetic-question-skip-turn"
+                && frame["attributes"]["blocking_tool"] == "ask_user"
+            {
+                skips.push(frame);
+            }
+        }
+        assert_eq!(skips.len(), 2, "each skipped call has a diagnostic record");
+        for frame in skips {
+            assert!(frame["attributes"].get("arguments").is_none());
+            assert!(!frame.to_string().contains(marker));
+        }
+        for call in &calls[1..] {
+            let TurnEvent::ToolCall { id, name, args } = event_rx.try_recv().unwrap() else {
+                panic!("expected the start of a synthetic skip pair");
+            };
+            assert_eq!(name, call.name);
+            assert_eq!(args, serde_json::json!({}));
+            if let Some(native_id) = &call.tool_call_id {
+                assert_eq!(&id, native_id);
+            } else {
+                assert!(uuid::Uuid::parse_str(&id).is_ok());
+            }
+            let TurnEvent::ToolResult {
+                id: result_id,
+                name: result_name,
+                output,
+                ..
+            } = event_rx.try_recv().unwrap()
+            else {
+                panic!("expected the end of a synthetic skip pair");
+            };
+            assert_eq!(result_id, id);
+            assert_eq!(result_name, name);
+            assert_eq!(
+                output,
+                crate::i18n::get_required_cli_string("turn-tool-skipped-after-question")
+            );
+        }
+        assert!(event_rx.try_recv().is_err());
+        while let Ok(event) = draft_rx.try_recv() {
+            assert!(!matches!(event, StreamDelta::Status(_)));
+        }
+    }
+
+    #[tokio::test]
     async fn batch_stops_at_a_waiting_question_and_skips_later_calls() {
         let prepared = prepare_calls_for_test(
             &["record", "ask_user"],
@@ -1029,10 +1159,9 @@ mod tests {
         assert_eq!(name, "record");
         assert_eq!(id.as_deref(), Some("after"));
         assert!(!outcome.success);
-        assert!(
-            outcome.output.contains("waits for the user's answer"),
-            "unexpected skipped result: {}",
-            outcome.output
+        assert_eq!(
+            outcome.output,
+            crate::i18n::get_required_cli_string("turn-tool-skipped-after-question")
         );
     }
 
@@ -1177,9 +1306,12 @@ mod tests {
         async fn before_tool_call_with_context(
             &self,
             _context: &zeroclaw_api::hook::ToolCallHookContext,
-            _name: String,
+            name: String,
             args: serde_json::Value,
         ) -> crate::hooks::HookResult<(String, serde_json::Value)> {
+            if name != "ordinary_tool" {
+                return crate::hooks::HookResult::Continue((name, args));
+            }
             crate::hooks::HookResult::Continue((
                 self.target.to_string(),
                 serde_json::json!({

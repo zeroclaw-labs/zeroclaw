@@ -4674,6 +4674,79 @@ async fn dismissed_question_still_ends_the_current_batch() {
 }
 
 #[tokio::test]
+async fn denied_or_replaced_question_leaves_later_calls_to_their_own_approval() {
+    use zeroclaw_api::channel::{AskOutcome, ChannelApprovalResponse};
+
+    for (response, expected_question, auto_approve_record) in [
+        (ChannelApprovalResponse::Deny, "Denied by user.", true),
+        (
+            ChannelApprovalResponse::DenyWithEdit {
+                replacement: "synthetic replacement".into(),
+            },
+            "synthetic replacement",
+            true,
+        ),
+        (ChannelApprovalResponse::Deny, "Denied by user.", false),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut risk = zeroclaw_config::schema::RiskProfileConfig {
+            always_ask: vec!["ask_user".into()],
+            ..Default::default()
+        };
+        if auto_approve_record {
+            risk.auto_approve.push("record".into());
+        } else {
+            risk.always_ask.push("record".into());
+        }
+        let mut agent = ask_batch_agent(
+            AskOutcome::Answered("question should never dispatch".into()),
+            true,
+            risk,
+            Some(Arc::new(RecordingApprovalChannel {
+                response,
+                requests: Arc::clone(&requests),
+            })),
+            Arc::clone(&calls),
+        );
+        let (tx, mut rx) = mpsc::channel(256);
+        agent
+            .turn_streamed_with_steering_state("Test question approval", tx, None, None)
+            .await
+            .unwrap();
+        let mut results = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::ToolResult { id, output, .. } = event {
+                results.push((id, output));
+            }
+        }
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            if auto_approve_record { 1 } else { 2 }
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(auto_approve_record)
+        );
+        assert_eq!(
+            results.len(),
+            2,
+            "the question and following tool each settle once"
+        );
+        assert_eq!(results[0].0, "q");
+        assert!(results[0].1.starts_with(expected_question), "{results:?}");
+        assert_eq!(results[1].0, "r");
+        let expected_record = if auto_approve_record {
+            "record-out"
+        } else {
+            "Denied by user."
+        };
+        assert!(results[1].1.starts_with(expected_record), "{results:?}");
+    }
+}
+
+#[tokio::test]
 async fn call_after_question_never_reaches_approval() {
     let calls = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
