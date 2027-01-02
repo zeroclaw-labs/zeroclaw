@@ -164,7 +164,7 @@ export default function Runs() {
   }, []);
 
   return (
-    <div className="space-y-4">
+    <div className="p-6 space-y-6 animate-fade-in">
       <PageHeader
         title={t('runs.title')}
         description={t('runs.subtitle')}
