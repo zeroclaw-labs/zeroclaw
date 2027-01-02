@@ -107,14 +107,12 @@ export function PairingDialog({
           }}
         >
           <div
-            className="text-2xl font-mono font-bold tracking-widest break-all py-2"
-            style={{ color: "var(--pc-text-primary)" }}
+            className="text-2xl font-mono font-bold tracking-widest break-all py-2 text-pc-text"
           >
             {displayCode}
           </div>
           <p
-            className="text-xs mt-2"
-            style={{ color: "var(--pc-text-muted)" }}
+            className="text-xs mt-2 text-pc-text-muted"
           >
             Enter this code below or on another device
           </p>
@@ -131,7 +129,7 @@ export function PairingDialog({
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="pairing code"
-          className="input-electric w-full px-4 py-4 text-center text-xl tracking-widest font-medium mb-4"
+          className="input-electric w-full p-4 text-center text-xl tracking-widest font-medium mb-4"
           maxLength={128}
           autoCapitalize="none"
           autoCorrect="off"
@@ -141,8 +139,7 @@ export function PairingDialog({
         {error && (
           <p
             aria-live="polite"
-            className="text-sm mb-4 text-center animate-fade-in"
-            style={{ color: "var(--color-status-error)" }}
+            className="text-sm mb-4 text-center animate-fade-in text-status-error"
           >
             {error}
           </p>
@@ -154,7 +151,7 @@ export function PairingDialog({
         >
           {loading ? (
             <span className="flex items-center justify-center gap-2">
-              <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              <span className="size-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               Pairing...
             </span>
           ) : (
@@ -178,7 +175,7 @@ function SignInFrame({ status, children }: { status: ReactNode; children: ReactN
           <img
             src={`${basePath}/_app/logo.png`}
             alt="ZeroClaw"
-            className="h-20 w-20 rounded-2xl object-cover mx-auto mb-4 animate-float"
+            className="size-20 rounded-2xl object-cover mx-auto mb-4 animate-float"
             onError={(e) => {
               e.currentTarget.style.display = "none";
             }}
@@ -186,7 +183,7 @@ function SignInFrame({ status, children }: { status: ReactNode; children: ReactN
           <h1 className="text-2xl font-bold mb-2 text-gradient-blue">
             ZeroClaw
           </h1>
-          <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+          <p className="text-sm text-pc-text-muted">
             {status}
           </p>
         </div>
@@ -332,7 +329,7 @@ function ProviderButtons({
           >
             {starting === provider.alias ? (
               <span className="flex items-center justify-center gap-2">
-                <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="size-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 {t("auth.signin.redirecting")}
               </span>
             ) : (
@@ -343,8 +340,7 @@ function ProviderButtons({
       </div>
       {orPair && (
         <div
-          className="flex items-center gap-3 mt-6 text-xs"
-          style={{ color: "var(--pc-text-muted)" }}
+          className="flex items-center gap-3 mt-6 text-xs text-pc-text-muted"
         >
           <span className="h-px flex-1" style={{ background: "var(--pc-border)" }} />
           <span>{t("auth.signin.or_pair")}</span>

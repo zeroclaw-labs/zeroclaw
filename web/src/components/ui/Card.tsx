@@ -26,7 +26,7 @@ export function Card({
   const classes = [
     'bg-pc-surface',
     'border border-pc-border',
-    'rounded-[var(--radius-lg)]',
+    'rounded-lg',
     padded ? 'p-4' : '',
     className,
   ]

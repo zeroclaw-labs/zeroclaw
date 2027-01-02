@@ -11,7 +11,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const base =
   'inline-flex items-center justify-center gap-1.5 font-medium whitespace-nowrap ' +
-  'rounded-[var(--radius-md)] border transition-colors duration-150 ' +
+  'rounded-md border transition-colors duration-150 ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base ' +
   'disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none ' +

@@ -253,7 +253,7 @@ function CanvasLegend({ legend }: { legend: GraphLegend | null }) {
   return (
     <div className="absolute bottom-2 left-2 z-10">
       {open ? (
-        <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-2 text-xs shadow-lg">
+        <div className="rounded-lg border border-pc-border bg-pc-surface p-2 text-xs shadow-lg">
           <div className="mb-1 flex items-center justify-between gap-4">
             <span className="font-medium text-pc-text">{t('sops.legend_title')}</span>
             <button
@@ -565,7 +565,7 @@ export default function SopCanvas({
   }, [pos]);
 
   return (
-    <div ref={scrollRef} className="relative overflow-auto rounded-[var(--radius-lg)] border border-pc-border bg-pc-bg-base">
+    <div ref={scrollRef} className="relative overflow-auto rounded-lg border border-pc-border bg-pc-base">
       {readOnly ? null : (
         <div className="absolute right-2 top-2 z-10 flex gap-1">
           {onUndo ? (
@@ -576,7 +576,7 @@ export default function SopCanvas({
               title={t('sops.undo_hint')}
               className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-text-muted hover:text-pc-text disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Undo2 className="h-3.5 w-3.5" aria-hidden /> {t('sops.undo')}
+              <Undo2 className="size-3.5" aria-hidden /> {t('sops.undo')}
             </button>
           ) : null}
           <button
@@ -584,7 +584,7 @@ export default function SopCanvas({
             onClick={onAddStep}
             className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-xs text-[#0b1220] hover:bg-pc-accent-light"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden /> {t('sops.add_step')}
+            <Plus className="size-3.5" aria-hidden /> {t('sops.add_step')}
           </button>
         </div>
       )}
@@ -604,7 +604,7 @@ export default function SopCanvas({
       ) : null}
       {menu ? (
         <div
-          className="absolute z-20 w-44 rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface py-1 text-sm shadow-lg"
+          className="absolute z-20 w-44 rounded-lg border border-pc-border bg-pc-surface py-1 text-sm shadow-lg"
           style={{ left: menu.x, top: menu.y }}
           onContextMenu={(e) => e.preventDefault()}
         >

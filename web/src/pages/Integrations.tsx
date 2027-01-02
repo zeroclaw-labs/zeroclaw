@@ -88,7 +88,7 @@ export default function Integrations() {
   if (error) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {t('integrations.load_error')}: {error}
         </div>
       </div>
@@ -98,7 +98,7 @@ export default function Integrations() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -120,7 +120,7 @@ export default function Integrations() {
               type="button"
               onClick={() => setActiveCategory(cat)}
               className={[
-                'px-3 h-7 inline-flex items-center rounded-[var(--radius-md)] text-[13px] font-medium transition-colors cursor-pointer border',
+                'px-3 h-7 inline-flex items-center rounded-md text-[13px] font-medium transition-colors cursor-pointer border',
                 active
                   ? 'bg-pc-accent border-transparent text-[#0b1220]'
                   : 'bg-transparent border-pc-border text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong',
@@ -134,7 +134,7 @@ export default function Integrations() {
 
       {Object.keys(grouped).length === 0 ? (
         <Card className="p-10 text-center">
-          <Puzzle className="h-10 w-10 mx-auto mb-3 text-pc-text-faint" />
+          <Puzzle className="size-10 mx-auto mb-3 text-pc-text-faint" />
           <p className="text-sm text-pc-text-muted">{t('integrations.empty')}</p>
         </Card>
       ) : (
@@ -164,14 +164,14 @@ export default function Integrations() {
                         </p>
                       </div>
                       <Badge tone={badge.tone} className="flex-shrink-0">
-                        <BadgeIcon className="h-3 w-3" />
+                        <BadgeIcon className="size-3" />
                         {badge.label}
                       </Badge>
                     </div>
                     {href && (
                       <div className="flex items-center gap-1 text-[13px] font-medium text-pc-accent">
                         {ctaLabel}
-                        <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                        <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
                       </div>
                     )}
                   </>
@@ -186,7 +186,7 @@ export default function Integrations() {
                     aria-label={`${ctaLabel}: ${integration.name}`}
                     className={[
                       'group p-5 w-full text-left flex flex-col gap-3 cursor-pointer',
-                      'bg-pc-surface border border-pc-border rounded-[var(--radius-lg)]',
+                      'bg-pc-surface border border-pc-border rounded-lg',
                       'transition-colors hover:bg-[var(--pc-hover)] hover:border-pc-border-strong',
                       'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
                       'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
@@ -197,7 +197,7 @@ export default function Integrations() {
                 ) : (
                   <div
                     key={integration.name}
-                    className="p-5 w-full text-left flex flex-col gap-3 bg-pc-surface border border-pc-border rounded-[var(--radius-lg)]"
+                    className="p-5 w-full text-left flex flex-col gap-3 bg-pc-surface border border-pc-border rounded-lg"
                   >
                     {body}
                   </div>

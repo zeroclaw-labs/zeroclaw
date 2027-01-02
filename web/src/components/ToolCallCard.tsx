@@ -65,17 +65,17 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
   return (
     <Card padded={false} className="bg-pc-elevated p-3 text-xs">
       <div className="flex items-center gap-2">
-        <Icon className="h-4 w-4 flex-shrink-0 text-pc-accent" />
+        <Icon className="size-4 flex-shrink-0 text-pc-accent" />
         <span className="font-mono text-pc-text truncate">{toolCall.name}</span>
         <span className="ml-auto flex-shrink-0">
           {resolved ? (
             <Badge tone="ok">
-              <CheckCircle2 className="h-3 w-3" />
+              <CheckCircle2 className="size-3" />
               {t('tool_call.done')}
             </Badge>
           ) : (
             <Badge tone="neutral">
-              <Loader2 className="h-3 w-3 animate-spin" />
+              <Loader2 className="size-3 animate-spin" />
               {t('tool_call.running')}
             </Badge>
           )}
@@ -87,7 +87,7 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
           <summary className="cursor-pointer select-none text-pc-text-muted hover:text-pc-text-secondary">
             {t('tool_call.args')}
           </summary>
-          <pre className="mt-1.5 overflow-auto rounded-[var(--radius-sm)] bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
+          <pre className="mt-1.5 overflow-auto rounded-sm bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
             {argsStr}
           </pre>
         </details>
@@ -96,7 +96,7 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
       {resolved && (
         isInline ? (
           output && (
-            <div className="mt-2 overflow-auto rounded-[var(--radius-sm)] bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
+            <div className="mt-2 overflow-auto rounded-sm bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
               {output}
             </div>
           )
@@ -105,7 +105,7 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
             <summary className="cursor-pointer select-none truncate text-pc-text-muted hover:text-pc-text-secondary">
               {truncate(output, PREVIEW_MAX_CHARS)}
             </summary>
-            <pre className="mt-1.5 overflow-auto rounded-[var(--radius-sm)] bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
+            <pre className="mt-1.5 overflow-auto rounded-sm bg-pc-code p-2 font-mono text-[11px] leading-relaxed text-pc-text-secondary">
               {output}
             </pre>
           </details>

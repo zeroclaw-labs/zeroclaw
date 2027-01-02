@@ -105,9 +105,9 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
         title={t('reload_btn.button_title')}
       >
         {state.kind === 'reloading' || state.kind === 'waiting' ? (
-          <Loader2 className="h-4 w-4 animate-spin" />
+          <Loader2 className="size-4 animate-spin" />
         ) : (
-          <RotateCw className="h-4 w-4" />
+          <RotateCw className="size-4" />
         )}
         {state.kind === 'reloading'
           ? t('reload_btn.reloading')
@@ -143,10 +143,9 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
           <div className="surface-panel p-6 w-full max-w-md mx-4 animate-fade-in-scale">
             <div className="flex items-center justify-between mb-4">
               <h3
-                className="text-lg font-semibold flex items-center gap-2"
-                style={{ color: 'var(--pc-text-primary)' }}
+                className="text-lg font-semibold flex items-center gap-2 text-pc-text"
               >
-                <RotateCw className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
+                <RotateCw className="size-5" style={{ color: 'var(--pc-accent)' }} />
                 {t('reload_btn.modal_title')}
               </h3>
               <button
@@ -154,11 +153,11 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
                 onClick={() => setState({ kind: 'idle' })}
                 className="btn-icon"
               >
-                <X className="h-5 w-5" />
+                <X className="size-5" />
               </button>
             </div>
 
-            <div className="space-y-3 text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+            <div className="space-y-3 text-sm text-pc-text-secondary">
               <p>
                 {t('reload_btn.body_intro')}
               </p>
@@ -168,7 +167,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
                 <li>{t('reload_btn.effect_mcp')}</li>
                 <li>{t('reload_btn.effect_providers')}</li>
               </ul>
-              <p style={{ color: 'var(--pc-text-muted)' }}>
+              <p className="text-pc-text-muted">
                 {t('reload_btn.body_when')}
               </p>
               <p>

@@ -30,7 +30,7 @@ export default function SopStepList({
   const stateByStep = overlayStateByStep(overlay);
   const callsByStep = overlayCallsByStep(overlay);
   return (
-    <div className="divide-y divide-pc-border rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface text-sm">
+    <div className="divide-y divide-pc-border rounded-lg border border-pc-border bg-pc-surface text-sm">
       {graph.nodes
         .filter((node) => node.kind === 'step')
         .map((node) => {
@@ -38,7 +38,7 @@ export default function SopStepList({
           const calls = callsByStep.get(node.step);
           return (
             <div key={node.step} className="flex items-start gap-3 px-3 py-2">
-              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
+              <span className="inline-flex size-6 shrink-0 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
                 {node.step}
               </span>
               <div className="min-w-0 flex-1">

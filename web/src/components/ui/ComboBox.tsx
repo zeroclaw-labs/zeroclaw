@@ -163,7 +163,7 @@ export function ComboBox({
           }}
           className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 text-pc-text-muted hover:text-pc-text"
         >
-          <ChevronsUpDown className="h-4 w-4" />
+          <ChevronsUpDown className="size-4" />
         </button>
       </div>
       {open && (
@@ -171,7 +171,7 @@ export function ComboBox({
           ref={listRef}
           id={listboxId}
           role="listbox"
-          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
+          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {filtered.length === 0 ? (
             <li className="px-3 py-2 text-xs text-pc-text-muted">{emptyText}</li>
@@ -189,7 +189,7 @@ export function ComboBox({
                     onMouseMove={() => setActive(i)}
                     onClick={() => select(opt)}
                     className={[
-                      "flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-sm transition-colors",
+                      "flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-sm transition-colors",
                       act
                         ? "bg-pc-accent/10 text-pc-text"
                         : "text-pc-text-secondary hover:bg-pc-elevated/60",

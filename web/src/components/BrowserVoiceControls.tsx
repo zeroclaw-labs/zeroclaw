@@ -254,7 +254,7 @@ function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, ca
     }
   };
   const release = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
-  const css = 'inline-flex h-10 w-10 shrink-0 items-center justify-center touch-manipulation select-none p-2 rounded-lg border border-pc-border hover:bg-pc-hover text-pc-text-secondary disabled:opacity-40';
+  const css = 'inline-flex h-10 w-10 shrink-0 items-center justify-center touch-manipulation select-none p-2 rounded-lg border border-pc-border hover:bg-[var(--pc-hover)] text-pc-text-secondary disabled:opacity-40';
   if (!ready || (!prefs.dictation && !prefs.reading)) return null;
   return <div ref={root} className="flex shrink-0 flex-wrap items-center gap-2 max-w-48">
     {prefs.dictation && <button type="button" className={listening ? css + ' bg-pc-accent/20 ring-2 ring-pc-accent' : css} disabled={silenceSeconds === null} aria-label={t('voice.microphone')} title={t('voice.microphone')} aria-pressed={listening} onClick={() => void toggleMicrophone()}>{listening ? <Mic size={20} /> : <MicOff size={20} />}</button>}

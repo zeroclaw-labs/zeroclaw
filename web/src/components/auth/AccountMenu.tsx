@@ -60,10 +60,10 @@ export function AccountMenu({
         aria-label={t('auth.account.menu')}
         className="h-9 px-3 text-xs gap-1.5 max-w-[14rem]"
       >
-        <UserRound className="h-[20px] w-[20px] shrink-0" />
+        <UserRound className="size-[20px] shrink-0" />
         <span className="hidden sm:inline truncate">{name}</span>
         <ChevronDown
-          className="h-3 w-3 shrink-0"
+          className="size-3 shrink-0"
           style={{ transform: open ? 'rotate(180deg)' : undefined, transition: 'transform 0.15s' }}
         />
       </Button>
@@ -78,10 +78,10 @@ export function AccountMenu({
           }}
         >
           <div className="mb-3">
-            <div className="text-sm font-semibold truncate" style={{ color: 'var(--pc-text-primary)' }}>
+            <div className="text-sm font-semibold truncate text-pc-text">
               {name}
             </div>
-            <div className="mt-0.5" style={{ color: 'var(--pc-text-muted)' }}>
+            <div className="mt-0.5 text-pc-text-muted">
               {t('auth.account.signed_in_with').replace('{provider}', provider)}
               {session.admin && <> · {t('auth.account.admin')}</>}
             </div>
@@ -92,14 +92,14 @@ export function AccountMenu({
             disabled={signingOut}
             className="w-full justify-start h-9 px-3 gap-1.5 hover:text-status-error hover:border-status-error/25 hover:bg-status-error/10"
           >
-            <LogOut className="h-[18px] w-[18px] shrink-0" />
+            <LogOut className="size-[18px] shrink-0" />
             {t('auth.sign_out')}
           </Button>
-          <p className="mt-2 leading-relaxed" style={{ color: 'var(--pc-text-muted)' }}>
+          <p className="mt-2 leading-relaxed text-pc-text-muted">
             {t('auth.account.sign_out_note').replace('{provider}', provider)}
           </p>
           {error && (
-            <p role="alert" className="mt-2 leading-relaxed" style={{ color: 'var(--color-status-error)' }}>
+            <p role="alert" className="mt-2 leading-relaxed text-status-error">
               {t('auth.sign_out_failed')}
             </p>
           )}

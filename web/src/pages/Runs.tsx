@@ -195,7 +195,7 @@ export default function Runs() {
         <Card className="p-8 text-center text-sm text-pc-text-muted">{t('runs.disabled')}</Card>
       ) : !ready ? (
         <div className="flex items-center justify-center py-16">
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
         </div>
       ) : shown.length === 0 ? (
         <Card className="p-8 text-center text-sm text-pc-text-muted">{t('runs.empty')}</Card>
@@ -245,9 +245,9 @@ export default function Runs() {
                           className="inline-flex items-center gap-1 rounded border border-status-error/25 bg-status-error/10 px-2 py-1 text-xs text-status-error hover:bg-status-error/15 disabled:opacity-40"
                         >
                           {cancellingIds.has(r.run_id) || r.status === 'cancel_requested' ? (
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                            <Loader2 className="size-3 animate-spin" aria-hidden />
                           ) : (
-                            <Square className="h-3 w-3" aria-hidden fill="currentColor" />
+                            <Square className="size-3" aria-hidden fill="currentColor" />
                           )}
                           {r.status === 'cancel_requested'
                             ? t('sops.stopping')
@@ -259,7 +259,7 @@ export default function Runs() {
                         className="inline-flex items-center gap-1 text-xs text-pc-accent hover:underline"
                       >
                         {t('runs.open')}
-                        <ExternalLink className="h-3 w-3" aria-hidden />
+                        <ExternalLink className="size-3" aria-hidden />
                       </Link>
                       {r.cancelError ? (
                         <span className="w-full text-xs text-status-error">

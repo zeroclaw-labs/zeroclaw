@@ -108,7 +108,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-4 py-3 text-xs text-pc-text-muted">
-        <div className="h-4 w-4 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="size-4 loading-ring" />
         {t('cron.loading_run_history')}
       </div>
     );
@@ -122,7 +122,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
             {t('cron.load_run_history_error')}: {error}
           </span>
           <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="size-3.5" />
           </Button>
         </div>
       </div>
@@ -134,7 +134,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
       <div className="px-4 py-3 flex items-center justify-between">
         <span className="text-xs text-pc-text-faint">{t('cron.no_runs')}</span>
         <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw className="size-3.5" />
         </Button>
       </div>
     );
@@ -147,21 +147,21 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
           {t('cron.recent_runs')} ({runs.length})
         </span>
         <Button variant="ghost" size="sm" onClick={fetchRuns} aria-label={t('cron.refresh_runs')}>
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw className="size-3.5" />
         </Button>
       </div>
       <div className="space-y-1.5 max-h-60 overflow-y-auto">
         {runs.map((run) => (
           <div
             key={run.id}
-            className="rounded-[var(--radius-md)] px-3 py-2 text-xs border border-pc-border bg-pc-elevated"
+            className="rounded-md px-3 py-2 text-xs border border-pc-border bg-pc-elevated"
           >
             <div className="flex items-center justify-between mb-1">
               <div className="flex items-center gap-2">
                 {run.status === 'ok' ? (
-                  <CheckCircle className="h-3.5 w-3.5 text-status-success" />
+                  <CheckCircle className="size-3.5 text-status-success" />
                 ) : (
-                  <XCircle className="h-3.5 w-3.5 text-status-error" />
+                  <XCircle className="size-3.5 text-status-error" />
                 )}
                 <span className="text-pc-text-secondary">{run.status}</span>
               </div>
@@ -173,7 +173,7 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
               <span>{formatDate(run.started_at)}</span>
             </div>
             {run.output && (
-              <pre className="mt-1.5 rounded-[var(--radius-md)] p-2 text-xs overflow-x-auto max-h-24 whitespace-pre-wrap break-words font-mono bg-pc-code text-pc-text-secondary">
+              <pre className="mt-1.5 rounded-md p-2 text-xs overflow-x-auto max-h-24 whitespace-pre-wrap break-words font-mono bg-pc-code text-pc-text-secondary">
                 {run.output}
               </pre>
             )}
@@ -580,19 +580,19 @@ export default function Cron() {
     switch (status.toLowerCase()) {
       case 'ok':
       case 'success':
-        return <CheckCircle className="h-4 w-4" style={{ color: 'var(--color-status-success)' }} />;
+        return <CheckCircle className="size-4" style={{ color: 'var(--color-status-success)' }} />;
       case 'error':
       case 'failed':
-        return <XCircle className="h-4 w-4" style={{ color: 'var(--color-status-error)' }} />;
+        return <XCircle className="size-4" style={{ color: 'var(--color-status-error)' }} />;
       default:
-        return <AlertCircle className="h-4 w-4" style={{ color: 'var(--color-status-warning)' }} />;
+        return <AlertCircle className="size-4" style={{ color: 'var(--color-status-warning)' }} />;
     }
   };
 
   if (loadError) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {t('cron.load_error')}: {loadError}
         </div>
       </div>
@@ -602,7 +602,7 @@ export default function Cron() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -613,7 +613,7 @@ export default function Cron() {
         title={t('cron.scheduled_tasks')}
         actions={
           <Button variant="primary" size="md" onClick={openAddModal}>
-            <Plus className="h-4 w-4" />{t('cron.add_job')}
+            <Plus className="size-4" />{t('cron.add_job')}
           </Button>
         }
       />
@@ -652,29 +652,29 @@ export default function Cron() {
       {/* Unified Add / Edit Modal */}
       {modalJob !== null && (
         <div className="fixed inset-0 flex items-center justify-center z-50 p-4" style={{ background: 'var(--pc-overlay, rgba(0,0,0,0.5))' }}>
-          <div className="bg-pc-surface border border-pc-border rounded-[var(--radius-lg)] shadow-[var(--pc-shadow-md)] p-6 w-full max-w-md mt-15 max-h-9/10 overflow-auto">
+          <div className="bg-pc-surface border border-pc-border rounded-lg shadow-[var(--pc-shadow-md)] p-6 w-full max-w-md mt-15 max-h-9/10 overflow-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-semibold text-pc-text">
                 {isEditing ? t('cron.edit_modal_title') : t('cron.add_modal_title')}
               </h3>
               <Button variant="ghost" size="sm" onClick={closeModal} aria-label={t('cron.cancel')}>
-                <X className="h-4 w-4" />
+                <X className="size-4" />
               </Button>
             </div>
             {formError && (
-              <div className="mb-4 rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+              <div className="mb-4 error-panel p-3">
                 {formError}
               </div>
             )}
             <div className="space-y-4">
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.job_type')}
                 </label>
                 {isEditing ? (
                   <span
                     className={[
-                      'inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border',
+                      'inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border',
                       formJobType === 'agent'
                         ? 'border-pc-accent/30 bg-pc-accent/10 text-pc-accent'
                         : 'border-pc-border text-pc-text-secondary',
@@ -687,7 +687,7 @@ export default function Cron() {
                     <button
                       type="button"
                       onClick={() => setFormJobType('shell')}
-                      className={`flex-1 px-3 py-2.5 rounded-[var(--radius-md)] text-sm font-medium border transition-colors cursor-pointer ${formJobType === 'shell'
+                      className={`flex-1 px-3 py-2.5 rounded-md text-sm font-medium border transition-colors cursor-pointer ${formJobType === 'shell'
                           ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                           : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                         }`}
@@ -697,7 +697,7 @@ export default function Cron() {
                     <button
                       type="button"
                       onClick={() => setFormJobType('agent')}
-                      className={`flex-1 px-3 py-2.5 rounded-[var(--radius-md)] text-sm font-medium border transition-colors cursor-pointer ${formJobType === 'agent'
+                      className={`flex-1 px-3 py-2.5 rounded-md text-sm font-medium border transition-colors cursor-pointer ${formJobType === 'agent'
                           ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                           : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                         }`}
@@ -708,14 +708,14 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.agent_label')} {!isEditing && <span className="text-status-error">*</span>}
                 </label>
                 {isEditing ? (
                   // patchCronJob does NOT accept `agent`, so on edit this is a
                   // read-only display of the job's current agent — shown (not
                   // hidden) so the operator can see which agent owns the job.
-                  <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
+                  <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
                     agents.{formAgent || '-'}
                   </span>
                 ) : (
@@ -723,7 +723,7 @@ export default function Cron() {
                     <select
                       value={formAgent}
                       onChange={(e) => setFormAgent(e.target.value)}
-                      className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm appearance-none cursor-pointer"
+                      className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm appearance-none cursor-pointer"
                     >
                       {agentOptions.length === 0 ? (
                         <option value="">{t('cron.no_configured_agents')}</option>
@@ -742,13 +742,13 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.name_optional')}
                 </label>
-                <input type="text" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder={t('cron.name_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
+                <input type="text" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder={t('cron.name_placeholder')} className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label className="block mb-1.5 form-label">
                   {t('cron.schedule_required')}
                   {canEditSchedule && <span className="text-status-error"> *</span>}
                 </label>
@@ -759,7 +759,7 @@ export default function Cron() {
                     onValidityChange={setScheduleValid}
                   />
                 ) : (
-                  <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3">
+                  <div className="rounded-md border border-pc-border bg-pc-elevated p-3">
                     <div className="text-xs font-medium uppercase tracking-wider text-pc-text-faint">
                       {preservedScheduleLabel}
                     </div>
@@ -774,16 +774,16 @@ export default function Cron() {
               </div>
               {canEditTimezone && (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.timezone')}
                   </label>
-                  <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
+                  <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
                 </div>
               )}
 
               {formJobType === 'shell' ? (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.command_required')} <span className="text-status-error">*</span>
                   </label>
                   <textarea
@@ -791,13 +791,13 @@ export default function Cron() {
                     onChange={(e) => setFormCommand(e.target.value)}
                     placeholder={t('cron.command_placeholder')}
                     rows={4}
-                    className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm resize-y font-mono"
+                    className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm resize-y font-mono"
                   />
                 </div>
               ) : (
                 <>
                   <div>
-                    <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                    <label className="block mb-1.5 form-label">
                       {t('cron.prompt_required')} <span className="text-status-error">*</span>
                     </label>
                     <textarea
@@ -805,7 +805,7 @@ export default function Cron() {
                       onChange={(e) => setFormPrompt(e.target.value)}
                       placeholder={t('cron.prompt_placeholder')}
                       rows={4}
-                      className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm resize-y"
+                      className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm resize-y"
                     />
                   </div>
                   {/* Model / session-target / allowed-tools. patchCronJob does
@@ -816,26 +816,26 @@ export default function Cron() {
                   {isEditing ? (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.model_optional')}
                         </label>
-                        <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
+                        <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
                           {formModel.trim() || t('cron.model_default')}
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.session_target')}
                         </label>
-                        <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary">
+                        <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary">
                           {t(formSessionTarget === 'main' ? 'cron.session_main' : 'cron.session_isolated')}
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.allowed_tools_optional')}
                         </label>
-                        <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary font-mono break-all">
+                        <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary font-mono break-all">
                           {formAllowedTools.trim() || t('cron.all_tools')}
                         </span>
                       </div>
@@ -843,7 +843,7 @@ export default function Cron() {
                   ) : (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.model_optional')}
                         </label>
                         <input
@@ -851,18 +851,18 @@ export default function Cron() {
                           value={formModel}
                           onChange={(e) => setFormModel(e.target.value)}
                           placeholder={t('cron.model_placeholder')}
-                          className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm"
+                          className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.session_target')}
                         </label>
                         <div className="flex gap-2">
                           <button
                             type="button"
                             onClick={() => setFormSessionTarget('isolated')}
-                            className={`flex-1 px-3 py-2 rounded-[var(--radius-md)] text-xs font-medium border transition-colors cursor-pointer ${formSessionTarget === 'isolated'
+                            className={`flex-1 px-3 py-2 rounded-md text-xs font-medium border transition-colors cursor-pointer ${formSessionTarget === 'isolated'
                                 ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                                 : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                               }`}
@@ -872,7 +872,7 @@ export default function Cron() {
                           <button
                             type="button"
                             onClick={() => setFormSessionTarget('main')}
-                            className={`flex-1 px-3 py-2 rounded-[var(--radius-md)] text-xs font-medium border transition-colors cursor-pointer ${formSessionTarget === 'main'
+                            className={`flex-1 px-3 py-2 rounded-md text-xs font-medium border transition-colors cursor-pointer ${formSessionTarget === 'main'
                                 ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                                 : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                               }`}
@@ -882,7 +882,7 @@ export default function Cron() {
                         </div>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label className="block mb-1.5 form-label">
                           {t('cron.allowed_tools_optional')}
                         </label>
                         {/* The form keeps `formAllowedTools` as the canonical
@@ -933,7 +933,7 @@ export default function Cron() {
                 // delivery config renders read-only (populated from the job)
                 // instead of being hidden.
                 <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.delivery')}
                   </label>
                   {formDeliveryMode === 'announce' ? (
@@ -956,7 +956,7 @@ export default function Cron() {
                       </div>
                     </div>
                   ) : (
-                    <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary">
+                    <span className="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium border border-pc-border text-pc-text-secondary">
                       {t('cron.delivery_none')}
                     </span>
                   )}
@@ -966,14 +966,14 @@ export default function Cron() {
                 </div>
               ) : (
                 <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label className="block mb-1.5 form-label">
                     {t('cron.delivery')}
                   </label>
                   <div className="flex gap-2 mb-2">
                     <button
                       type="button"
                       onClick={() => setFormDeliveryMode('none')}
-                      className={`flex-1 px-3 py-2 rounded-[var(--radius-md)] text-xs font-medium border transition-colors cursor-pointer ${formDeliveryMode === 'none'
+                      className={`flex-1 px-3 py-2 rounded-md text-xs font-medium border transition-colors cursor-pointer ${formDeliveryMode === 'none'
                           ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                           : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                         }`}
@@ -983,7 +983,7 @@ export default function Cron() {
                     <button
                       type="button"
                       onClick={() => setFormDeliveryMode('announce')}
-                      className={`flex-1 px-3 py-2 rounded-[var(--radius-md)] text-xs font-medium border transition-colors cursor-pointer ${formDeliveryMode === 'announce'
+                      className={`flex-1 px-3 py-2 rounded-md text-xs font-medium border transition-colors cursor-pointer ${formDeliveryMode === 'announce'
                           ? 'border-pc-accent text-pc-accent bg-pc-accent/10'
                           : 'border-pc-border text-pc-text-muted hover:bg-[var(--pc-hover)] hover:text-pc-text'
                         }`}
@@ -996,7 +996,7 @@ export default function Cron() {
                       <select
                         value={formDeliveryChannel}
                         onChange={(e) => setFormDeliveryChannel(e.target.value)}
-                        className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2 text-sm appearance-none cursor-pointer"
+                        className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2 text-sm appearance-none cursor-pointer"
                       >
                         <option value="">
                           {boundChannels.length === 0
@@ -1015,7 +1015,7 @@ export default function Cron() {
                         value={formDeliveryTo}
                         onChange={(e) => setFormDeliveryTo(e.target.value)}
                         placeholder={t('cron.delivery_to_placeholder')}
-                        className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2 text-sm font-mono"
+                        className="rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2 text-sm font-mono"
                       />
                       <label className="flex items-center gap-2 text-xs text-pc-text-muted">
                         <input
@@ -1055,20 +1055,20 @@ export default function Cron() {
       )}
 
       {deleteError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{deleteError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setDeleteError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
 
       {/* Inline trigger-error banner — keeps the cron table mounted on failed manual runs */}
       {triggerError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{triggerError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setTriggerError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
@@ -1076,17 +1076,17 @@ export default function Cron() {
       {/* Inline pause/resume-error banner — keeps the cron table mounted on a failed
           toggle or when the daemon silently ignores the `enabled` change */}
       {toggleError && (
-        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+        <div role="alert" className="error-panel p-3 flex items-start justify-between gap-3">
           <span className="whitespace-pre-wrap break-words">{toggleError}</span>
           <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setToggleError(null)} aria-label={t('cron.dismiss')}>
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </Button>
         </div>
       )}
 
       {jobs.length === 0 ? (
         <Card className="p-10 text-center">
-          <Clock className="h-10 w-10 mx-auto mb-3 text-pc-text-faint" />
+          <Clock className="size-10 mx-auto mb-3 text-pc-text-faint" />
           <p className="text-sm text-pc-text-muted">{t('cron.empty')}</p>
         </Card>
       ) : (
@@ -1178,9 +1178,9 @@ export default function Cron() {
                           disabled={triggering === job.id}
                         >
                           {triggering === job.id ? (
-                            <RefreshCw className="h-4 w-4 animate-spin" />
+                            <RefreshCw className="size-4 animate-spin" />
                           ) : (
-                            <Play className="h-4 w-4" />
+                            <Play className="size-4" />
                           )}
                         </Button>
                         <Button
@@ -1192,11 +1192,11 @@ export default function Cron() {
                           disabled={toggling === job.id}
                         >
                           {toggling === job.id ? (
-                            <RefreshCw className="h-4 w-4 animate-spin" />
+                            <RefreshCw className="size-4 animate-spin" />
                           ) : job.enabled ? (
-                            <Pause className="h-4 w-4" />
+                            <Pause className="size-4" />
                           ) : (
-                            <Power className="h-4 w-4" />
+                            <Power className="size-4" />
                           )}
                         </Button>
                         <Button
@@ -1206,7 +1206,7 @@ export default function Cron() {
                           title={t('cron.edit')}
                           aria-label={t('cron.edit')}
                         >
-                          <Pencil className="h-4 w-4" />
+                          <Pencil className="size-4" />
                         </Button>
                         {confirmDelete === job.id ? (
                           <div className="flex items-center justify-end gap-2">
@@ -1237,7 +1237,7 @@ export default function Cron() {
                             title={t('cron.delete')}
                             aria-label={t('cron.delete')}
                           >
-                            <Trash2 className="h-4 w-4" />
+                            <Trash2 className="size-4" />
                           </Button>
                         )}
                       </div>

@@ -158,9 +158,9 @@ function DiagnosticsPanel({ graph }: { graph: SopGraph }) {
         {graph.diagnostics.map((d, i) => (
           <li key={i} className="flex items-start gap-2">
             {d.severity === 'error' ? (
-              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-error" aria-hidden />
+              <XCircle className="mt-0.5 size-4 shrink-0 text-status-error" aria-hidden />
             ) : (
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" aria-hidden />
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning" aria-hidden />
             )}
             <span className="text-pc-text">
               <span className="text-pc-text-muted">
@@ -329,11 +329,11 @@ function StepEditor({
   return (
     <div
       ref={rowRef}
-      className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-3"
+      className="rounded-lg border border-pc-border bg-pc-surface p-3"
     >
       <div className="mb-2 flex items-center gap-2">
         <HelpTip text={sopFieldHelp('SopStep', 'number')}>
-          <span className="inline-flex h-6 w-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
+          <span className="inline-flex size-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
             {step.number}
           </span>
         </HelpTip>
@@ -382,7 +382,7 @@ function StepEditor({
           className="rounded px-1.5 py-1 text-status-error hover:bg-pc-elevated"
           aria-label={t('sops.remove_step')}
         >
-          <Trash2 className="h-4 w-4" aria-hidden />
+          <Trash2 className="size-4" aria-hidden />
         </button>
       </div>
       <div className="mb-2">
@@ -543,7 +543,7 @@ function StepEditor({
             }
             className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
           >
-            <Plus className="mr-1 inline h-3 w-3" aria-hidden />
+            <Plus className="mr-1 inline size-3" aria-hidden />
             {t('sops.add_port')}
           </button>
         </div>
@@ -585,7 +585,7 @@ function StepEditor({
                   className="text-status-error"
                   aria-label={t('sops.remove_port')}
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                  <Trash2 className="size-3.5" aria-hidden />
                 </button>
               </div>
             );
@@ -961,7 +961,7 @@ function ChannelTriggerFields({
       </div>
       {selected && !selected.configured ? (
         <div className="flex items-center gap-2 text-xs text-status-warning">
-          <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
+          <AlertTriangle className="size-3.5" aria-hidden />
           <span>{t('sops.trigger_unconfigured')}</span>
           <Link
             to={selected.setup_path}
@@ -1033,7 +1033,7 @@ function TriggerEditor({
           className="mt-5 inline-flex items-center rounded border border-pc-border p-1 text-pc-text-muted hover:bg-pc-elevated"
           aria-label={t('sops.remove_trigger')}
         >
-          <Trash2 className="h-3.5 w-3.5" aria-hidden />
+          <Trash2 className="size-3.5" aria-hidden />
         </button>
       </div>
       {trigger.type === CHANNEL_SOURCE ? (
@@ -1106,7 +1106,7 @@ function StepListRow({
       }`}
     >
       <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-[#0b1220]">
+        <span className="inline-flex size-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-[#0b1220]">
           {step.number}
         </span>
         <span className="truncate text-sm text-pc-text">{step.title || t('sops.untitled')}</span>
@@ -1139,7 +1139,7 @@ function StepListRow({
         className="rounded px-1 text-status-error hover:bg-pc-elevated"
         aria-label={t('sops.remove_step')}
       >
-        <Trash2 className="h-3.5 w-3.5" aria-hidden />
+        <Trash2 className="size-3.5" aria-hidden />
       </button>
     </div>
   );
@@ -1355,7 +1355,7 @@ function DraftSidebar({
             onClick={onCancel}
             className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated"
           >
-            <X className="h-4 w-4" aria-hidden /> {t('sops.cancel')}
+            <X className="size-4" aria-hidden /> {t('sops.cancel')}
           </button>
           <button
             type="button"
@@ -1364,9 +1364,9 @@ function DraftSidebar({
             className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-[#0b1220] hover:bg-pc-accent-light disabled:opacity-50"
           >
             {saving ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              <Loader2 className="size-4 animate-spin" aria-hidden />
             ) : (
-              <Save className="h-4 w-4" aria-hidden />
+              <Save className="size-4" aria-hidden />
             )}
             {t('sops.save')}
           </button>
@@ -1434,7 +1434,7 @@ function DraftSidebar({
             onClick={onAddTrigger}
             className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-text hover:bg-pc-elevated"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden /> {t('sops.add_trigger')}
+            <Plus className="size-3.5" aria-hidden /> {t('sops.add_trigger')}
           </button>
         </div>
         {draft.triggers.length === 0 ? (
@@ -1461,7 +1461,7 @@ function DraftSidebar({
             onClick={onAddStep}
             className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-text hover:bg-pc-elevated"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden /> {t('sops.add_step')}
+            <Plus className="size-3.5" aria-hidden /> {t('sops.add_step')}
           </button>
         </div>
         {draft.steps.length === 0 ? (
@@ -1626,7 +1626,7 @@ function ManualRunPanel({ name, sop }: { name: string; sop: Sop | null }) {
           disabled={running}
           className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
         >
-          {running ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+          {running ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
           {t('sops.run')}
         </button>
         {runError ? <span className="text-xs text-status-error">{runError}</span> : null}
@@ -1670,7 +1670,7 @@ export function SopsList() {
             to="/sops/new"
             className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm text-[#0b1220] hover:bg-pc-accent-light"
           >
-            <Plus className="h-4 w-4" aria-hidden /> {t('sops.new')}
+            <Plus className="size-4" aria-hidden /> {t('sops.new')}
           </Link>
         }
       />
@@ -1680,7 +1680,7 @@ export function SopsList() {
         </Card>
       ) : loading ? (
         <Card>
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
         </Card>
       ) : sops.length === 0 ? (
         <Card>
@@ -1796,12 +1796,12 @@ export function SopView() {
               onClick={onDelete}
               className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-status-error hover:bg-pc-elevated"
             >
-              <Trash2 className="h-4 w-4" aria-hidden /> {t('sops.delete')}
+              <Trash2 className="size-4" aria-hidden /> {t('sops.delete')}
             </button>
           </div>
         </div>
         {loading ? (
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
         ) : graph ? (
           <>
             {layer === 'visual' && viewSop ? (
@@ -2197,7 +2197,7 @@ export function SopEditor() {
     return (
       <div className="p-6">
         <Card>
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
         </Card>
       </div>
     );

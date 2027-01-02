@@ -521,7 +521,7 @@ export default function AcpConsole() {
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2.5">
-            <Terminal className="h-5 w-5 text-pc-accent" />
+            <Terminal className="size-5 text-pc-accent" />
             {t('acp.title')}
           </span>
         }
@@ -534,7 +534,7 @@ export default function AcpConsole() {
               value={selectedAgentAlias ?? ''}
               onChange={(event) => setSelectedAgentAlias(event.target.value || null)}
               disabled={agentsLoading || !hasEnabledAgent || busy}
-              className="h-9 min-w-0 max-w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 text-[13px] font-medium text-pc-text-secondary disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+              className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-[13px] font-medium text-pc-text-secondary disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
               aria-label={t('acp.agent_select_label')}
               title={t('acp.agent_select_label')}
             >
@@ -558,11 +558,11 @@ export default function AcpConsole() {
               )}
             </select>
             <Badge tone={statusTone}>
-              <Plug className="h-3 w-3" />
+              <Plug className="size-3" />
               {status}
             </Badge>
             <Button variant="ghost" size="md" onClick={connect} disabled={!hasEnabledAgent}>
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className="size-4" />
               {t('acp.reconnect')}
             </Button>
           </div>
@@ -583,14 +583,14 @@ export default function AcpConsole() {
       </section>
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 px-4 py-3 flex items-start gap-2 text-sm text-status-error">
-          <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
+        <div className="rounded-md border border-status-error/20 bg-status-error/10 px-4 py-3 flex items-start gap-2 text-sm text-status-error">
+          <AlertCircle className="size-4 mt-0.5 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {!agentsLoading && !hasEnabledAgent && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-pc-text-secondary">
+        <div className="rounded-md border border-pc-border bg-pc-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-pc-text-secondary">
           <span>
             {agents.length === 0
               ? t('acp.agent.none_configured')
@@ -598,7 +598,7 @@ export default function AcpConsole() {
           </span>
           <Link to="/agents">
             <Button variant="ghost" size="sm">
-              <Users className="h-4 w-4" />
+              <Users className="size-4" />
               {t('acp.manage_agents')}
             </Button>
           </Link>
@@ -609,12 +609,12 @@ export default function AcpConsole() {
         <Card padded={false} className="overflow-hidden flex min-h-[560px] flex-col shadow-[var(--pc-shadow-sm)]">
           <div className="border-b border-pc-border px-4 py-3 flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-medium text-pc-text-secondary">
-              <Terminal className="h-4 w-4" />
+              <Terminal className="size-4" />
               {t('acp.transcript')}
             </div>
             {busy && (
               <Button variant="ghost" size="sm" onClick={cancelPrompt} disabled={cancelRequested}>
-                <Square className="h-3.5 w-3.5" />
+                <Square className="size-3.5" />
                 {cancelRequested ? t('acp.cancelling') : t('acp.cancel')}
               </Button>
             )}
@@ -656,11 +656,11 @@ export default function AcpConsole() {
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               rows={3}
-              className="min-h-20 flex-1 resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 py-2 text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+              className="min-h-20 flex-1 resize-none rounded-md border border-pc-border bg-pc-input px-3 py-2 text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
               placeholder={t('acp.prompt_placeholder')}
             />
             <Button type="submit" size="md" disabled={!canSend} className="sm:w-32">
-              <Send className="h-4 w-4" />
+              <Send className="size-4" />
               {t('acp.send')}
             </Button>
           </form>
@@ -669,7 +669,7 @@ export default function AcpConsole() {
         <aside className="flex min-h-0 flex-col gap-4">
           <Card padded={false} className="overflow-hidden shadow-[var(--pc-shadow-sm)]">
             <div className="border-b border-pc-border px-4 py-3 flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-pc-accent" />
+              <ShieldCheck className="size-4 text-pc-accent" />
               <h2 className="text-sm font-semibold text-pc-text">
                 {t('acp.permissions')}
               </h2>
@@ -683,7 +683,7 @@ export default function AcpConsole() {
                 permissions.map((permission) => (
                   <div
                     key={String(permission.id)}
-                    className="rounded-[var(--radius-md)] border border-status-warning/20 bg-status-warning/5 p-3 space-y-3"
+                    className="rounded-md border border-status-warning/20 bg-status-warning/5 p-3 space-y-3"
                   >
                     <div>
                       <div className="text-sm font-medium text-pc-text">
@@ -696,7 +696,7 @@ export default function AcpConsole() {
                       )}
                     </div>
                     {permission.detail && (
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] bg-pc-code p-2 text-xs text-pc-text-secondary">
+                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-sm bg-pc-code p-2 text-xs text-pc-text-secondary">
                         {permission.detail}
                       </pre>
                     )}
@@ -708,12 +708,12 @@ export default function AcpConsole() {
                           size="sm"
                           onClick={() => answerPermission(permission, option.optionId)}
                         >
-                          <Check className="h-3.5 w-3.5" />
+                          <Check className="size-3.5" />
                           {option.name ?? option.kind ?? option.optionId}
                         </Button>
                       ))}
                       <Button variant="ghost" size="sm" onClick={() => answerPermission(permission)}>
-                        <X className="h-3.5 w-3.5" />
+                        <X className="size-3.5" />
                         {t('acp.dismiss')}
                       </Button>
                     </div>
@@ -739,7 +739,7 @@ export default function AcpConsole() {
                   {events.map((event, index) => (
                     <li
                       key={`${event}-${index}`}
-                      className="rounded-[var(--radius-sm)] bg-pc-code px-2 py-1.5 font-mono text-xs text-pc-text-secondary"
+                      className="rounded-sm bg-pc-code px-2 py-1.5 font-mono text-xs text-pc-text-secondary"
                     >
                       {event}
                     </li>
@@ -781,7 +781,7 @@ function TranscriptMessage({ message }: { message: ConsoleMessage }) {
   const tone = TRANSCRIPT_TONE[message.kind];
 
   return (
-    <article className={`rounded-[var(--radius-md)] border p-3 ${tone.className}`}>
+    <article className={`rounded-md border p-3 ${tone.className}`}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="text-[11px] font-semibold uppercase tracking-wide text-pc-text-muted">
           {message.title ?? t(tone.labelKey)}
@@ -794,7 +794,7 @@ function TranscriptMessage({ message }: { message: ConsoleMessage }) {
         {message.content}
       </div>
       {message.detail && (
-        <pre className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] bg-pc-base p-2 text-xs text-pc-text-secondary">
+        <pre className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap rounded-sm bg-pc-base p-2 text-xs text-pc-text-secondary">
           {message.detail}
         </pre>
       )}

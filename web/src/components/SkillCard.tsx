@@ -40,12 +40,11 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
     <div className="flex items-start justify-between gap-2">
       <div className="flex items-center gap-2 min-w-0">
         <BookOpen
-          className="h-4 w-4 shrink-0"
+          className="size-4 shrink-0"
           style={{ color: 'var(--pc-accent)' }}
         />
         <h3
-          className="text-sm font-semibold truncate"
-          style={{ color: 'var(--pc-text-primary)' }}
+          className="text-sm font-semibold truncate text-pc-text"
         >
           {skill.name}
         </h3>
@@ -53,12 +52,12 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
       {canExpand &&
         (isExpanded ? (
           <ChevronDown
-            className="h-4 w-4 shrink-0"
+            className="size-4 shrink-0"
             style={{ color: 'var(--pc-accent)' }}
           />
         ) : (
           <ChevronRight
-            className="h-4 w-4 shrink-0"
+            className="size-4 shrink-0"
             style={{ color: 'var(--pc-text-faint)' }}
           />
         ))}
@@ -67,8 +66,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
 
   const description = skill.description && (
     <p
-      className="text-sm mt-2 line-clamp-2"
-      style={{ color: 'var(--pc-text-muted)' }}
+      className="text-sm mt-2 line-clamp-2 text-pc-text-muted"
     >
       {skill.description}
     </p>
@@ -82,7 +80,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
       {canExpand ? (
         <button
           onClick={() => onExpand?.(skill)}
-          className="w-full text-left p-4 transition-all h-full flex flex-col"
+          className="size-full text-left p-4 transition-all flex flex-col"
           style={{ background: 'transparent' }}
           onMouseEnter={(e) => {
             e.currentTarget.style.background = 'var(--pc-hover)';
@@ -95,7 +93,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
           {description}
         </button>
       ) : (
-        <div className="w-full text-left p-4 h-full flex flex-col">
+        <div className="size-full text-left p-4 flex flex-col">
           {header}
           {description}
         </div>
@@ -106,8 +104,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
         style={{ borderColor: 'var(--pc-border)' }}
       >
         <span
-          className="text-[10px] font-mono truncate"
-          style={{ color: 'var(--pc-text-faint)' }}
+          className="text-[10px] font-mono truncate text-pc-text-faint"
         >
           {originLabel(skill)}
         </span>
@@ -130,7 +127,7 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
             aria-label={`${t('common.edit')} ${skill.name}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <Pencil className="h-3 w-3 shrink-0" />
+            <Pencil className="size-3 shrink-0" />
             {t('common.edit')}
           </Link>
         )}
@@ -143,26 +140,25 @@ export const SkillCard = ({ skill, onExpand, isExpanded, skillDetail }: SkillCar
           style={{ borderColor: 'var(--pc-border)' }}
         >
           {skillDetail?.frontmatter.version && (
-            <div className="flex gap-2 text-xs" style={{ color: 'var(--pc-text-muted)' }}>
-              <span className="font-semibold" style={{ color: 'var(--pc-text-secondary)' }}>v</span>
+            <div className="flex gap-2 text-xs text-pc-text-muted">
+              <span className="font-semibold text-pc-text-secondary">v</span>
               {skillDetail.frontmatter.version}
             </div>
           )}
           {skillDetail?.frontmatter.author && (
-            <div className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+            <div className="text-xs text-pc-text-muted">
               {skillDetail.frontmatter.author}
             </div>
           )}
           {skillDetail?.body && (
             <div>
               <p
-                className="text-[10px] font-semibold uppercase tracking-wider mb-2"
-                style={{ color: 'var(--pc-text-muted)' }}
+                className="text-[10px] font-semibold uppercase tracking-wider mb-2 text-pc-text-muted"
               >
                 {t('skills.skill_md')}
               </p>
               <pre
-                className="text-xs rounded-xl p-3 overflow-x-auto max-h-64 overflow-y-auto font-mono whitespace-pre-wrap"
+                className="text-xs rounded-xl p-3 overflow-auto max-h-64 font-mono whitespace-pre-wrap"
                 style={{ background: 'var(--pc-bg-base)', color: 'var(--pc-text-secondary)' }}
               >
                 {skillDetail.body}

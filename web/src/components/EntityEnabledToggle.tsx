@@ -81,13 +81,12 @@ export default function EntityEnabledToggle({
               : 'var(--pc-border)',
           }}
         >
-          <Power className="h-3.5 w-3.5" />
+          <Power className="size-3.5" />
           {enabled ? t('entity_toggle.enabled') : t('entity_toggle.disabled')}
         </button>
         {error && (
           <span
-            className="text-[11px]"
-            style={{ color: 'var(--color-status-error)' }}
+            className="text-[11px] text-status-error"
             title={error}
           >
             {t('entity_toggle.save_failed')}
@@ -96,8 +95,7 @@ export default function EntityEnabledToggle({
       </div>
       {driftConflict && (
         <div
-          className="inline-flex items-center gap-2 text-[11px]"
-          style={{ color: 'var(--color-status-warning)' }}
+          className="inline-flex items-center gap-2 text-[11px] text-status-warning"
         >
           <span>{t('entity_toggle.drift_conflict')}</span>
           <button

@@ -65,7 +65,7 @@ export default function Plugins() {
       <div className="p-6">
         <div
           role="alert"
-          className="space-y-3 rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error"
+          className="space-y-3 error-panel p-4"
         >
           <p>
             {t("plugins.load_error")}: {error}
@@ -73,7 +73,7 @@ export default function Plugins() {
           <button
             type="button"
             onClick={() => setReload((value) => value + 1)}
-            className="rounded-[var(--radius-sm)] border border-current px-3 py-1.5 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="rounded-sm border border-current px-3 py-1.5 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
           >
             {t("common.retry")}
           </button>
@@ -91,8 +91,7 @@ export default function Plugins() {
       >
         <span
           aria-hidden="true"
-          className="h-8 w-8 animate-spin rounded-full border-2 border-pc-border"
-          style={{ borderTopColor: "var(--pc-accent)" }}
+          className="size-8 loading-ring"
         />
         <span>{t("plugins.loading")}</span>
       </div>
@@ -129,7 +128,7 @@ export default function Plugins() {
       {!response.wasm_plugins_available && (
         <div
           role="status"
-          className="rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-4 text-sm text-pc-text-muted"
+          className="rounded-md border border-pc-border bg-pc-surface p-4 text-sm text-pc-text-muted"
         >
           {t("plugins.wasm_unavailable_hint")}
         </div>
@@ -138,12 +137,12 @@ export default function Plugins() {
       {response.issues.length > 0 && (
         <div
           role="alert"
-          className="rounded-[var(--radius-md)] border border-status-warning/25 bg-status-warning/10 p-4 text-sm text-pc-text"
+          className="rounded-md border border-status-warning/25 bg-status-warning/10 p-4 text-sm text-pc-text"
         >
           <div className="mb-2 flex items-center gap-2 font-medium">
             <TriangleAlert
               aria-hidden="true"
-              className="h-4 w-4 text-status-warning"
+              className="size-4 text-status-warning"
             />
             {t("plugins.partial_title")}
           </div>
@@ -169,7 +168,7 @@ export default function Plugins() {
               aria-pressed={active}
               onClick={() => setFilter(option)}
               className={[
-                "inline-flex h-7 cursor-pointer items-center rounded-[var(--radius-md)] border px-3 text-[13px] font-medium transition-colors",
+                "inline-flex h-7 cursor-pointer items-center rounded-md border px-3 text-[13px] font-medium transition-colors",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]",
                 active
                   ? "border-transparent bg-pc-accent text-[#0b1220]"
@@ -186,7 +185,7 @@ export default function Plugins() {
         <Card className="p-10 text-center">
           <Puzzle
             aria-hidden="true"
-            className="mx-auto mb-3 h-10 w-10 text-pc-text-faint"
+            className="mx-auto mb-3 size-10 text-pc-text-faint"
           />
           <p className="text-sm text-pc-text-muted">{t("plugins.empty")}</p>
         </Card>
@@ -197,7 +196,7 @@ export default function Plugins() {
             return (
               <article
                 key={catalogIdentity(entry)}
-                className="flex min-w-0 flex-col gap-4 rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-5"
+                className="flex min-w-0 flex-col gap-4 rounded-lg border border-pc-border bg-pc-surface p-5"
               >
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-3">

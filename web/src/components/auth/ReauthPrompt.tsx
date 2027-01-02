@@ -54,7 +54,7 @@ export function ReauthPrompt() {
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[200] flex items-center gap-3 rounded-[var(--radius-lg)] border border-pc-border bg-pc-elevated px-4 py-2 text-sm text-pc-text shadow-[var(--pc-shadow-md)]"
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[200] flex items-center gap-3 rounded-lg border border-pc-border bg-pc-elevated px-4 py-2 text-sm text-pc-text shadow-[var(--pc-shadow-md)]"
     >
       <span>{t('auth.reauth.expiring')}</span>
       <Button size="sm" onClick={start}>
@@ -108,7 +108,7 @@ function ReauthDialog({
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative w-full max-w-sm mx-4 rounded-[var(--radius-xl)] border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative w-full max-w-sm mx-4 rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
       >
         <div className="px-6 pt-5 pb-4 flex flex-col gap-2">
           <h2 id={titleId} className="text-sm font-semibold text-pc-text">

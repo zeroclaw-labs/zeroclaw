@@ -442,7 +442,7 @@ export default function PersonalityEditor({ agent }: Props) {
                 </span>
               )}
               {activeBuf?.truncated && (
-                <span style={{ color: 'var(--color-status-warn)' }}>
+                <span style={{ color: 'var(--color-status-warning)' }}>
                   {' '}— {t('personality.truncated_warning')}
                 </span>
               )}
@@ -574,7 +574,7 @@ function PersonalityTab({ entry, active, dirty, onSelect }: TabProps) {
       }}
     >
       <span
-        className="h-1.5 w-1.5 rounded-full"
+        className="size-1.5 rounded-full"
         style={{
           background: entry.exists
             ? 'var(--color-status-success)'
@@ -585,8 +585,8 @@ function PersonalityTab({ entry, active, dirty, onSelect }: TabProps) {
       <span>{entry.filename}</span>
       {dirty && (
         <span
-          className="h-1.5 w-1.5 rounded-full"
-          style={{ background: 'var(--color-status-warn)' }}
+          className="size-1.5 rounded-full"
+          style={{ background: 'var(--color-status-warning)' }}
           title={t('personality.unsaved_changes')}
         />
       )}

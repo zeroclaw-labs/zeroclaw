@@ -242,7 +242,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-sm" style={{ color: 'var(--pc-text-muted)' }}>
+      <p className="text-sm text-pc-text-muted">
         {t('skills_bundle.intro_before_skill_md')}
         <code>SKILL.md</code> {t('skills_bundle.intro_after_skill_md')}{' '}
         <code> scripts/</code>, <code>references/</code>,{' '}
@@ -282,7 +282,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
           </button>
         )}
         {skills.length === 0 && !creating && (
-          <span className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+          <span className="text-xs text-pc-text-muted">
             {t('skills_bundle.no_skills_installed')}
           </span>
         )}
@@ -307,7 +307,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
           style={{ borderColor: 'var(--pc-border)', background: 'var(--pc-bg-surface)' }}
         >
           <div className="flex flex-col gap-1">
-            <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+            <label className="text-xs text-pc-text-muted">
               {t('skills_bundle.name_label_create')}
             </label>
             <input
@@ -320,7 +320,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+            <label className="text-xs text-pc-text-muted">
               {t('skills_bundle.description_label_create')}
             </label>
             <textarea
@@ -425,7 +425,7 @@ export default function SkillsBundleEditor({ bundle }: Props) {
               </button>
             ) : (
               <>
-                <span className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+                <span className="text-xs text-pc-text-muted">
                   {t('skills_bundle.move_to_prefix')}{' '}
                   <code>shared/skills/_deleted/</code>{t('skills_bundle.move_to_suffix')}
                 </span>
@@ -478,7 +478,7 @@ function FrontmatterForm({ value, onChange, onTagsChange }: FrontmatterFormProps
         placeholder="0.1.0"
       />
       <div className="md:col-span-2 flex flex-col gap-1">
-        <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+        <label className="text-xs text-pc-text-muted">
           {t('skills_bundle.description_label_required')}
         </label>
         <textarea
@@ -550,16 +550,16 @@ function TagsField({ tags, onTagsChange }: TagsFieldProps) {
           checked={slashOn}
           onChange={(e) => setSlash(e.target.checked)}
         />
-        <span className="text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+        <span className="text-sm text-pc-text-secondary">
           Slash command
         </span>
-        <span className="text-xs" style={{ color: 'var(--pc-text-faint)' }}>
+        <span className="text-xs text-pc-text-faint">
           — expose this skill as a <code>/command</code> in Discord (adds the{' '}
           <code>slash</code> tag)
         </span>
       </label>
       <div className="flex flex-col gap-1">
-        <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+        <label className="text-xs text-pc-text-muted">
           Tags
         </label>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -603,7 +603,7 @@ function TagsField({ tags, onTagsChange }: TagsFieldProps) {
             placeholder="add tag…"
             aria-label="Add tag"
             className="text-xs bg-transparent border rounded-md px-2 py-0.5 w-24"
-            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text)' }}
+            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text-primary)' }}
           />
         </div>
       </div>
@@ -621,7 +621,7 @@ interface FieldProps {
 function Field({ label, value, onChange, placeholder }: FieldProps) {
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+      <label className="text-xs text-pc-text-muted">
         {label}
       </label>
       <input
@@ -702,10 +702,10 @@ function SlashOptionsEditor({ options, onChange }: SlashOptionsEditorProps) {
     >
       <div className="flex items-center justify-between">
         <div className="flex flex-col">
-          <span className="text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+          <span className="text-sm text-pc-text-secondary">
             Slash command options
           </span>
-          <span className="text-xs" style={{ color: 'var(--pc-text-faint)' }}>
+          <span className="text-xs text-pc-text-faint">
             Typed parameters this <code>/command</code> accepts. With none, the
             skill runs with a single free-text argument.
           </span>
@@ -721,7 +721,7 @@ function SlashOptionsEditor({ options, onChange }: SlashOptionsEditorProps) {
       </div>
 
       {options.length === 0 ? (
-        <p className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+        <p className="text-xs text-pc-text-muted">
           No options yet.
         </p>
       ) : (
@@ -793,7 +793,7 @@ function SlashOptionCard({
     >
       <div className="flex flex-wrap items-end gap-2">
         <div className="flex flex-col gap-1 flex-1 min-w-[8rem]">
-          <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+          <label className="text-xs text-pc-text-muted">
             Name
           </label>
           <input
@@ -807,7 +807,7 @@ function SlashOptionCard({
           />
         </div>
         <div className="flex flex-col gap-1">
-          <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+          <label className="text-xs text-pc-text-muted">
             Type
           </label>
           <select
@@ -815,7 +815,7 @@ function SlashOptionCard({
             onChange={(e) => onType(e.target.value)}
             aria-label={`Option ${index + 1} type`}
             className="rounded-md border bg-transparent px-2 py-1 text-sm"
-            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text)' }}
+            style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text-primary)' }}
           >
             {kinds.map((k) => (
               <option
@@ -834,7 +834,7 @@ function SlashOptionCard({
             checked={option.required ?? false}
             onChange={(e) => onChange({ required: e.target.checked })}
           />
-          <span className="text-xs" style={{ color: 'var(--pc-text-secondary)' }}>
+          <span className="text-xs text-pc-text-secondary">
             Required
           </span>
         </label>
@@ -873,7 +873,7 @@ function SlashOptionCard({
       </div>
 
       <div className="flex flex-col gap-1">
-        <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+        <label className="text-xs text-pc-text-muted">
           Description
         </label>
         <input
@@ -954,8 +954,8 @@ function ChoicesEditor({ choices, onChange }: ChoicesEditorProps) {
       style={{ borderColor: 'var(--pc-border)' }}
     >
       <div className="flex items-center justify-between">
-        <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
-          Choices <span style={{ color: 'var(--pc-text-faint)' }}>(optional, a fixed dropdown)</span>
+        <label className="text-xs text-pc-text-muted">
+          Choices <span className="text-pc-text-faint">(optional, a fixed dropdown)</span>
         </label>
         <button
           type="button"
@@ -977,7 +977,7 @@ function ChoicesEditor({ choices, onChange }: ChoicesEditorProps) {
             className="rounded-md border bg-transparent px-2 py-1 text-xs flex-1"
             style={{ borderColor: 'var(--pc-border)' }}
           />
-          <span className="text-xs" style={{ color: 'var(--pc-text-faint)' }}>
+          <span className="text-xs text-pc-text-faint">
             →
           </span>
           <input
@@ -1016,7 +1016,7 @@ interface NumFieldProps {
 function NumField({ label, value, onChange, integer }: NumFieldProps) {
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+      <label className="text-xs text-pc-text-muted">
         {label}
       </label>
       <input

@@ -41,9 +41,9 @@ import { LabeledInput } from "./quickstart-form-controls";
 // Shared tokenized field control classes. Calm input surface with an accent
 // focus ring — replaces the legacy `input-electric` utility.
 const INPUT_CLASS =
-  "w-full h-9 px-3 rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full h-9 px-3 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 const TEXTAREA_CLASS =
-  "w-full px-3 py-2 rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full px-3 py-2 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 
 interface StagedProvider {
   provider_type: string;
@@ -261,7 +261,7 @@ export default function Quickstart() {
       <Stepper steps={steps} />
 
       <Section
-        icon={<Cpu className="h-4 w-4" />}
+        icon={<Cpu className="size-4" />}
         title={t("quickstart.model_provider_title")}
         done={providerDone}
         summary={
@@ -300,7 +300,7 @@ export default function Quickstart() {
       </Section>
 
       <PresetSection
-        icon={<ShieldCheck className="h-4 w-4" />}
+        icon={<ShieldCheck className="size-4" />}
         title={t("quickstart.risk_profile_title")}
         rows={(state?.risk_presets ?? []).map((p) => ({
           value: p.preset_name,
@@ -315,7 +315,7 @@ export default function Quickstart() {
       />
 
       <PresetSection
-        icon={<Cpu className="h-4 w-4" />}
+        icon={<Cpu className="size-4" />}
         title={t("quickstart.runtime_profile_title")}
         rows={(state?.runtime_presets ?? []).map((p) => ({
           value: p.preset_name,
@@ -331,7 +331,7 @@ export default function Quickstart() {
       />
 
       <PresetSection
-        icon={<HardDrive className="h-4 w-4" />}
+        icon={<HardDrive className="size-4" />}
         title={t("quickstart.memory_title")}
         rows={(state?.memory_kinds ?? []).map((k) => ({
           value: k,
@@ -346,7 +346,7 @@ export default function Quickstart() {
       />
 
       <Section
-        icon={<Radio className="h-4 w-4" />}
+        icon={<Radio className="size-4" />}
         title={t("quickstart.channels_title")}
         done={true}
         summary={
@@ -381,7 +381,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<Users className="h-4 w-4" />}
+        icon={<Users className="size-4" />}
         title={t("quickstart.peer_groups_title")}
         done={true}
         summary={
@@ -407,7 +407,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<Bot className="h-4 w-4" />}
+        icon={<Bot className="size-4" />}
         title={t("quickstart.agent_title")}
         done={form.agentName.trim() !== ""}
         summary={form.agentName.trim() || null}
@@ -426,7 +426,7 @@ export default function Quickstart() {
       </Section>
 
       <Section
-        icon={<FileText className="h-4 w-4" />}
+        icon={<FileText className="size-4" />}
         title={t("quickstart.personality_files_title")}
         done={true}
         summary={
@@ -460,13 +460,13 @@ export default function Quickstart() {
       {applyFailed && (
         <p
           role="alert"
-          className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
+          className="rounded-md border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
         >
           {t("quickstart.create_failed")}
         </p>
       )}
       {errors.length > 0 && (
-        <ul className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
+        <ul className="rounded-md border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
           {errors.map((e, i) => (
             <li key={i}>
               <code>
@@ -509,7 +509,7 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
         return (
           <li key={step.label} className="flex items-center gap-2 flex-1 min-w-0">
             <div
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-[var(--radius-md)] border text-xs font-medium min-w-0 ${state}`}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs font-medium min-w-0 ${state}`}
             >
               <span
                 className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
@@ -520,7 +520,7 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
                       : "bg-pc-elevated text-pc-text-muted"
                 }`}
               >
-                {step.done ? <Check className="h-3 w-3" /> : i + 1}
+                {step.done ? <Check className="size-3" /> : i + 1}
               </span>
               <span className="truncate">{step.label}</span>
             </div>
@@ -554,7 +554,7 @@ function Section({
     <Card className="p-5 space-y-4">
       <header className="flex items-center gap-3">
         <span
-          className={`flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] ${
+          className={`flex h-7 w-7 items-center justify-center rounded-md ${
             done
               ? "bg-status-success/10 text-status-success"
               : "bg-pc-elevated text-pc-text-muted"
@@ -563,7 +563,7 @@ function Section({
           {icon}
         </span>
         <h2 className="font-semibold flex-1 flex items-center gap-2 text-pc-text">
-          {done && <Check className="h-4 w-4 text-status-success" />}
+          {done && <Check className="size-4 text-status-success" />}
           {title}
         </h2>
         {summary && (
@@ -602,7 +602,7 @@ function PresetSection({
           {t("common.loading")}
         </div>
       ) : (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {rows.map((r) => {
             const selected = r.value === value;
             return (
@@ -625,7 +625,7 @@ function PresetSection({
                   )}
                 </div>
                 {selected && (
-                  <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-accent" />
+                  <ChevronRight className="size-4 flex-shrink-0 text-pc-accent" />
                 )}
               </button>
             );
@@ -646,7 +646,7 @@ function StagedRow({
   onRemove: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-[var(--radius-md)] bg-pc-elevated">
+    <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-md bg-pc-elevated">
       <div className="min-w-0">
         <div className="font-medium text-pc-text">{label}</div>
         {sub && (
@@ -656,7 +656,7 @@ function StagedRow({
         )}
       </div>
       <Button variant="ghost" size="sm" onClick={onRemove} title={t("quickstart.clear")}>
-        <Trash2 className="h-4 w-4" />
+        <Trash2 className="size-4" />
       </Button>
     </div>
   );
@@ -922,7 +922,7 @@ function ProviderForm({
             });
           }}
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add")}
         </Button>
       </div>
@@ -956,7 +956,7 @@ function ChannelsList({
   return (
     <>
       {staged.length > 0 && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {staged.map((c, i) => (
             <div
               key={`${c.channel_type}.${c.alias}.${i}`}
@@ -971,7 +971,7 @@ function ChannelsList({
                 </span>
               </div>
               <Button variant="ghost" size="sm" onClick={() => onRemove(i)}>
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="size-4" />
               </Button>
             </div>
           ))}
@@ -992,7 +992,7 @@ function ChannelsList({
         />
       ) : (
         <Button variant="ghost" size="md" onClick={() => setAdding(true)}>
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add_channel")}
         </Button>
       )}
@@ -1036,7 +1036,7 @@ function PeerGroupsList({
   return (
     <>
       {stagedPeerGroups.length > 0 && (
-        <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+        <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
           {stagedPeerGroups.map((pg, i) => (
             <div
               key={`${pg.name}.${i}`}
@@ -1053,7 +1053,7 @@ function PeerGroupsList({
                 </code>
               </div>
               <Button variant="ghost" size="sm" onClick={() => onRemove(i)}>
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="size-4" />
               </Button>
             </div>
           ))}
@@ -1077,7 +1077,7 @@ function PeerGroupsList({
         />
       ) : (
         <Button variant="ghost" size="md" onClick={() => setAdding(true)}>
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add_peer_group")}
         </Button>
       )}
@@ -1157,7 +1157,7 @@ function PeerGroupAddForm({
           disabled={!canAdd}
           onClick={() => onAdd({ name, channel, external_peers: peers })}
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="size-3.5" />
           {t("quickstart.add")}
         </Button>
       </div>
@@ -1214,7 +1214,7 @@ function PersonalityFilesList({
 
   return (
     <div className="space-y-3">
-      <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
+      <div className="rounded-md border border-pc-border bg-pc-base divide-y divide-pc-border overflow-hidden">
         {filenames.map((fn) => {
           const isStaged = stagedByFilename.has(fn);
           const isEditing = editing === fn;
@@ -1237,7 +1237,7 @@ function PersonalityFilesList({
                       onClick={() => onRemove(fn)}
                       title={t("quickstart.discard")}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 className="size-4" />
                     </Button>
                   )}
                   <Button

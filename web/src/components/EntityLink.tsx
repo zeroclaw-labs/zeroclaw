@@ -33,7 +33,7 @@ export default function EntityLink({
     <Link
       to={entityConfigPath(kind, id)}
       className={[
-        'underline-offset-2 hover:underline rounded-[var(--radius-sm)]',
+        'underline-offset-2 hover:underline rounded-sm',
         'transition-colors duration-150',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
         'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',

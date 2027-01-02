@@ -80,7 +80,7 @@ function ThemePreviewCard({
       type="button"
       onClick={onClick}
       className={[
-        'flex flex-col gap-1.5 p-2 rounded-[var(--radius-lg)] border text-left group',
+        'flex flex-col gap-1.5 p-2 rounded-lg border text-left group',
         'min-w-0 w-full', // let the card shrink with the grid track on narrow screens
         'transition-colors duration-150 cursor-pointer',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
@@ -98,9 +98,9 @@ function ThemePreviewCard({
       >
         {/* Title bar dots */}
         <div className="flex gap-1 px-2 py-1.5">
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#ff5f57' }} />
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#febc2e' }} />
-          <span className="w-[6px] h-[6px] rounded-full" style={{ background: '#28c840' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#ff5f57' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#febc2e' }} />
+          <span className="size-[6px] rounded-full" style={{ background: '#28c840' }} />
         </div>
         {/* Fake code lines */}
         <div className="px-2 pb-2 flex flex-col gap-[3px]">
@@ -218,7 +218,7 @@ export function SettingsModal({ open, onClose }: Props) {
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-[var(--radius-xl)] border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex-shrink-0 flex items-center justify-between px-6 py-4 border-b border-pc-border">
@@ -230,7 +230,7 @@ export function SettingsModal({ open, onClose }: Props) {
             type="button"
             onClick={onClose}
             aria-label={t('common.close')}
-            className="h-11 w-11 -mr-2 rounded-[var(--radius-md)] flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-11 -mr-2 rounded-md flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X size={16} />
           </button>
@@ -245,7 +245,7 @@ export function SettingsModal({ open, onClose }: Props) {
                 onClick={() => setTab(tTab.id)}
                 className={chip(
                   tab === tTab.id,
-                  'flex-1 rounded-[var(--radius-md)] px-3 py-2 text-xs font-medium flex items-center justify-center gap-1.5',
+                  'flex-1 rounded-md px-3 py-2 text-xs font-medium flex items-center justify-center gap-1.5',
                 )}
                 aria-pressed={tab === tTab.id}
               >
@@ -273,7 +273,7 @@ export function SettingsModal({ open, onClose }: Props) {
                         aria-pressed={active}
                         className={chip(
                           active,
-                          'flex-1 flex flex-col items-center gap-1.5 py-2 rounded-[var(--radius-md)] text-xs',
+                          'flex-1 flex flex-col items-center gap-1.5 py-2 rounded-md text-xs',
                         )}
                       >
                         {/* Theme preview swatch — keeps its literal colors (it previews a mode). */}
@@ -311,7 +311,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       aria-label={`${opt.value} ${t('settings.accent_suffix')}`}
                     >
                       <span
-                        className="flex h-7 w-7 items-center justify-center rounded-full transition-all"
+                        className="flex size-7 items-center justify-center rounded-full transition-all"
                         style={{
                           backgroundColor: opt.color,
                           border: accent === opt.value ? `2px solid ${opt.color}` : '2px solid transparent',
@@ -353,7 +353,7 @@ export function SettingsModal({ open, onClose }: Props) {
                 ))}
               </div>
 
-              <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-3 mt-2">
+              <div className="rounded-lg border border-pc-border bg-pc-surface p-3 mt-2">
                 <div className="flex items-center gap-2">
                   <Palette size={14} className="text-pc-accent" />
                   <span className="text-xs font-medium text-pc-text">
@@ -384,7 +384,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       onClick={() => setUiFont(opt.value)}
                       className={chip(
                         uiFont === opt.value,
-                        'flex items-center gap-2 px-3 py-2 rounded-[var(--radius-md)] text-xs',
+                        'flex items-center gap-2 px-3 py-2 rounded-md text-xs',
                       )}
                       aria-pressed={uiFont === opt.value}
                     >
@@ -408,7 +408,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       onClick={() => setMonoFont(opt.value)}
                       className={chip(
                         monoFont === opt.value,
-                        'flex items-center gap-2 px-3 py-2 rounded-[var(--radius-md)] text-xs',
+                        'flex items-center gap-2 px-3 py-2 rounded-md text-xs',
                       )}
                       aria-pressed={monoFont === opt.value}
                     >
@@ -429,7 +429,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       onClick={() => setUiFontSize(size)}
                       className={chip(
                         uiFontSize === size,
-                        'px-3 py-1.5 rounded-[var(--radius-md)] text-xs',
+                        'px-3 py-1.5 rounded-md text-xs',
                       )}
                       aria-pressed={uiFontSize === size}
                     >
@@ -449,7 +449,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       onClick={() => setMonoFontSize(size)}
                       className={chip(
                         monoFontSize === size,
-                        'px-3 py-1.5 rounded-[var(--radius-md)] text-xs',
+                        'px-3 py-1.5 rounded-md text-xs',
                       )}
                       aria-pressed={monoFontSize === size}
                     >
@@ -459,7 +459,7 @@ export function SettingsModal({ open, onClose }: Props) {
                 </div>
               </div>
 
-              <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-3">
+              <div className="rounded-lg border border-pc-border bg-pc-surface p-3">
                 <div className="text-[11px] uppercase tracking-wide mb-2 text-pc-text-faint">
                   {t('settings.preview')}
                 </div>
@@ -470,7 +470,7 @@ export function SettingsModal({ open, onClose }: Props) {
                   {t('settings.previewText')}
                 </div>
                 <div
-                  className="rounded-[var(--radius-md)] border border-pc-border bg-pc-code p-2 text-[13px] text-pc-text"
+                  className="rounded-md border border-pc-border bg-pc-code p-2 text-[13px] text-pc-text"
                   style={{ fontFamily: 'var(--pc-font-mono)', fontSize: 'var(--pc-font-size-mono)' }}
                 >
                   const hello = 'ZeroClaw'; // typography preview

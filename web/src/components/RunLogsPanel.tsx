@@ -132,7 +132,7 @@ function EventRow({ event }: { event: LogEvent }) {
             aria-hidden
           >
             {hasDetails ? (
-              expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />
+              expanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />
             ) : null}
           </span>
         </button>
@@ -275,7 +275,7 @@ export default function RunLogsPanel({ runId, active }: RunLogsPanelProps) {
           {t('run_detail.logs_empty')}
         </div>
       ) : (
-        <div className="max-h-[34rem] overflow-auto px-4 py-4">
+        <div className="max-h-[34rem] overflow-auto p-4">
           <ol className="relative before:absolute before:bottom-1 before:left-[5.31rem] before:top-2 before:w-px before:bg-pc-border">
             {chronological.map((event) => <EventRow key={event.id} event={event} />)}
           </ol>

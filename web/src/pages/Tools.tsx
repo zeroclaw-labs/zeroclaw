@@ -234,7 +234,7 @@ export default function Tools() {
   if (error) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {t('tools.load_error')}: {error}
         </div>
       </div>
@@ -244,7 +244,7 @@ export default function Tools() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -256,7 +256,7 @@ export default function Tools() {
         description={
           <>
             {t('tools.description_prefix')}{' '}
-            <code className="rounded-[var(--radius-sm)] px-1 py-0.5 text-[0.85em] font-mono bg-pc-code text-pc-text-secondary">
+            <code className="rounded-sm px-1 py-0.5 text-[0.85em] font-mono bg-pc-code text-pc-text-secondary">
               risk_profiles.&lt;name&gt;.allowed_tools
             </code>
             {t('tools.description_suffix')}
@@ -268,7 +268,7 @@ export default function Tools() {
               <select
                 value={selectedAgent}
                 onChange={(e) => setSelectedAgent(e.target.value)}
-                className="h-9 min-w-0 max-w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-text-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-text-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
                 aria-label={t('tools.agent_select_label')}
                 title={t('tools.agent_select_label')}
               >
@@ -281,23 +281,23 @@ export default function Tools() {
               </select>
             )}
             <div className="relative w-64 max-w-full">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-pc-text-faint pointer-events-none" />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-text-faint pointer-events-none" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t('tools.search')}
-                className="w-full h-9 pl-9 pr-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
               />
             </div>
             {/* Exit path: tool access is configured per risk profile, so send
                 the operator to the risk-profiles config section. */}
             <Link
               to="/config/risk_profiles"
-              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-[var(--radius-md)] border border-pc-border bg-transparent text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-md border border-pc-border bg-transparent text-pc-text-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
             >
               {t('tools.configure_access')}
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="size-3.5" />
             </Link>
           </div>
         }
@@ -311,13 +311,13 @@ export default function Tools() {
           aria-expanded={agentSectionOpen}
           aria-controls="agent-tools-section"
         >
-          <Wrench className="h-4 w-4 text-pc-accent" />
+          <Wrench className="size-4 text-pc-accent" />
           <span className="text-xs font-semibold uppercase tracking-wider flex-1 text-pc-text-secondary" role="heading" aria-level={2}>
             {t('tools.agent_tools')}
           </span>
           <Badge tone="neutral">{filtered.length}</Badge>
           <ChevronDown
-            className="h-4 w-4 text-pc-text-muted transition-transform"
+            className="size-4 text-pc-text-muted transition-transform"
             style={{ transform: agentSectionOpen ? 'rotate(0deg)' : 'rotate(-90deg)' }}
           />
         </button>
@@ -338,12 +338,12 @@ export default function Tools() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <Package className="h-4 w-4 flex-shrink-0 text-pc-text-muted" />
+                          <Package className="size-4 flex-shrink-0 text-pc-text-muted" />
                           <h3 className="text-sm font-medium truncate text-pc-text">{tool.name}</h3>
                         </div>
                         {isExpanded
-                          ? <ChevronDown className="h-4 w-4 flex-shrink-0 text-pc-text-muted" />
-                          : <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-text-faint" />
+                          ? <ChevronDown className="size-4 flex-shrink-0 text-pc-text-muted" />
+                          : <ChevronRight className="size-4 flex-shrink-0 text-pc-text-faint" />
                         }
                       </div>
                       <p className="text-sm mt-2 line-clamp-2 text-pc-text-muted">
@@ -362,10 +362,10 @@ export default function Tools() {
                         {tool.parameters && (
                           <details className="group/schema">
                             <summary className="cursor-pointer list-none text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint hover:text-pc-text-muted flex items-center gap-1">
-                              <ChevronRight className="h-3 w-3 transition-transform group-open/schema:rotate-90" />
+                              <ChevronRight className="size-3 transition-transform group-open/schema:rotate-90" />
                               {t('tools.parameter_schema')}
                             </summary>
-                            <pre className="mt-2 text-xs rounded-[var(--radius-md)] p-3 overflow-x-auto max-h-64 overflow-y-auto font-mono bg-pc-code text-pc-text-secondary">
+                            <pre className="mt-2 text-xs rounded-md p-3 overflow-auto max-h-64 font-mono bg-pc-code text-pc-text-secondary">
                               {JSON.stringify(tool.parameters, null, 2)}
                             </pre>
                           </details>
@@ -389,13 +389,13 @@ export default function Tools() {
             aria-expanded={cliSectionOpen}
             aria-controls="cli-tools-section"
           >
-            <Terminal className="h-4 w-4 text-pc-text-muted" />
+            <Terminal className="size-4 text-pc-text-muted" />
             <span className="text-xs font-semibold uppercase tracking-wider flex-1 text-pc-text-secondary" role="heading" aria-level={2}>
               {t('tools.cli_tools')}
             </span>
             <Badge tone="neutral">{filteredCli.length}</Badge>
             <ChevronDown
-              className="h-4 w-4 text-pc-text-muted transition-transform"
+              className="size-4 text-pc-text-muted transition-transform"
               style={{ transform: cliSectionOpen ? 'rotate(0deg)' : 'rotate(-90deg)' }}
             />
           </button>
@@ -484,7 +484,7 @@ function ToolAccessMatrix({
           return (
             <li
               key={profile}
-              className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 hover:bg-pc-elevated/40"
+              className="flex items-center justify-between gap-2 rounded-sm px-2 py-1.5 hover:bg-pc-elevated/40"
             >
               <div className="min-w-0 flex items-center gap-2">
                 <Link
@@ -493,7 +493,7 @@ function ToolAccessMatrix({
                   title={`${t('tools.open_profile_prefix')}${profile}${t('tools.open_profile_suffix')}`}
                 >
                   {profile}
-                  <ExternalLink className="h-3 w-3 flex-shrink-0 opacity-60" />
+                  <ExternalLink className="size-3 flex-shrink-0 opacity-60" />
                 </Link>
                 <span className="text-[11px] text-pc-text-faint truncate">
                   {accessReason(tool, a)}
@@ -516,9 +516,9 @@ function ToolAccessMatrix({
                 ].join(' ')}
               >
                 {allowed ? (
-                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <ShieldCheck className="size-3.5" />
                 ) : (
-                  <ShieldX className="h-3.5 w-3.5" />
+                  <ShieldX className="size-3.5" />
                 )}
                 {allowed ? t('tools.allowed') : t('tools.blocked')}
               </button>

@@ -189,7 +189,7 @@ function RailNavItem({
         className={({ isActive }) =>
           [
             railLinkClassName,
-            'rounded-[var(--radius-md)] transition-colors duration-150',
+            'rounded-md transition-colors duration-150',
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
             isActive
               ? 'bg-pc-accent/10 text-pc-accent'
@@ -221,7 +221,7 @@ function RailNavItem({
         createPortal(
           <span
             role="tooltip"
-            className="pointer-events-none fixed z-9999 whitespace-nowrap rounded-[var(--radius-sm)] px-2 py-1 text-xs"
+            className="pointer-events-none fixed z-9999 whitespace-nowrap rounded-sm px-2 py-1 text-xs"
             style={{
               top: tooltipTop,
               left: tooltipLeft ?? 0, // set alongside tooltipTop in the `update` closure
@@ -262,7 +262,7 @@ function DrawerNavItem({
       className={({ isActive }) =>
         [
           'group relative flex items-center justify-start gap-3 px-3 py-2',
-          'rounded-[var(--radius-md)] text-sm font-medium transition-colors duration-150',
+          'rounded-md text-sm font-medium transition-colors duration-150',
           isActive
             ? 'bg-pc-accent/10 text-pc-text'
             : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',
@@ -304,8 +304,7 @@ function DrawerGroup({ group, index, activePath, onClick }: {
     <div role="group" aria-labelledby={headingId} className="space-y-0.5">
       <h2
         id={headingId}
-        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none"
-        style={{ color: 'var(--pc-text-faint)' }}
+        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none text-pc-text-faint"
       >
         {heading}
       </h2>
@@ -458,7 +457,7 @@ function RailLogo() {
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
-          className="relative h-8 w-8 rounded-xl object-cover"
+          className="relative size-8 rounded-xl object-cover"
           onError={(e) => {
             e.currentTarget.style.display = 'none';
           }}
@@ -483,15 +482,14 @@ function DrawerLogo() {
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
-          className="relative h-9 w-9 rounded-xl object-cover"
+          className="relative size-9 rounded-xl object-cover"
           onError={(e) => {
             e.currentTarget.style.display = 'none';
           }}
         />
       </div>
       <span
-        className="text-sm font-semibold tracking-wide whitespace-nowrap"
-        style={{ color: 'var(--pc-text-primary)' }}
+        className="text-sm font-semibold tracking-wide whitespace-nowrap text-pc-text"
       >
         {t('sidebar.brand')}
       </span>
@@ -541,7 +539,7 @@ function RailFooter({ version, hasUpdate, onOpen }: FooterProps) {
           {hasUpdate && (
             <ArrowDownToLine
               aria-hidden="true"
-              className="h-3.5 w-3.5 animate-bounce-soft"
+              className="size-3.5 animate-bounce-soft"
               style={{ color: 'var(--pc-accent)' }}
             />
           )}
@@ -598,7 +596,7 @@ function DrawerFooter({ version, hasUpdate, onOpen }: FooterProps) {
         {hasUpdate && (
           <ArrowDownToLine
             aria-hidden="true"
-            className="h-3.5 w-3.5 animate-bounce-soft"
+            className="size-3.5 animate-bounce-soft"
           />
         )}
         <span>

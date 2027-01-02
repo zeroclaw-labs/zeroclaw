@@ -108,9 +108,9 @@ function Accordion({
         className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-xs text-pc-text hover:bg-pc-elevated"
       >
         {open ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-pc-text-muted" aria-hidden />
+          <ChevronDown className="size-3.5 shrink-0 text-pc-text-muted" aria-hidden />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-pc-text-muted" aria-hidden />
+          <ChevronRight className="size-3.5 shrink-0 text-pc-text-muted" aria-hidden />
         )}
         {header}
       </button>
@@ -435,7 +435,7 @@ export function PlannedCallsEditor({
           }}
           className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
         >
-          <Plus className="mr-1 inline h-3 w-3" aria-hidden />
+          <Plus className="mr-1 inline size-3" aria-hidden />
           {t('sops.add_call')}
         </button>
       </div>
@@ -453,14 +453,14 @@ export function PlannedCallsEditor({
                 onToggle={() => setOpenIdx((cur) => (cur === i ? null : i))}
                 header={
                   <>
-                    <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
+                    <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
                       {i}
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono">
                       {call.tool || t('sops.call_untitled')}
                     </span>
                     {call.pinned !== undefined && call.pinned !== null ? (
-                      <Pin className="h-3 w-3 shrink-0 text-pc-accent" aria-hidden />
+                      <Pin className="size-3 shrink-0 text-pc-accent" aria-hidden />
                     ) : null}
                   </>
                 }
@@ -480,7 +480,7 @@ export function PlannedCallsEditor({
                     className="rounded px-1.5 py-1 text-status-error hover:bg-pc-elevated"
                     aria-label={t('sops.remove_call')}
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                    <Trash2 className="size-3.5" aria-hidden />
                   </button>
                 </div>
                 <SchemaArgsEditor
@@ -498,7 +498,7 @@ export function PlannedCallsEditor({
                         onClick={() => setCall(i, { pinned: sample.output_data })}
                         className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
                       >
-                        <Pin className="mr-1 inline h-3 w-3" aria-hidden />
+                        <Pin className="mr-1 inline size-3" aria-hidden />
                         {t('sops.pin_from_run')}
                       </button>
                     ) : null}
@@ -542,7 +542,7 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
           onToggle={() => setOpenIdx((cur) => (cur === call.index ? null : call.index))}
           header={
             <>
-              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
+              <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
                 {call.index}
               </span>
               <span className="min-w-0 flex-1 truncate font-mono">{call.tool}</span>
@@ -557,7 +557,7 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
         >
           <div className="text-xs">
             <span className="mb-1 block text-pc-text-muted">{t('sops.call_args')}</span>
-            <pre className="max-h-40 overflow-auto rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+            <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
               {stringify(call.args)}
             </pre>
           </div>
@@ -566,14 +566,14 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
           ) : null}
           <div className="text-xs">
             <span className="mb-1 block text-pc-text-muted">{t('sops.call_output')}</span>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
               {call.output}
             </pre>
           </div>
           {call.output_data !== undefined && call.output_data !== null ? (
             <div className="text-xs">
               <span className="mb-1 block text-pc-text-muted">{t('sops.call_output_data')}</span>
-              <pre className="max-h-40 overflow-auto rounded bg-pc-bg-base p-2 font-mono text-xs text-pc-text">
+              <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
                 {stringify(call.output_data)}
               </pre>
             </div>

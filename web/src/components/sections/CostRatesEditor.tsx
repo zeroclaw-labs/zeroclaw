@@ -172,7 +172,7 @@ function SingleResourceEditor({
   if (!exists) {
     return (
       <div className="flex flex-col gap-3">
-        <p className="text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+        <p className="text-sm text-pc-text-secondary">
           {t('cost_rates.no_entry_yet_for')}{' '}
           <code className="font-mono">{composite(category, providerType, fixedResource)}</code>.
           {' '}{t('cost_rates.no_entry_fallback_prefix')} <code>cost.usd_per_1k_input</code>.
@@ -184,7 +184,7 @@ function SingleResourceEditor({
           disabled={busy}
           className="btn-electric flex items-center gap-2 text-sm px-3 py-2 self-start"
         >
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           {busy ? t('cost_rates.adding') : t('cost_rates.add_rates')}
         </button>
       </div>
@@ -193,7 +193,7 @@ function SingleResourceEditor({
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+      <p className="text-sm text-pc-text-secondary">
         {t('cost_rates.rate_sheet_for')}{' '}
         <code className="font-mono">{composite(category, providerType, fixedResource)}</code>{' '}
         {t('cost_rates.path_label')} <code className="font-mono">{fullPath}</code>.
@@ -307,8 +307,7 @@ function ResourceListEditor({
       >
         {resources.length === 0 ? (
           <div
-            className="p-4 text-sm text-center"
-            style={{ color: 'var(--pc-text-muted)' }}
+            className="p-4 text-sm text-center text-pc-text-muted"
           >
             {t('cost_rates.no_rates_under')}{' '}
             <code className="font-mono">{basePath}</code>. {t('cost_rates.add_one_below')}
@@ -359,13 +358,13 @@ function ResourceListEditor({
               disabled={adding || !newResource.trim()}
               className="btn-electric text-sm px-3 py-1.5 flex items-center gap-1"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="size-4" />
               {adding ? t('cost_rates.adding') : t('cost_rates.add')}
             </button>
           </div>
           {suggestions.filter((s) => !resources.includes(s)).length > 0 && (
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
+              <span className="text-xs text-pc-text-muted">
                 {t('cost_rates.from_label')} <code className="font-mono">providers.{category}.{providerType}</code>:
               </span>
               {suggestions
@@ -391,8 +390,7 @@ function ResourceListEditor({
       </div>
 
       <p
-        className="text-xs"
-        style={{ color: 'var(--pc-text-faint)' }}
+        className="text-xs text-pc-text-faint"
       >
         {t('cost_rates.resource_id_help')} {t('cost_rates.rates_emit_at')}{' '}
         <code className="font-mono">{basePath}.&lt;resource&gt;</code>.
@@ -446,14 +444,13 @@ function ResourceRow({
               {composite(category, providerType, resource)}
             </span>
             <code
-              className="block text-xs mt-0.5"
-              style={{ color: 'var(--pc-text-faint)' }}
+              className="block text-xs mt-0.5 text-pc-text-faint"
             >
               {fullPath}
             </code>
           </div>
           <ChevronRight
-            className="h-4 w-4 flex-shrink-0 transition-transform"
+            className="size-4 flex-shrink-0 transition-transform"
             style={{
               color: 'var(--pc-text-muted)',
               transform: isOpen ? 'rotate(90deg)' : 'none',
@@ -489,7 +486,7 @@ function ResourceRow({
           {armed ? (
             <span className="text-xs px-1">{t('common.confirm')}</span>
           ) : (
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="size-4" />
           )}
         </button>
       </div>
@@ -514,8 +511,7 @@ function InlineSpinner() {
   return (
     <div className="flex items-center justify-center py-8">
       <div
-        className="h-6 w-6 border-2 rounded-full animate-spin"
-        style={{ borderColor: 'var(--pc-border)', borderTopColor: 'var(--pc-accent)' }}
+        className="size-6 loading-ring"
       />
     </div>
   );

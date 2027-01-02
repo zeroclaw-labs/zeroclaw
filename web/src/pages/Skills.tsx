@@ -120,8 +120,7 @@ export default function Skills() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{ borderColor: 'var(--pc-border)', borderTopColor: 'var(--pc-accent)' }}
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -148,7 +147,7 @@ export default function Skills() {
 
           <div className="relative max-w-md flex-1">
             <Search
-              className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4"
+              className="absolute left-3 top-1/2 -translate-y-1/2 size-4"
               style={{ color: 'var(--pc-text-faint)' }}
             />
             <input
@@ -174,10 +173,9 @@ export default function Skills() {
       </div>
 
       <div className="flex items-center gap-2">
-        <BookOpen className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
+        <BookOpen className="size-5" style={{ color: 'var(--pc-accent)' }} />
         <span
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--pc-text-primary)' }}
+          className="text-sm font-semibold uppercase tracking-wider text-pc-text"
         >
           {t('skills.title')} ({filtered.length})
         </span>
@@ -199,8 +197,7 @@ export default function Skills() {
             {dropped.map((d) => (
               <li
                 key={`${d.origin}/${d.name}`}
-                className="text-xs"
-                style={{ color: 'var(--pc-text-muted)' }}
+                className="text-xs text-pc-text-muted"
               >
                 <span className="font-mono">{d.name}</span> ({d.origin}) — {d.reason}
               </li>
@@ -212,7 +209,7 @@ export default function Skills() {
       {/* Empty state — only when there are no skills AND nothing was dropped;
           the dropped banner above already explains the "all skipped" case. */}
       {filtered.length === 0 && dropped.length === 0 && (
-        <p className="text-sm" style={{ color: 'var(--pc-text-muted)' }}>
+        <p className="text-sm text-pc-text-muted">
           {t('skills.empty')}
         </p>
       )}

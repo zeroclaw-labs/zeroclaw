@@ -291,7 +291,7 @@ export default function ToolPermissionGrid({
           className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-pc-text-secondary"
         >
           <AlertCircle
-            className="h-4 w-4 flex-shrink-0 text-status-warning mt-0.5"
+            className="size-4 flex-shrink-0 text-status-warning mt-0.5"
             aria-hidden="true"
           />
           <span>
@@ -340,7 +340,7 @@ export default function ToolPermissionGrid({
       </div>
 
       <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-pc-text-faint pointer-events-none" />
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-text-faint pointer-events-none" />
         <input
           id={searchId}
           type="text"
@@ -349,11 +349,11 @@ export default function ToolPermissionGrid({
           disabled={disabled || loading}
           placeholder={t('tool_picker.search_placeholder')}
           aria-label={t('tool_picker.search_placeholder')}
-          className="w-full h-9 pl-9 pr-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
         />
       </div>
 
-      <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input/60 p-2">
+      <div className="rounded-md border border-pc-border bg-pc-input/60 p-2">
         <label htmlFor={customInputId} className="sr-only">
           {t('tool_permission_grid.add_label')}
         </label>
@@ -368,7 +368,7 @@ export default function ToolPermissionGrid({
             }}
             disabled={disabled}
             placeholder={t('tool_permission_grid.add_placeholder')}
-            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
           />
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -377,9 +377,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_deny_title')}
               aria-label={t('tool_permission_grid.add_deny_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="size-3.5" />
             </button>
             <button
               type="button"
@@ -387,9 +387,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_allow_title')}
               aria-label={t('tool_permission_grid.add_allow_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Check className="h-3.5 w-3.5" />
+              <Check className="size-3.5" />
             </button>
             <button
               type="button"
@@ -397,9 +397,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_ask_title')}
               aria-label={t('tool_permission_grid.add_ask_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <AlertCircle className="h-3.5 w-3.5" />
+              <AlertCircle className="size-3.5" />
             </button>
             <button
               type="button"
@@ -407,9 +407,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_auto_title')}
               aria-label={t('tool_permission_grid.add_auto_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Zap className="h-3.5 w-3.5" />
+              <Zap className="size-3.5" />
             </button>
           </div>
         </div>
@@ -443,7 +443,7 @@ export default function ToolPermissionGrid({
       )}
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-warning/25 bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
+        <div className="rounded-md border border-status-warning/25 bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
           {t('tool_picker.load_failed_prefix')}
           {error}
         </div>
@@ -460,15 +460,14 @@ export default function ToolPermissionGrid({
       {loading ? (
         <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-text-muted">
           <div
-            className="h-4 w-4 border-2 rounded-full animate-spin border-pc-border"
-            style={{ borderTopColor: 'var(--pc-accent)' }}
+            className="size-4 loading-ring"
           />
           {t('tool_picker.loading')}
         </div>
       ) : (
         <div
           id={listId}
-          className="max-h-96 overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
+          className="max-h-96 overflow-y-auto rounded-md border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
         >
           {unknownFiltered.length > 0 && (
             <RowGroup label={t('tool_picker.group_unknown')} count={unknownFiltered.length}>
@@ -630,7 +629,7 @@ function Segmented<T extends string>({
               'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]/40',
             ].join(' ')}
           >
-            <Icon className="h-3.5 w-3.5" />
+            <Icon className="size-3.5" />
           </button>
         );
       })}

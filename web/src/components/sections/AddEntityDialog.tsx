@@ -124,7 +124,7 @@ export default function AddEntityDialog({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-5 shadow-xl flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
+        className="w-full max-w-lg rounded-lg border border-pc-border bg-pc-surface p-5 shadow-xl flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
@@ -138,12 +138,12 @@ export default function AddEntityDialog({
             aria-label={t("common.close")}
             className="btn-icon flex-shrink-0"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+          <div className="error-panel p-3">
             {error}
           </div>
         )}
@@ -171,7 +171,7 @@ export default function AddEntityDialog({
                 }}
                 className="self-start flex items-center gap-1 text-xs text-pc-text-muted hover:text-pc-text"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="size-3.5" />
                 {t("add_entity.choose_different_type")} ({type})
               </button>
             )}
