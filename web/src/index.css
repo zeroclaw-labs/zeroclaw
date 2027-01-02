@@ -792,3 +792,17 @@ code, kbd, pre {
   color: var(--pc-text-muted);
   margin-top: 0.25rem;
 }
+
+/* Stacked chat panes have little room for an extra row. Keep the queue first
+   in the same scrollable strip as the existing conversation actions. */
+@media (max-width: 767px) and (max-height: 820px) {
+  [data-follow-up-pane] > [data-chat-actions] {
+    flex: none;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    padding-block: 0;
+  }
+  [data-follow-up-pane] > [data-chat-composer] { padding-block: 4px; }
+  [data-follow-up-pane] > [data-chat-transcript] { padding-block: 0; }
+}

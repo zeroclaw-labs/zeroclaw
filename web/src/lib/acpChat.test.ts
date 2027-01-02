@@ -341,6 +341,8 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
   }
 
   const first = await connect('turn-one');
+  // Sending on busy ACP means steering, not submitting a new native follow-up.
+  assert.equal('acceptsFollowUps' in chat, false);
   await t.test('forbidden steering refuses the follow-up without ending the active turn', async () => {
     chat.sendMessage('follow up');
     const steer = first.socket.sent[first.socket.sent.length - 1]!;

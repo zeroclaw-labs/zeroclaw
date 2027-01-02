@@ -448,3 +448,28 @@ test("a socket without auto-reconnect still reports 4401 and 4403, but reconnect
     client.disconnect();
   }
 });
+
+test("a superseded chat socket cannot interrupt a newer connection or restart it", async () => {
+  const events = countEvents();
+  const client = newClient();
+  const calls: string[] = [];
+  client.onClose = () => { calls.push("close"); };
+  client.onError = () => { calls.push("error"); };
+  try {
+    client.connect();
+    const old = lastSocket();
+    client.connect();
+    lastSocket().readyState = FakeWebSocket.OPEN;
+    old.onerror?.({});
+    old.serverClose(WS_CLOSE_ACCESS_LOST);
+    await settle();
+    assert.deepEqual(calls, []);
+    assert.equal(events.accessLost, 0);
+    assert.equal(client.acceptsFollowUps("s1"), true);
+    assert.equal(FakeWebSocket.instances.length, 2);
+    lastSocket().serverClose(1006);
+    await settle();
+    assert.deepEqual(calls, ["close"]);
+    assert.equal(FakeWebSocket.instances.length, 3);
+  } finally { client.disconnect(); events.stop(); }
+});

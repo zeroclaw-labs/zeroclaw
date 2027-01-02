@@ -703,3 +703,34 @@ test('ordinary q opens the current conversation and fills its draft', async () =
     assert.equal(dom.location.pathname + dom.location.search + dom.location.hash, `${prefix}/agent/ops?keep=1#notes`);
   } finally { await chat.unmount(); }
 });
+
+test('a live done on a later socket tick advances one item in a concurrent root', async () => {
+  const chat = await mountChat(null);
+  const flags = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean };
+  const saved = flags.IS_REACT_ACT_ENVIRONMENT;
+  try {
+    Object.assign(chat.socket, { acceptsFollowUps: () => true });
+    await chat.type('first');
+    await chat.pressEnter();
+    await chat.type('next');
+    const enqueue = document.querySelector<HTMLButtonElement>('button.chat-queue');
+    assert.ok(enqueue && !enqueue.disabled);
+    await act(async () => { enqueue.click(); });
+    await chat.type('draft');
+    assert.deepEqual(chat.socket.sent, ['first']);
+    // act() would batch the external-store update with the typing update.
+    // Let the actual scheduler decide which render commits first instead.
+    flags.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('follow-up did not dispatch')), 2_000);
+        const send = chat.socket.sendMessage.bind(chat.socket);
+        chat.socket.sendMessage = text => { send(text); clearTimeout(deadline); resolve(); };
+        setTimeout(() => chat.socket.onMessage?.({ type: 'done', full_response: 'answer' }), 0);
+      });
+    } finally { flags.IS_REACT_ACT_ENVIRONMENT = saved; }
+    await settle();
+    assert.deepEqual(chat.socket.sent, ['first', 'next']);
+    assert.equal(chat.box().value, 'draft');
+  } finally { await chat.unmount(); }
+});

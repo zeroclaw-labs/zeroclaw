@@ -1,7 +1,7 @@
 /**
  * Decides whether the chat message box should take focus back when a turn
- * ends. The textarea is disabled for the whole turn, which drops the focus
- * `handleSend` gave it, so nothing would otherwise return it.
+ * ends. Some transports disable the textarea during a turn,
+ * which drops the focus that `handleSend` gave it.
  *
  * - `arm`: a turn is running; remember to refocus when it ends.
  * - `wait`: the turn ended but the box is still disabled (nothing to send on
@@ -39,10 +39,8 @@ export function nextChatInputRefocus(state: ChatInputRefocusState): ChatInputRef
  * becomes disabled either to the body or (Firefox) leave it on the disabled
  * control, so both count as "the user has not focused anything else".
  *
- * `composerAction` is the composer's own Stop/Send button. It is one `<button>`
- * that shows Stop while a turn runs and turns into Send when it ends, so after
- * the user presses Stop the focus is still on it when the turn ends. That is
- * the composer, not another control, so it counts as "nothing".
+ * `composerAction` is the composer's own Stop/Send button. Either action belongs
+ * to the composer, not another control, so it counts as "nothing".
  */
 export function chatInputFocusOwner(
   activeElement: unknown,
