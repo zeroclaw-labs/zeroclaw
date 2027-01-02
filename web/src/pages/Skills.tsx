@@ -1,3 +1,4 @@
+import { PageContainer } from '@/components/ui';
 import { SkillCard } from '@/components/SkillCard';
 import { getAgentOptions, listAgentSkills, readSkill } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -101,7 +102,7 @@ export default function Skills() {
 
   if (error) {
     return (
-      <div className="p-6 animate-fade-in">
+      <PageContainer className="animate-fade-in">
         <div
           className="rounded-2xl border p-4"
           style={{
@@ -112,7 +113,7 @@ export default function Skills() {
         >
           {t('skills.load_error')}: {error}
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -129,7 +130,7 @@ export default function Skills() {
 
   const reloading = loading === 'reload';
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3 flex-1 flex-wrap">
           <select
@@ -234,6 +235,6 @@ export default function Skills() {
           );
         })}
       </div>
-    </div>
+    </PageContainer>
   );
 }

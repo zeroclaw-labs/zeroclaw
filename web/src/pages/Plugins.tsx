@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Puzzle, TriangleAlert } from "lucide-react";
 
-import { Badge, Card, PageHeader } from "@/components/ui";
+import { PageContainer, Badge, Card, PageHeader } from "@/components/ui";
 import { getPlugins } from "@/lib/api";
 import type {
   PluginCatalogIssue,
@@ -62,7 +62,7 @@ export default function Plugins() {
 
   if (error) {
     return (
-      <div className="p-6">
+      <PageContainer>
         <div
           role="alert"
           className="space-y-3 rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error"
@@ -78,7 +78,7 @@ export default function Plugins() {
             {t("common.retry")}
           </button>
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -109,7 +109,7 @@ export default function Plugins() {
       : t("plugins.system_disabled");
 
   return (
-    <div className="space-y-6 p-6">
+    <PageContainer className="space-y-6">
       <PageHeader
         title={t("plugins.title")}
         description={t("plugins.subtitle")}
@@ -297,6 +297,6 @@ export default function Plugins() {
           })}
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

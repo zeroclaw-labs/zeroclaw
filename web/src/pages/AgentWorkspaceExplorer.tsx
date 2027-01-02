@@ -21,7 +21,7 @@ import {
   type AgentWorkspaceFileRead,
   type BrowseEntry,
 } from '@/lib/api';
-import { Button, Card, ConfirmDialog } from '@/components/ui';
+import { PageContainer, Button, Card, ConfirmDialog } from '@/components/ui';
 import { t } from '@/lib/i18n';
 
 /**
@@ -291,7 +291,7 @@ export default function AgentWorkspaceExplorer() {
   };
 
   return (
-    <div className="p-6 space-y-4 animate-fade-in">
+    <PageContainer className="space-y-4 animate-fade-in">
       <div className="flex items-center gap-3 flex-wrap">
         <Link to={`/agent/${encodeURIComponent(alias)}`} className="inline-block">
           <Button variant="ghost" size="sm">
@@ -524,6 +524,6 @@ export default function AgentWorkspaceExplorer() {
         }}
         onClose={() => setRenaming(null)}
       />
-    </div>
+    </PageContainer>
   );
 }

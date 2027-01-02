@@ -3,7 +3,7 @@ import { Smartphone, Trash2, X } from 'lucide-react';
 import { getAdminPairCode } from '@/lib/api';
 import { authHeaders } from '@/lib/auth';
 import { fetchThroughRestart } from '@/lib/authSession';
-import { Button, Card, ConfirmDialog, PageHeader } from '@/components/ui';
+import { PageContainer, Button, Card, ConfirmDialog, PageHeader } from '@/components/ui';
 import { t } from '@/lib/i18n';
 
 interface Device {
@@ -111,7 +111,7 @@ export default function Pairing() {
   }
 
   return (
-    <div className="p-6 space-y-6">
+    <PageContainer className="space-y-6">
       <PageHeader
         title={t('pairing.title')}
         actions={
@@ -241,6 +241,6 @@ export default function Pairing() {
         }}
         onClose={() => setPendingRevoke(null)}
       />
-    </div>
+    </PageContainer>
   );
 }
