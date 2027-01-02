@@ -1760,6 +1760,8 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-sendblue --lib sendblue:: compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Sendblue gateway
             command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-sendblue --lib sendblue"
+          - name: ClawdTalk
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-clawdtalk --lib clawdtalk::"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Microsoft Teams
