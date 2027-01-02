@@ -4369,18 +4369,6 @@ fn refresh_channel_history_skills(
     );
 }
 
-#[cfg(feature = "channel-simplex")]
-fn simplex_inline_send_allowed(
-    autonomy: AutonomyLevel,
-    approval: &ApprovalManager,
-    excluded: &[String],
-) -> bool {
-    // Inline markers cannot collect approval. Leave those sends to the tool loop.
-    autonomy == AutonomyLevel::Full
-        && !excluded.iter().any(|name| name == "send_via")
-        && !approval.needs_approval("send_via")
-}
-
 /// The restriction a channel instance places on a turn arriving through it:
 /// its own `excluded_tools`, plus the tools that start work the restriction
 /// cannot follow (later, as another agent, or through another tool runner)
@@ -7825,10 +7813,6 @@ async fn run_draft_updater_with_leak_detection(
                     // speech segmenter needs the observed sentence/paragraph
                     // delimiter. Restore only this structural whitespace, never
                     // any stripped or redacted content.
-                    #[cfg(feature = "channel-simplex")]
-                    if outbound_channel == "simplex" {
-                        speech = crate::attachment_markers::project(&speech, false).text;
-                    }
                     if !speech.is_empty() {
                         speech.truncate(speech.trim_end().len());
                         speech.push_str(phase.strip_prefix(phase.trim_end()).unwrap_or_default());
@@ -11719,30 +11703,6 @@ async fn process_channel_message_body(
         target_channel.as_ref(),
         per_turn_native_tool_specs_present,
     );
-    #[cfg(feature = "channel-simplex")]
-    let simplex_files = msg.channel == "simplex"
-        && msg.thread_ts.is_none()
-        && !msg.passive_context
-        && simplex_inline_send_allowed(
-            ctx.autonomy_level,
-            &ctx.approval_manager,
-            per_turn_excluded_tools,
-        )
-        && ctx
-            .tools_registry
-            .iter()
-            .any(|tool| tool.name() == "send_via")
-        && msg.channel_alias.as_ref().is_some_and(|alias| {
-            crate::simplex::SimplexChannel::outbound_files_allowed(
-                &ctx.live_config.read(),
-                alias,
-                &msg.reply_target,
-            )
-        });
-    #[cfg(feature = "channel-simplex")]
-    if simplex_files {
-        system_prompt.push_str(crate::attachment_markers::INSTRUCTIONS);
-    }
     let session_prompt_attachments = if ctx.prompt_config.channels.session_prompts_enabled {
         let prompt_result = match (ctx.session_store.as_ref(), session_prompt_owner.as_ref()) {
             (Some(backend), Some(owner)) => {
@@ -13249,54 +13209,6 @@ async fn process_channel_message_body(
                 &ctx.prompt_config.security.leak_detection,
                 outbound_content_format,
             );
-            #[cfg(feature = "channel-simplex")]
-            let (sanitized_response, inline_files) = if simplex_files && turn_route.is_none() {
-                let projection = crate::attachment_markers::project(&sanitized_response, true);
-                if projection.invalid || !projection.paths.is_empty() {
-                    let limits = ctx.live_config.read().tools.send_via.clone();
-                    let security = ctx.security.clone();
-                    let scope = msg
-                        .interruption_scope_id
-                        .clone()
-                        .or_else(|| msg.thread_ts.clone())
-                        .or_else(|| Some(msg.id.clone()));
-                    let admitted =
-                        if projection.invalid || approval_manager.needs_approval("send_via") {
-                            None
-                        } else {
-                            tokio::task::spawn_blocking(move || {
-                                zeroclaw_api::TOOL_LOOP_THREAD_ID.sync_scope(scope, || {
-                                    zeroclaw_runtime::tools::SendViaTool::prepare_inline_files(
-                                        &security,
-                                        &projection.paths,
-                                        &limits,
-                                    )
-                                })
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                        };
-                    match admitted {
-                        Some(files) => (
-                            if projection.text.trim().is_empty() {
-                                channel_runtime_cli_string("channel-simplex-file-caption")
-                            } else {
-                                projection.text
-                            },
-                            files,
-                        ),
-                        None => (
-                            channel_runtime_cli_string("channel-simplex-file-failed"),
-                            Vec::new(),
-                        ),
-                    }
-                } else {
-                    (sanitized_response, Vec::new())
-                }
-            } else {
-                (sanitized_response, Vec::new())
-            };
             let mut delivered_response =
                 if sanitized_response.is_empty() && !outbound_response.trim().is_empty() {
                     channel_runtime_cli_string("channel-runtime-malformed-tool-output")
@@ -13716,28 +13628,6 @@ async fn process_channel_message_body(
                             Err(e)
                         }
                     }
-                };
-                // A committed text draft must never be replayed when a later
-                // file upload fails or the CLI loses its acknowledgement.
-                #[cfg(feature = "channel-simplex")]
-                let delivery_result = if !is_redirect
-                    && !inline_files.is_empty()
-                    && matches!(&delivery_result, Ok(ReplyDelivery::Complete))
-                {
-                    let files = SendMessage::new("", &delivery_recipient)
-                        .with_attachments(inline_files)
-                        .suppress_voice();
-                    if channel.send(&files).await.is_err() {
-                        let notice = channel_runtime_cli_string("channel-simplex-file-failed");
-                        let _ = channel
-                            .send(&SendMessage::new(&notice, &delivery_recipient).suppress_voice())
-                            .await;
-                        Ok(ReplyDelivery::Partial)
-                    } else {
-                        delivery_result
-                    }
-                } else {
-                    delivery_result
                 };
                 let reply_delivered = match delivery_result {
                     Ok(ReplyDelivery::Complete) => {
@@ -25096,34 +24986,6 @@ fixture output",
         if let Err(payload) = handle.join() {
             std::panic::resume_unwind(payload);
         }
-    }
-
-    #[cfg(feature = "channel-simplex")]
-    #[test]
-    fn simplex_inline_sends_require_unrestricted_send_via_without_approval() {
-        let mut risk = zeroclaw_config::schema::RiskProfileConfig {
-            level: AutonomyLevel::Full,
-            always_ask: Vec::new(),
-            ..Default::default()
-        };
-        let manager = channel_approval_manager(&risk);
-        assert!(simplex_inline_send_allowed(risk.level, &manager, &[]));
-        assert!(!simplex_inline_send_allowed(
-            risk.level,
-            &manager,
-            &["send_via".into()]
-        ));
-        assert!(!simplex_inline_send_allowed(
-            AutonomyLevel::Supervised,
-            &manager,
-            &[]
-        ));
-        risk.always_ask.push("send_via".into());
-        assert!(!simplex_inline_send_allowed(
-            risk.level,
-            &channel_approval_manager(&risk),
-            &[]
-        ));
     }
 
     #[test]

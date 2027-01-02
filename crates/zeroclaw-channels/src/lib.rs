@@ -35,8 +35,6 @@ pub mod voice;
 // Feature-gated channels
 #[cfg(feature = "channel-amqp")]
 pub mod amqp;
-#[cfg(feature = "channel-simplex")]
-mod attachment_markers;
 #[cfg(feature = "channel-bluesky")]
 pub mod bluesky;
 #[cfg(feature = "channel-clawdtalk")]

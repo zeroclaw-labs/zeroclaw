@@ -2244,7 +2244,6 @@ channel-simplex-progress-working = Working…
 channel-simplex-progress-interrupted = [Interrupted]
 
 channel-simplex-file-failed = The file transfer could not be confirmed. Check the file and permissions before retrying.
-channel-simplex-file-caption = Attachment
 
 cli-simplex-in-use = Choose an unused SimpleX alias and dedicated port. Existing bindings cannot be overwritten.
 cli-simplex-tty = SimpleX pairing requires an interactive terminal.

@@ -1,8 +1,6 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::{
-    read_workspace_attachment, read_workspace_attachment_with_path,
-};
+use crate::helpers::outbound_attachment::read_workspace_attachment;
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
@@ -315,51 +313,6 @@ pub struct SendViaTool {
 }
 
 impl SendViaTool {
-    /// Admit a complete batch using the turn's file and action permissions.
-    /// Only the admitted bytes reach the adapter. Never refetch a path or URL.
-    pub fn prepare_inline_files(
-        security: &SecurityPolicy,
-        paths: &[String],
-        limits: &SendViaToolConfig,
-    ) -> anyhow::Result<Vec<MediaAttachment>> {
-        anyhow::ensure!(
-            !paths.is_empty()
-                && paths.len() <= 16
-                && paths.len() as u64 <= u64::from(limits.max_attachments)
-                && security.is_tool_allowed("send_via"),
-            "inline_file_denied"
-        );
-        security
-            .enforce_tool_operation(ToolOperation::Act, "send_via")
-            .map_err(anyhow::Error::msg)?;
-        let mut files = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut total = 0;
-        for path in paths {
-            anyhow::ensure!(
-                !path.contains("://") && !path.to_ascii_lowercase().starts_with("data:"),
-                "inline_file_path_denied"
-            );
-            let (resolved, attachment) = read_workspace_attachment_with_path(
-                security,
-                path,
-                limits.max_attachment_bytes.min(5 * 1024 * 1024),
-            )
-            .map_err(anyhow::Error::msg)?;
-            if !seen.insert(resolved) {
-                continue;
-            }
-            total += attachment.data.len();
-            anyhow::ensure!(
-                !attachment.data.is_empty()
-                    && total as u64 <= limits.max_total_attachment_bytes.min(16 * 1024 * 1024),
-                "inline_file_size_limit"
-            );
-            files.push(attachment);
-        }
-        Ok(files)
-    }
-
     /// Project static channel-prompt metadata. The channel owner knows that
     /// its real turns install a reply consumer; this does not install a fake
     /// TURN_ROUTING handle or change execution/discovery for headless tasks.
@@ -1299,105 +1252,6 @@ mod tests {
             output_modality: OutputModality::Text,
             ..PeerGroupConfig::default()
         }
-    }
-
-    #[test]
-    fn simplex_inline_files_obey_read_patterns_and_protect_runtime_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = SecurityPolicy {
-            workspace_dir: dir.path().into(),
-            config_path: Some(dir.path().join("config.toml")),
-            file_read_allowed_patterns: vec!["**/*.txt".into(), "**/*.toml".into()],
-            ..Default::default()
-        };
-        for name in ["public.txt", "private.csv", "config.toml"] {
-            std::fs::write(dir.path().join(name), b"fixture").unwrap();
-        }
-        assert!(
-            SendViaTool::prepare_inline_files(&policy, &["public.txt".into()], &Default::default())
-                .is_ok()
-        );
-        for blocked in ["private.csv", "config.toml"] {
-            assert!(
-                SendViaTool::prepare_inline_files(
-                    &policy,
-                    &["public.txt".into(), blocked.into()],
-                    &Default::default()
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn simplex_inline_symlink_aliases_count_once_against_the_byte_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("report.txt"), b"ready").unwrap();
-        std::os::unix::fs::symlink("report.txt", dir.path().join("latest.txt")).unwrap();
-        let policy = SecurityPolicy {
-            workspace_dir: dir.path().into(),
-            ..Default::default()
-        };
-        let limits = SendViaToolConfig {
-            max_total_attachment_bytes: 5,
-            ..Default::default()
-        };
-        let files = SendViaTool::prepare_inline_files(
-            &policy,
-            &["latest.txt".into(), "report.txt".into()],
-            &limits,
-        )
-        .unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_name, "report.txt");
-        assert_eq!(files[0].data, b"ready");
-    }
-
-    #[test]
-    fn simplex_inline_files_are_local_bounded_and_admitted_atomically() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = SecurityPolicy {
-            workspace_dir: dir.path().into(),
-            ..Default::default()
-        };
-        std::fs::write(dir.path().join("report.txt"), b"ready").unwrap();
-        let files = SendViaTool::prepare_inline_files(
-            &policy,
-            &["report.txt".into(), "./report.txt".into()],
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].data, b"ready");
-        let limits = SendViaToolConfig {
-            max_attachment_bytes: 4,
-            ..Default::default()
-        };
-        assert!(
-            SendViaTool::prepare_inline_files(&policy, &["report.txt".into()], &limits).is_err()
-        );
-        for bad in [
-            "../outside",
-            "missing",
-            "data:abc",
-            "https://example.invalid/x",
-        ] {
-            assert!(
-                SendViaTool::prepare_inline_files(
-                    &policy,
-                    &["report.txt".into(), bad.into()],
-                    &Default::default()
-                )
-                .is_err()
-            );
-        }
-        let huge = std::fs::File::create(dir.path().join("huge")).unwrap();
-        huge.set_len(5 * 1024 * 1024 + 1).unwrap();
-        assert!(
-            SendViaTool::prepare_inline_files(&policy, &["huge".into()], &Default::default())
-                .is_err()
-        );
     }
 
     #[tokio::test]
