@@ -470,14 +470,20 @@ pub(crate) fn parse_attachment_markers_of_kinds(
             break;
         };
 
-        let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
-            let kind_upper = kind.trim().to_ascii_uppercase();
-            let target = target.trim();
-            if target.is_empty() || !kinds.contains(&kind_upper.as_str()) {
-                return None;
-            }
-            Some((kind_upper, target.to_string()))
-        });
+        // `[Video: Intro](https://...)` is a Markdown link whose label starts
+        // with a marker kind, not an attachment marker.
+        let is_link_label = after_close.starts_with('(');
+        let parsed = marker_text
+            .split_once(':')
+            .filter(|_| !is_link_label)
+            .and_then(|(kind, target)| {
+                let kind_upper = kind.trim().to_ascii_uppercase();
+                let target = target.trim();
+                if target.is_empty() || !kinds.contains(&kind_upper.as_str()) {
+                    return None;
+                }
+                Some((kind_upper, target.to_string()))
+            });
 
         if let Some(attachment) = parsed {
             attachments.push(attachment);
@@ -1375,6 +1381,22 @@ mod tests {
         assert_eq!(cleaned, reply);
         assert!(attachments.is_empty());
         assert!(!cleaned.contains('['));
+    }
+
+    #[test]
+    fn parse_attachment_markers_keeps_markdown_links_with_kind_labels() {
+        let reply = "Watch [Video: Intro to Rust](https://example.com/intro) or read \
+                     [File: notes.pdf](https://example.com/notes.pdf). [IMAGE:/tmp/a.png]";
+        let (cleaned, attachments) = parse_attachment_markers(reply);
+        assert_eq!(
+            cleaned,
+            "Watch [Video: Intro to Rust](https://example.com/intro) or read \
+             [File: notes.pdf](https://example.com/notes.pdf)."
+        );
+        assert_eq!(
+            attachments,
+            vec![("IMAGE".to_string(), "/tmp/a.png".to_string())]
+        );
     }
 
     #[test]
