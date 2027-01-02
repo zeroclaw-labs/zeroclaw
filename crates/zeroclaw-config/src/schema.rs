@@ -20257,10 +20257,10 @@ impl Default for PluginChannelConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum StreamMode {
-    /// No streaming -- send the complete response as a single message (default).
-    #[default]
+    /// No streaming -- send the complete response as a single message.
     Off,
-    /// Update a draft message with every flush interval.
+    /// Update a draft message with every flush interval (default).
+    #[default]
     Partial,
     /// Send the response as multiple separate messages. The boundary between
     /// messages is channel-specific (for example, Telegram splits at completed
@@ -21117,7 +21117,7 @@ pub struct DiscordConfig {
     #[serde(default)]
     pub proxy_url: Option<String>,
     /// Streaming mode for progressive response delivery.
-    /// `off` (default): single message. `partial`: editable draft updates.
+    /// `off`: single message. `partial` (default): editable draft updates.
     /// `multi_message`: split response into separate messages at paragraph boundaries.
     #[tab(Behavior)]
     #[serde(default)]
@@ -24151,8 +24151,8 @@ pub struct LarkConfig {
     #[empty_is_value]
     pub ack_reaction_error: Option<String>,
 
-    /// Streaming mode for the LLM response: `off` (default) routes every
-    /// response through `send()`; `partial` opens a Feishu interactive
+    /// Streaming mode for the LLM response: `off` routes every response
+    /// through `send()`; `partial` (default) opens a Feishu interactive
     /// card and edits it incrementally via `update_draft` /
     /// `finalize_draft`; `multi_message` is rejected for Lark (Feishu has
     /// no equivalent surface — falls back to `off` with a warning).
@@ -46876,10 +46876,16 @@ default_temperature = 0.7
     }
 
     #[test]
-    async fn telegram_config_defaults_stream_off() {
+    async fn shared_stream_mode_configs_default_to_partial() {
         let json = r#"{"bot_token":"tok","allowed_users":[]}"#;
         let parsed: TelegramConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.stream_mode, StreamMode::Off);
+        assert_eq!(parsed.stream_mode, StreamMode::Partial);
+        assert_eq!(DiscordConfig::default().stream_mode, StreamMode::Partial);
+        assert_eq!(LarkConfig::default().stream_mode, StreamMode::Partial);
+        assert_eq!(
+            NextcloudTalkConfig::default().stream_mode,
+            StreamMode::Partial
+        );
         assert_eq!(parsed.draft_update_interval_ms, 1000);
         assert!(!parsed.interrupt_on_new_message);
         assert_eq!(parsed.api_base_url, "https://api.telegram.org");

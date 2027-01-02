@@ -15298,6 +15298,15 @@ mod tests {
         .with_streaming(StreamMode::Partial, 750);
         assert!(partial.supports_draft_updates());
         assert_eq!(partial.draft_update_interval_ms, 750);
+
+        let default_mode = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            mention_only,
+        )
+        .with_streaming(StreamMode::default(), 750);
+        assert!(default_mode.supports_draft_updates());
     }
 
     #[tokio::test]

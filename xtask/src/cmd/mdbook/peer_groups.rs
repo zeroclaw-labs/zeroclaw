@@ -551,16 +551,27 @@ fn render_streaming(arg: &str) -> anyhow::Result<String> {
     })?;
     let mode = kv.get("mode").map(String::as_str).unwrap_or("");
     let path = kv.get("path").filter(|s| !s.is_empty());
+    let default = kv.get("default").map(String::as_str).unwrap_or("off");
 
     const STREAM_MODE: &str = "stream_mode";
     const STREAM_DRAFTS: &str = "stream_drafts";
     const NONE: &str = "none";
 
     let body = if mode == STREAM_MODE {
+        let off_default = if default == "partial" {
+            ""
+        } else {
+            " (default)"
+        };
+        let partial_default = if default == "partial" {
+            " (default)"
+        } else {
+            ""
+        };
         format!(
             "{channel} streams replies via the `stream_mode` setting:\n\n\
-             - **`off`** (default): the whole reply posts as one message once the agent finishes. Simplest, and it never shows a half-written answer.\n\
-             - **`partial`**: the bot posts a draft immediately and edits it in place as the answer streams in. `draft_update_interval_ms` paces the edits; raise it if {channel} rate-limits them.\n\
+             - **`off`**{off_default}: the whole reply posts as one message once the agent finishes. Simplest, and it never shows a half-written answer.\n\
+             - **`partial`**{partial_default}: the bot posts a draft immediately and edits it in place as the answer streams in. `draft_update_interval_ms` paces the edits; raise it if {channel} rate-limits them.\n\
              - **`multi_message`**: each paragraph posts as its own message, separated by `multi_message_delay_ms`. Good for long answers that would otherwise be one wall of text."
         )
     } else if mode == STREAM_DRAFTS {
@@ -1129,6 +1140,23 @@ mod generated_prose_gate {
         assert!(
             streaming.contains("zeroclaw config set channels.slack.<alias>.stream_drafts <value>")
         );
+    }
+
+    #[test]
+    fn streaming_explainer_marks_the_declared_default() {
+        let discord = super::render_streaming(
+            r#"channel="Discord" mode="stream_mode" path="channels.discord.<alias>.stream_mode" default="partial""#,
+        )
+        .expect("discord streaming context should render");
+        assert!(discord.contains("**`partial`** (default)"));
+        assert!(discord.contains("- **`off`**:"));
+
+        let matrix = super::render_streaming(
+            r#"channel="Matrix" mode="stream_mode" path="channels.matrix.<alias>.stream_mode""#,
+        )
+        .expect("matrix streaming context should render");
+        assert!(matrix.contains("**`off`** (default)"));
+        assert!(matrix.contains("- **`partial`**:"));
     }
 
     #[test]
