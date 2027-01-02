@@ -40,17 +40,98 @@ fn mt_args(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
 /// Handle `zeroclaw memory <subcommand>` CLI commands.
 pub async fn handle_command(command: crate::MemoryCommands, config: &Config) -> Result<()> {
     match command {
+        crate::MemoryCommands::Status | crate::MemoryCommands::Health => {
+            if config.memory.backend.trim() == "hindsight" {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &super::hindsight::runtime::status(config).await?
+                    )?
+                );
+                Ok(())
+            } else {
+                handle_stats(config).await
+            }
+        }
+        crate::MemoryCommands::Setup => {
+            super::hindsight::runtime::setup(config)?;
+            println!(
+                "{}",
+                mt(
+                    "cli-hindsight-setup-complete",
+                    "Protected Hindsight profile written. Provision the pinned runtime and cached models before startup."
+                )
+            );
+            Ok(())
+        }
+        crate::MemoryCommands::Drain { .. }
+        | crate::MemoryCommands::Pause
+        | crate::MemoryCommands::Resume => {
+            use super::hindsight::retention::Control;
+            anyhow::ensure!(
+                config.memory.backend == "hindsight",
+                "{}",
+                mt(
+                    "cli-hindsight-required",
+                    "Hindsight must be the selected memory backend."
+                )
+            );
+            let control = match command {
+                crate::MemoryCommands::Drain { minutes } => Control::Draining {
+                    until: chrono::Utc::now().timestamp() + minutes.clamp(1, 1440) * 60,
+                },
+                crate::MemoryCommands::Pause => Control::Paused,
+                _ => Control::Automatic,
+            };
+            let ledger = super::hindsight::ledger::Ledger::open(&config.data_dir)?;
+            ledger.set_retention_control(&control)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&super::hindsight::retention::status(
+                    &config.memory.hindsight.retention,
+                    &ledger
+                )?)?
+            );
+            Ok(())
+        }
+        crate::MemoryCommands::RetryPending => {
+            anyhow::ensure!(
+                config.memory.backend.trim() == "hindsight",
+                "{}",
+                mt(
+                    "cli-hindsight-required",
+                    "Hindsight must be the selected memory backend."
+                )
+            );
+            let count =
+                super::hindsight::ledger::Ledger::open(&config.data_dir)?.retry_pending()?;
+            println!(
+                "{}",
+                mt_args(
+                    "cli-hindsight-retry-count",
+                    &[("count", &count.to_string())],
+                    "Unfinished Hindsight deliveries scheduled for reconciliation."
+                )
+            );
+            Ok(())
+        }
         crate::MemoryCommands::List {
+            agent,
             category,
             session,
             limit,
             offset,
-        } => handle_list(config, category, session, limit, offset).await,
-        crate::MemoryCommands::Get { key } => handle_get(config, &key).await,
-        crate::MemoryCommands::Stats => handle_stats(config).await,
-        crate::MemoryCommands::Clear { key, category, yes } => {
-            handle_clear(config, key, category, yes).await
+        } => handle_list(config, category, session, limit, offset, agent.as_deref()).await,
+        crate::MemoryCommands::Get { key, agent } => {
+            handle_get(config, &key, agent.as_deref()).await
         }
+        crate::MemoryCommands::Stats => handle_stats(config).await,
+        crate::MemoryCommands::Clear {
+            key,
+            category,
+            yes,
+            agent,
+        } => handle_clear(config, key, category, yes, agent.as_deref()).await,
         crate::MemoryCommands::Reindex => handle_reindex(config).await,
     }
 }
@@ -113,14 +194,56 @@ fn create_cli_memory(config: &Config) -> Result<Box<dyn Memory>> {
     create_memory_for_migration(config)
 }
 
+async fn scoped_cli_memory(
+    config: &Config,
+    agent: Option<&str>,
+) -> Result<std::sync::Arc<dyn Memory>> {
+    if config.memory.backend != "hindsight" && agent.is_none() {
+        return Ok(std::sync::Arc::from(create_cli_memory(config)?));
+    }
+    let alias = agent.ok_or_else(|| {
+        anyhow::Error::msg(mt(
+            "cli-hindsight-agent-required",
+            "Select an agent with --agent.",
+        ))
+    })?;
+    anyhow::ensure!(
+        config.agent(alias).is_some_and(|a| a.enabled),
+        "{}",
+        mt(
+            "cli-hindsight-agent-unavailable",
+            "The selected memory agent is unavailable."
+        )
+    );
+    let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+    let memory = Box::pin(zeroclaw_memory::create_memory_for_agent_live(
+        &live.handle(),
+        alias,
+        None,
+    ))
+    .await?;
+    if config.memory.backend == "hindsight" {
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new(
+            zeroclaw_api::principal::PrincipalId::SHARED_OPERATOR,
+        )
+        .with_agent(Some(alias.into()));
+        Ok(std::sync::Arc::new(
+            zeroclaw_memory::principal_plane::PrincipalPlaneMemory::new(memory, scope),
+        ))
+    } else {
+        Ok(memory)
+    }
+}
+
 async fn handle_list(
     config: &Config,
     category: Option<String>,
     session: Option<String>,
     limit: usize,
     offset: usize,
+    agent: Option<&str>,
 ) -> Result<()> {
-    let mem = create_cli_memory(config)?;
+    let mem = scoped_cli_memory(config, agent).await?;
     let cat = category.as_deref().map(parse_category);
     let entries = mem.list(cat.as_ref(), session.as_deref()).await?;
 
@@ -176,8 +299,8 @@ async fn handle_list(
     Ok(())
 }
 
-async fn handle_get(config: &Config, key: &str) -> Result<()> {
-    let mem = create_cli_memory(config)?;
+async fn handle_get(config: &Config, key: &str, agent: Option<&str>) -> Result<()> {
+    let mem = scoped_cli_memory(config, agent).await?;
 
     // Try exact match first.
     if let Some(entry) = mem.get(key).await? {
@@ -263,6 +386,13 @@ fn print_entry(entry: &super::traits::MemoryEntry) {
 }
 
 async fn handle_stats(config: &Config) -> Result<()> {
+    if config.memory.backend == "hindsight" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&super::hindsight::runtime::status(config).await?)?
+        );
+        return Ok(());
+    }
     let mem = create_cli_memory(config)?;
     let healthy = mem.health_check().await;
     let total = mem.count().await.unwrap_or(0);
@@ -333,6 +463,7 @@ async fn handle_clear(
     key: Option<String>,
     category: Option<String>,
     yes: bool,
+    agent: Option<&str>,
 ) -> Result<()> {
     let backend = backend_kind_from_dotted(&config.memory.backend);
     if matches!(
@@ -348,7 +479,7 @@ async fn handle_clear(
         ));
     }
 
-    let mem = create_cli_memory(config)?;
+    let mem = scoped_cli_memory(config, agent).await?;
 
     // Single-key deletion (exact or prefix match).
     if let Some(key) = key {
@@ -595,6 +726,7 @@ mod tests {
         assert!(stored[0].content.contains("agent note"));
 
         let list = || MemoryCommands::List {
+            agent: None,
             category: None,
             session: None,
             limit: 10,
@@ -611,7 +743,14 @@ mod tests {
         )?;
         handle_command(list(), &config).await?;
         let key = stored[0].key.clone();
-        handle_command(MemoryCommands::Get { key: key.clone() }, &config).await?;
+        handle_command(
+            MemoryCommands::Get {
+                agent: None,
+                key: key.clone(),
+            },
+            &config,
+        )
+        .await?;
         handle_command(MemoryCommands::Stats, &config).await?;
 
         let cli = create_cli_memory(&config)?;
@@ -689,7 +828,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        handle_list(&config, None, None, 10, 0).await.unwrap();
+        handle_list(&config, None, None, 10, 0, None).await.unwrap();
 
         let reopened = SqliteMemory::new("sqlite", tmp.path()).unwrap();
         assert!(reopened.get("protected").await.unwrap().is_some());
@@ -748,7 +887,7 @@ mod tests {
         config.data_dir = tmp.path().to_path_buf();
         config.memory.backend = "sqlite".into();
 
-        let result = handle_clear(&config, Some(key.into()), Some("core".into()), true).await;
+        let result = handle_clear(&config, Some(key.into()), Some("core".into()), true, None).await;
         assert!(db.get("plan").await?.is_some());
         let message = result.unwrap_err().to_string();
         assert!(message.contains("--key") && message.contains("--category"));
@@ -790,7 +929,7 @@ mod tests {
         config.data_dir = tmp.path().to_path_buf();
         config.memory.backend = "sqlite".into();
 
-        handle_clear(&config, None, Some("core".into()), true).await?;
+        handle_clear(&config, None, Some("core".into()), true, None).await?;
 
         assert_eq!(db.count().await?, 1);
         assert!(db.get_for_agent("plan", &peer).await?.is_some());
@@ -820,7 +959,7 @@ mod tests {
         config.data_dir = tmp.path().to_path_buf();
         config.memory.backend = "sqlite".into();
 
-        let error = handle_clear(&config, Some("plan".into()), None, true)
+        let error = handle_clear(&config, Some("plan".into()), None, true, None)
             .await
             .expect_err("ambiguous key must be refused");
         assert!(
@@ -855,7 +994,7 @@ mod tests {
         config.data_dir = tmp.path().to_path_buf();
         config.memory.backend = "sqlite".into();
 
-        let error = handle_clear(&config, Some("plan".into()), None, true)
+        let error = handle_clear(&config, Some("plan".into()), None, true, None)
             .await
             .expect_err("hidden exact key must not fall through to prefix match");
         assert!(error.to_string().contains("plan"), "got: {error}");
@@ -875,6 +1014,7 @@ mod tests {
 
         let err = handle_command(
             crate::MemoryCommands::Clear {
+                agent: None,
                 key: None,
                 category: None,
                 yes: true,
@@ -899,6 +1039,7 @@ mod tests {
 
         let err = handle_command(
             crate::MemoryCommands::Clear {
+                agent: None,
                 key: None,
                 category: None,
                 yes: true,
@@ -921,6 +1062,7 @@ mod tests {
 
         let err = handle_command(
             crate::MemoryCommands::Clear {
+                agent: None,
                 key: None,
                 category: None,
                 yes: true,

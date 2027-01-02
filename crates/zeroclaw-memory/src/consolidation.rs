@@ -107,6 +107,12 @@ pub async fn consolidate_turn_reporting(
     assistant_response: &str,
     report: &mut ConsolidationReport,
 ) -> anyhow::Result<()> {
+    if matches!(
+        memory.role(),
+        zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::Hindsight)
+    ) {
+        return Ok(());
+    }
     let turn_text = format!(
         "User: {}\nAssistant: {}",
         strip_media_markers(user_message),

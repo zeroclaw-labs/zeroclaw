@@ -122,6 +122,21 @@ impl MemoryInjectConfig {
         nat64_prefixes: &[String],
     ) -> Self {
         let limit = rerank::bounded_final_limit(limit);
+        if memory.backend == "hindsight" {
+            let chars = memory.hindsight.recall_max_tokens.saturating_mul(4);
+            return Self {
+                limit: if memory.hindsight.auto_recall {
+                    limit
+                } else {
+                    0
+                },
+                max_entries: limit,
+                entry_max_chars: chars,
+                max_total_chars: chars,
+                date_stamp: true,
+                ..Default::default()
+            };
+        }
         let rerank = build_rerank_config(memory, limit);
         let external_rerank = (memory.rerank_enabled
             && rerank.strategy == rerank::RerankStrategy::External)
@@ -578,6 +593,9 @@ pub async fn render_memory_context(
     exclude_conversation: bool,
     turn: TurnMeta<'_>,
 ) -> String {
+    if cfg.limit == 0 {
+        return String::new();
+    }
     let backend = mem.name().to_string();
 
     // Over-fetch a larger candidate pool only when reranking is enabled;
@@ -626,10 +644,25 @@ pub async fn render_memory_context(
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
-            match mem
-                .recall_for_prompt(&recall_query, want, *session_id)
+            let recalled_result = if matches!(
+                mem.role(),
+                zeroclaw_api::attribution::Role::Memory(
+                    zeroclaw_api::attribution::MemoryKind::Hindsight
+                )
+            ) {
+                mem.recall_context(
+                    user_msg,
+                    user_msg,
+                    want,
+                    *session_id,
+                    zeroclaw_api::memory_traits::ContextRecallMode::Standard,
+                )
                 .await
-            {
+            } else {
+                mem.recall_for_prompt(&recall_query, want, *session_id)
+                    .await
+            };
+            match recalled_result {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -699,10 +732,15 @@ pub async fn render_memory_context(
         ));
     }
 
+    let is_hindsight = matches!(
+        mem.role(),
+        zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::Hindsight)
+    );
+
     if skip_recall {
         // Attachment-only / empty normalized query: keep the observer and
         // injection-record contracts without calling the recent-entries path.
-    } else if cfg.rerank_enabled {
+    } else if cfg.rerank_enabled && !is_hindsight {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
         // trim back to the recall limit. The blend's recency factor subsumes
@@ -725,7 +763,7 @@ pub async fn render_memory_context(
             ),
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
         };
-    } else {
+    } else if !is_hindsight {
         // Older non-Core memories score lower; Core is evergreen.
         decay::apply_time_decay(&mut entries, decay::DEFAULT_HALF_LIFE_DAYS);
     }

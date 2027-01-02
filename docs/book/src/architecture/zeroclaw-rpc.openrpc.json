@@ -2090,6 +2090,11 @@
         "description": "Selects the memory backend used by an agent.",
         "oneOf": [
           {
+            "const": "hindsight",
+            "description": "Hindsight HTTP memory, isolated by agent and principal.",
+            "type": "string"
+          },
+          {
             "const": "none",
             "description": "No memory backend. Recall returns empty; stores are no-ops.",
             "type": "string"
