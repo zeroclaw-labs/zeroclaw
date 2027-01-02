@@ -1,6 +1,6 @@
 use crate::cron::types::persistence_ties_output;
 use crate::cron::{
-    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
+    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, NewCronJob, Schedule, SessionTarget,
     next_run_for_schedule, schedule_cron_expression, validate_delivery_config, validate_schedule,
 };
 use anyhow::{Context, Result};
@@ -163,11 +163,8 @@ pub fn add_shell_job(
 ) -> Result<CronJob> {
     add_shell_job_with_format(
         config,
-        agent_alias,
-        name,
-        schedule,
+        NewCronJob::enabled(agent_alias, name, schedule, delivery),
         command,
-        delivery,
         CronShellOutputFormat::default(),
         || Ok(()),
     )
@@ -175,14 +172,18 @@ pub fn add_shell_job(
 
 pub(super) fn add_shell_job_with_format<G>(
     config: &Config,
-    agent_alias: &str,
-    name: Option<String>,
-    schedule: Schedule,
+    job: NewCronJob<'_>,
     command: &str,
-    delivery: Option<DeliveryConfig>,
     shell_output_format: CronShellOutputFormat,
     authorize: impl FnOnce() -> Result<G>,
 ) -> Result<CronJob> {
+    let NewCronJob {
+        agent_alias,
+        name,
+        schedule,
+        delivery,
+        enabled,
+    } = job;
     let now = Utc::now();
     validate_delivery_config(delivery.as_ref())?;
     validate_schedule(&schedule, now)?;
@@ -210,13 +211,14 @@ pub(super) fn add_shell_job_with_format<G>(
             "INSERT INTO cron_jobs (
                 id, expression, command, schedule, job_type, prompt, name, session_target, model,
                 enabled, delivery, delete_after_run, agent_alias, created_at, next_run, shell_output_format
-             ) VALUES (?1, ?2, ?3, ?4, 'shell', NULL, ?5, 'isolated', NULL, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, 'shell', NULL, ?5, 'isolated', NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 expression,
                 command,
                 schedule_json,
                 name,
+                enabled,
                 serde_json::to_string(&delivery)?,
                 if delete_after_run { 1 } else { 0 },
                 agent_alias,
@@ -280,6 +282,37 @@ pub(crate) fn add_agent_job_bound(
     uses_memory: bool,
     conversation_binding: Option<&ConversationBinding>,
 ) -> Result<CronJob> {
+    insert_agent_job(
+        config,
+        NewCronJob::enabled(agent_alias, name, schedule, delivery),
+        prompt,
+        session_target,
+        model,
+        delete_after_run,
+        allowed_tools,
+        uses_memory,
+        conversation_binding,
+    )
+}
+
+pub(super) fn insert_agent_job(
+    config: &Config,
+    job: NewCronJob<'_>,
+    prompt: &str,
+    session_target: SessionTarget,
+    model: Option<String>,
+    delete_after_run: bool,
+    allowed_tools: Option<Vec<String>>,
+    uses_memory: bool,
+    conversation_binding: Option<&ConversationBinding>,
+) -> Result<CronJob> {
+    let NewCronJob {
+        agent_alias,
+        name,
+        schedule,
+        delivery,
+        enabled,
+    } = job;
     let now = Utc::now();
     validate_schedule(&schedule, now)?;
     validate_delivery_config(delivery.as_ref())?;
@@ -302,8 +335,8 @@ pub(crate) fn add_agent_job_bound(
                 id, expression, command, schedule, job_type, prompt, name, session_target, model,
                 enabled, delivery, delete_after_run, allowed_tools, agent_alias, created_at, next_run,
                 uses_memory, conversation_binding
-             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                       ?15)",
+             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15, ?16)",
             params![
                 id,
                 expression,
@@ -312,6 +345,7 @@ pub(crate) fn add_agent_job_bound(
                 name,
                 session_target.as_str(),
                 model,
+                enabled,
                 serde_json::to_string(&delivery)?,
                 if delete_after_run { 1 } else { 0 },
                 encode_allowed_tools(allowed_tools.as_ref())?,
@@ -6166,6 +6200,50 @@ mod tests {
         assert_eq!(value["event"]["action"], "delete");
         assert_eq!(value["event"]["outcome"], "success");
         assert_eq!(value["attributes"]["job_id"], job.id);
+    }
+
+    #[test]
+    fn paused_jobs_are_disabled_at_insert() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        // A read after creation alone would also pass for an insert followed by a pause.
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_enabled_insert BEFORE INSERT ON cron_jobs
+                 WHEN NEW.enabled != 0 BEGIN SELECT RAISE(ABORT, 'job inserted enabled'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let paused = || NewCronJob {
+            agent_alias: "test-agent",
+            name: None,
+            schedule: Schedule::Every { every_ms: 60_000 },
+            delivery: None,
+            enabled: false,
+        };
+        let shell = add_shell_job_with_format(
+            &config,
+            paused(),
+            "echo hi",
+            CronShellOutputFormat::Raw,
+            || Ok(()),
+        )
+        .unwrap();
+        let agent = paused()
+            .add_agent(
+                &config,
+                "summarize",
+                SessionTarget::Isolated,
+                None,
+                false,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(!shell.enabled && !agent.enabled);
+        assert_eq!(shell.shell_output_format, CronShellOutputFormat::Raw);
+        assert!(agent.uses_memory);
     }
 
     #[test]

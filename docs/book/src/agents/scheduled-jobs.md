@@ -158,6 +158,12 @@ HTTP. The tools and the endpoint accept a `model` override. The CLI has no
 `--model` flag yet, so set a job's model in config, through a tool, or with the
 endpoint.
 
+To create a paused agent or shell job, include `"enabled": false` in the JSON
+body of `POST /api/cron`. The scheduler skips the job until you resume it.
+Omit `enabled` or send `true` to start enabled. The endpoint rejects non-boolean
+values, including `null`. A paused shell job still has to pass the usual command
+and approval checks.
+
 ## Agent jobs
 
 An agent job runs its prompt as a turn of the owning agent. The prompt is
