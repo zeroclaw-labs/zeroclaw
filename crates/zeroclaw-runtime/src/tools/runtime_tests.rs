@@ -134,6 +134,7 @@ fn mixed_capability_fixture(plugins: &TempDir) -> Config {
         zeroclaw_config::schema::PluginChannelConfig {
             package: "alpha".to_string(),
             enabled: true,
+            ..zeroclaw_config::schema::PluginChannelConfig::default()
         },
     )]);
     config.agents = HashMap::from([(
