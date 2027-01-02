@@ -1653,15 +1653,20 @@ fn drop_cost_prices_with_logs(prices: &toml::Table) {
     }
 }
 
+/// Lift a V2 allow-list into `[peer_groups.<type>_<alias>]`, granting it on
+/// `channel` (a bare type, or `<type>.<alias>` to scope it to one alias).
+/// Returns whether a group was generated; an operator-authored group with
+/// the same name is left alone.
 fn synthesize_peer_group_from_allowlist(
     peer_groups: &mut toml::Table,
     channel_type: &str,
     channel_alias: &str,
+    channel: &str,
     field_name: &str,
     allowed: toml::Value,
-) {
+) -> bool {
     let toml::Value::Array(allowed) = allowed else {
-        return;
+        return false;
     };
     let usernames: Vec<String> = allowed
         .iter()
@@ -1671,18 +1676,17 @@ fn synthesize_peer_group_from_allowlist(
         .map(str::to_string)
         .collect();
     if usernames.is_empty() {
-        return;
+        return false;
     }
     let group_name = format!("{channel_type}_{channel_alias}");
     if peer_groups.contains_key(&group_name) {
         // Operator-authored group with the synthesized name wins.
-        return;
+        return false;
     }
     let mut group_entry = toml::Table::new();
-    // Channel type only (peer-groups bind to the type, not an alias).
     group_entry.insert(
         "channel".to_string(),
-        toml::Value::String(channel_type.to_string()),
+        toml::Value::String(channel.to_string()),
     );
     // V1/V2 single-agent semantics — bridge alias `default`.
     group_entry.insert(
@@ -1704,6 +1708,7 @@ fn synthesize_peer_group_from_allowlist(
             "channels.{channel_type}.{channel_alias}.{field_name} folded into [peer_groups.{channel_type}_{channel_alias}]"
         )
     );
+    true
 }
 
 fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Table) -> toml::Table {
@@ -1722,7 +1727,26 @@ fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Tabl
     // discord_history-only user with `enabled=true` survives into V3.
     fold_discord_history(&mut channels_table);
 
-    let stashed_feishu_v2 = strip_feishu_block(&mut channels_table);
+    let mut stashed_feishu_v2 = strip_feishu_block(&mut channels_table);
+    // The stashed block skips the per-type loop below, so lift its
+    // allow-list here; V3 `LarkConfig` has no `allowed_users` and would
+    // silently drop it. The grant is scoped to `lark.feishu`: a type-wide
+    // `lark` grant would also admit these users on `lark.default`, which
+    // may be the same Feishu app with a narrower list.
+    let mut feishu_grant_generated = false;
+    if let Some(feishu) = stashed_feishu_v2.as_mut()
+        && let Some(allowed) = feishu.remove("allowed_users")
+    {
+        feishu_grant_generated = synthesize_peer_group_from_allowlist(
+            peer_groups,
+            "lark",
+            "feishu",
+            "lark.feishu",
+            "allowed_users",
+            allowed,
+        );
+    }
+    let mut lark_default_grant_generated = false;
 
     // Per-channel-type: singular→plural fold, peer-auth lift into
     // [peer_groups.<type>_default], then alias-wrap as <type>.default.
@@ -1743,7 +1767,10 @@ fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Tabl
             }
         };
         apply_v2_to_v3_channel_folds(ct, &mut instance);
-        fold_channel_peer_auth_into_peer_groups(ct, &mut instance, peer_groups);
+        let generated = fold_channel_peer_auth_into_peer_groups(ct, &mut instance, peer_groups);
+        if *ct == "lark" {
+            lark_default_grant_generated = generated;
+        }
         if instance.is_empty() {
             continue;
         }
@@ -1754,6 +1781,18 @@ fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Tabl
         let mut wrapped = toml::Table::new();
         wrapped.insert("default".to_string(), toml::Value::Table(instance));
         new_channels.insert((*ct).to_string(), toml::Value::Table(wrapped));
+    }
+
+    // With both lists migrated, keep `[channels.lark]`'s users off the Feishu
+    // alias too: its type-wide grant would otherwise reach `lark.feishu`.
+    if feishu_grant_generated
+        && lark_default_grant_generated
+        && let Some(toml::Value::Table(group)) = peer_groups.get_mut("lark_default")
+    {
+        group.insert(
+            "channel".to_string(),
+            toml::Value::String("lark.default".to_string()),
+        );
     }
 
     // Unmodeled channel-section keys: pass through under their original key.
@@ -1974,11 +2013,12 @@ fn apply_v2_to_v3_channel_folds(channel_type: &str, instance: &mut toml::Table) 
     }
 }
 
+/// Returns whether a `[peer_groups.<type>_default]` group was generated.
 fn fold_channel_peer_auth_into_peer_groups(
     channel_type: &str,
     instance: &mut toml::Table,
     peer_groups: &mut toml::Table,
-) {
+) -> bool {
     let Some(field_name) = (match channel_type {
         "telegram" | "discord" | "slack" | "mattermost" | "matrix" | "nextcloud_talk" | "lark"
         | "line" | "feishu" | "dingtalk" | "wecom" | "wechat" | "qq" | "twitter" | "mochat" => {
@@ -1991,17 +2031,19 @@ fn fold_channel_peer_auth_into_peer_groups(
         "nostr" => Some("allowed_pubkeys"),
         _ => None,
     }) else {
-        return;
+        return false;
     };
-    if let Some(allowed) = instance.remove(field_name) {
-        synthesize_peer_group_from_allowlist(
-            peer_groups,
-            channel_type,
-            "default",
-            field_name,
-            allowed,
-        );
-    }
+    let Some(allowed) = instance.remove(field_name) else {
+        return false;
+    };
+    synthesize_peer_group_from_allowlist(
+        peer_groups,
+        channel_type,
+        "default",
+        channel_type,
+        field_name,
+        allowed,
+    )
 }
 
 fn synthesize_agent_brains(
@@ -2375,6 +2417,14 @@ fn rewrite_dangling_peer_group_agents(passthrough: &mut toml::Table) {
     let mut resolved_refs: Vec<String> = Vec::new();
     if let Some(toml::Value::Table(channels_table)) = passthrough.get("channels") {
         for channel_type in &rewritten_channel_types {
+            // A group scoped to one alias (`lark.feishu`) only needs that
+            // alias; a type-wide group needs every configured alias.
+            if channel_type.contains('.') {
+                if !resolved_refs.contains(channel_type) {
+                    resolved_refs.push(channel_type.clone());
+                }
+                continue;
+            }
             let aliases = channels_table
                 .get(channel_type)
                 .and_then(toml::Value::as_table)
