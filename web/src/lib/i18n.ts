@@ -1580,6 +1580,7 @@ const translations = {
     'agent.unknown_error': 'Unknown error',
     'agent.send_error': 'Failed to send message. Please try again.',
     'agent.copy_message': 'Copy message',
+    'agent.copy_code': 'Copy code',
     'agent.connected_status': 'Connected',
     'agent.disconnected_status': 'Disconnected',
 
