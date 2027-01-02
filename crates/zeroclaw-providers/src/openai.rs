@@ -1218,6 +1218,7 @@ pub(crate) async fn run_responses_sse(
     .await;
 }
 
+#[derive(Clone)]
 pub struct OpenAiResponsesModelProvider {
     alias: String,
     responses_url: String,
@@ -1897,7 +1898,6 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let messages_owned = request.messages.to_vec();
         let tools_owned = request.tools.map(<[ToolSpec]>::to_vec);
         let model = model.to_string();
-        let responses_url = self.responses_url.clone();
         // Resolved before the spawn: `spawn!` propagates the tracing span but
         // not task-locals, so the conversation scope is unreadable inside.
         let opencode_session = self.opencode_session_value();
@@ -1916,12 +1916,10 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             None => Self::fallback_temperature(&model, temperature, reasoning_effort.as_deref()),
         };
         let max_tokens = self.max_tokens;
-        let top_p = self.top_p;
-        let top_k = self.top_k;
-        let min_p = self.min_p;
         let client = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
+        let provider = self.clone();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let handle = ::zeroclaw_spawn::spawn!(async move {
@@ -1931,7 +1929,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
             let reasoning = reasoning_effort.map(|effort| ResponsesApiReasoning { effort });
-            let req = ResponsesApiRequest {
+            let mut req = ResponsesApiRequest {
                 model,
                 input,
                 instructions,
@@ -1940,12 +1938,15 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(!single_tool_rounds),
                 temperature,
-                top_p,
-                top_k,
-                min_p,
+                top_p: provider.top_p,
+                top_k: provider.top_k,
+                min_p: provider.min_p,
                 max_output_tokens: max_tokens,
                 reasoning,
             };
+            if tools_count > 0 && single_tool_rounds {
+                req.parallel_tool_calls = Some(false);
+            }
             if let Some(alias) = alias.as_deref() {
                 ::zeroclaw_log::record!(
                     DEBUG,
@@ -1965,7 +1966,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             }
 
             let mut request_builder = client
-                .post(&responses_url)
+                .post(&provider.responses_url)
                 .header("Authorization", format!("Bearer {credential}"))
                 .header("Accept", "text/event-stream");
             if let Some(session) = opencode_session.as_deref() {
