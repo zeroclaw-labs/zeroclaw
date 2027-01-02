@@ -740,7 +740,7 @@ pub struct WeChatChannel {
     client: reqwest::Client,
     /// Per-user context_token cache (accountId:userId -> token).
     context_tokens: Mutex<HashMap<String, String>>,
-    /// Per-user typing_ticket cache (userId -> ticket).
+    /// Per-recipient typing ticket, reused for refreshes until the turn stops.
     typing_tickets: Mutex<HashMap<String, String>>,
     /// Persisted getUpdates cursor.
     cursor: Mutex<String>,
@@ -748,8 +748,6 @@ pub struct WeChatChannel {
     /// cursor. Kept on the channel so a receiver-drop restart of `listen()` on
     /// the same handle cannot repeat a non-idempotent control-plane action.
     pending_pairing_effects: Mutex<PendingPairingEffects>,
-    /// Typing indicator task handle.
-    typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// State directory for persisting token & cursor.
     state_dir: PathBuf,
     /// Workspace directory used for storing inbound attachments and resolving
@@ -1154,7 +1152,6 @@ impl WeChatChannel {
             typing_tickets: Mutex::new(HashMap::new()),
             cursor: Mutex::new(String::new()),
             pending_pairing_effects: Mutex::new(PendingPairingEffects::default()),
-            typing_handle: Mutex::new(None),
             state_dir,
             workspace_dir: None,
         };
@@ -2574,8 +2571,13 @@ impl WeChatChannel {
                 self.check_cli_target(&config, &mut saved)?;
             }
         }
-        if let Ok(mut token) = self.bot_token.write() {
-            *token = Some(login.token.clone());
+        // A ticket is issued to the authenticated bot session.
+        {
+            let mut tickets = self.typing_tickets.lock();
+            if let Ok(mut token) = self.bot_token.write() {
+                *token = Some(login.token.clone());
+            }
+            tickets.clear();
         }
         if let Ok(mut account) = self.account_id.write() {
             *account = Some(login.account_id.clone());
@@ -2832,8 +2834,11 @@ impl WeChatChannel {
     }
 
     /// Fetch typing_ticket for a user via getconfig.
-    async fn fetch_typing_ticket(&self, user_id: &str) -> Option<String> {
-        let token = self.get_token()?;
+    async fn fetch_typing_ticket(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> anyhow::Result<Option<String>> {
         let context_token = self.get_context_token(user_id);
 
         let body = serde_json::json!({
@@ -2845,32 +2850,84 @@ impl WeChatChannel {
         let resp = self
             .client
             .post(self.api_url("getconfig"))
-            .headers(build_headers(Some(&token)))
+            .headers(build_headers(Some(token)))
             .json(&body)
             .timeout(Duration::from_secs(10))
             .send()
-            .await
-            .ok()?;
+            .await?
+            .error_for_status()?;
 
-        let data: serde_json::Value = resp.json().await.ok()?;
-        data.get("typing_ticket")
+        let data: serde_json::Value = resp.json().await?;
+        anyhow::ensure!(
+            data.get("ret").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                && data.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0) == 0,
+            "WeChat getconfig rejected typing ticket request"
+        );
+        Ok(data
+            .get("typing_ticket")
             .and_then(|v| v.as_str())
-            .map(String::from)
+            .filter(|ticket| !ticket.is_empty())
+            .map(String::from))
     }
 
     /// Get or fetch typing_ticket for a user.
-    async fn get_typing_ticket(&self, user_id: &str) -> Option<String> {
-        // Check cache first
-        if let Some(ticket) = self.typing_tickets.lock().get(user_id).cloned() {
-            return Some(ticket);
+    async fn get_typing_ticket(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> anyhow::Result<Option<String>> {
+        {
+            let tickets = self.typing_tickets.lock();
+            if self.get_token().as_deref() != Some(token) {
+                return Ok(None);
+            }
+            if let Some(ticket) = tickets.get(user_id).cloned() {
+                return Ok(Some(ticket));
+            }
         }
 
-        // Fetch and cache
-        let ticket = self.fetch_typing_ticket(user_id).await?;
-        self.typing_tickets
-            .lock()
-            .insert(user_id.to_string(), ticket.clone());
-        Some(ticket)
+        let ticket = self.fetch_typing_ticket(user_id, token).await?;
+        // A login may have replaced the credential while getconfig was in
+        // flight. Do not cache a ticket from that superseded session.
+        let mut tickets = self.typing_tickets.lock();
+        if self.get_token().as_deref() != Some(token) {
+            return Ok(None);
+        }
+        if let Some(ref ticket) = ticket {
+            tickets.insert(user_id.to_string(), ticket.clone());
+        }
+        Ok(ticket)
+    }
+
+    /// iLink status 1 sets typing; status 2 explicitly cancels it.
+    async fn send_typing_status(
+        &self,
+        recipient: &str,
+        token: &str,
+        ticket: &str,
+        status: u8,
+    ) -> anyhow::Result<()> {
+        let body = serde_json::json!({
+            "ilink_user_id": recipient,
+            "typing_ticket": ticket,
+            "status": status,
+            "base_info": build_base_info()
+        });
+        let response = self
+            .client
+            .post(self.api_url("sendtyping"))
+            .headers(build_headers(Some(token)))
+            .json(&body)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?;
+        let body = response.text().await?;
+        anyhow::ensure!(
+            sendmessage_body_error(&body).is_none(),
+            "WeChat sendtyping rejected typing status"
+        );
+        Ok(())
     }
 
     async fn run_pairing_attempt(
@@ -3061,10 +3118,6 @@ impl Channel for WeChatChannel {
         "wechat"
     }
 
-    fn supports_draft_updates(&self) -> bool {
-        true
-    }
-
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let recipient = &message.recipient;
         let content = crate::util::strip_tool_call_tags(&message.content);
@@ -3240,8 +3293,12 @@ impl Channel for WeChatChannel {
                         )
                     );
                     // Clear token so we re-login after pause
-                    if let Ok(mut t) = self.bot_token.write() {
-                        *t = None;
+                    {
+                        let mut tickets = self.typing_tickets.lock();
+                        if let Ok(mut t) = self.bot_token.write() {
+                            *t = None;
+                        }
+                        tickets.clear();
                     }
                     self.context_tokens.lock().clear();
                     self.save_sync_data();
@@ -3728,111 +3785,43 @@ impl Channel for WeChatChannel {
         }
     }
 
+    // WeChat cannot edit or publish drafts; final replies use send(). The
+    // shared turn scope owns progress, refresh, approval pauses and cleanup.
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        self.stop_typing(recipient).await?;
-
-        let token = match self.get_token() {
-            Some(t) => t,
-            None => return Ok(()),
+        let Some(token) = self.get_token() else {
+            return Ok(());
         };
-
-        let typing_ticket = match self.get_typing_ticket(recipient).await {
-            Some(t) => t,
-            None => return Ok(()),
+        let Some(ticket) = self.get_typing_ticket(recipient, &token).await? else {
+            return Ok(());
         };
-
-        let client = self.client.clone();
-        let url = self.api_url("sendtyping");
-        let user_id = recipient.to_string();
-
-        let handle = zeroclaw_spawn::spawn!(async move {
-            loop {
-                let body = serde_json::json!({
-                    "ilink_user_id": &user_id,
-                    "typing_ticket": &typing_ticket,
-                    "status": 1,
-                    "base_info": build_base_info()
-                });
-                let _ = client
-                    .post(&url)
-                    .headers(build_headers(Some(&token)))
-                    .json(&body)
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await;
-                // Refresh typing indicator every 4 seconds
-                tokio::time::sleep(Duration::from_secs(4)).await;
-            }
-        });
-
-        *self.typing_handle.lock() = Some(handle);
-        Ok(())
+        self.send_typing_status(recipient, &token, &ticket, 1).await
     }
 
-    async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
-        let mut guard = self.typing_handle.lock();
-        if let Some(handle) = guard.take() {
-            handle.abort();
+    async fn stop_typing(&self, recipient: &str) -> anyhow::Result<()> {
+        // Do not fetch a new ticket on cleanup of a turn that never started
+        // typing. Remove only this recipient's ticket, not another turn's.
+        let (ticket, token) = {
+            let mut tickets = self.typing_tickets.lock();
+            (tickets.remove(recipient), self.get_token())
+        };
+        if let (Some(ticket), Some(token)) = (ticket, token) {
+            // The shared turn waits for cleanup before delivering the final
+            // reply or an approval request. Bound this best-effort operation
+            // well below the refresh interval, including its response body.
+            // A timed-out request may still reach the server; do not retry or
+            // block the turn waiting for certainty.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                self.send_typing_status(recipient, &token, &ticket, 2),
+            )
+            .await??;
         }
-        Ok(())
-    }
-
-    async fn send_draft(&self, _msg: &SendMessage) -> anyhow::Result<Option<String>> {
-        // TODO: Re-enable placeholder if WeChat adds message edit/revoke support.
-        // Current behavior: Return draft_id without sending placeholder.
-        // The final response will be sent in finalize_draft().
-        let draft_id = format!("draft_{}", uuid::Uuid::new_v4());
-        Ok(Some(draft_id))
-    }
-
-    async fn update_draft(
-        &self,
-        _recipient: &str,
-        _draft_id: &str,
-        _content: &str,
-    ) -> anyhow::Result<()> {
-        // WeChat iLink doesn't support message editing.
-        // We accumulate deltas in the draft_updater task and only send the final
-        // message in finalize_draft(). This method is a no-op.
-        Ok(())
-    }
-
-    async fn finalize_draft(
-        &self,
-        recipient: &str,
-        _draft_id: &str,
-        content: &str,
-        _suppress_voice: bool,
-    ) -> anyhow::Result<()> {
-        // Send the final accumulated response
-        let result = self
-            .send(&SendMessage::new(
-                content.to_string(),
-                recipient.to_string(),
-            ))
-            .await;
-        let _ = self.stop_typing(recipient).await; // Always stop the typing indicator
-        result
-    }
-
-    async fn cancel_draft(&self, recipient: &str, _draft_id: &str) -> anyhow::Result<()> {
-        self.stop_typing(recipient).await
-    }
-
-    async fn update_draft_progress(
-        &self,
-        recipient: &str,
-        _draft_id: &str,
-        _progress: &str,
-    ) -> anyhow::Result<()> {
-        // Use the typing indicator instead of message updates
-        let _ = self.start_typing(recipient).await;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::orchestrator::bind_channel_identity_into;
     use tempfile::tempdir;
@@ -5585,7 +5574,10 @@ mod tests {
     /// default and then overwrite the private `api_base_url` field directly —
     /// legal here because this test module is nested inside the same file and
     /// therefore shares its privacy scope with `WeChatChannel`.
-    fn wechat_channel_for_mock(state_dir: PathBuf, mock_base_url: String) -> WeChatChannel {
+    pub(crate) fn wechat_channel_for_mock(
+        state_dir: PathBuf,
+        mock_base_url: String,
+    ) -> WeChatChannel {
         let mut ch = WeChatChannel::new(
             "wechat_test_alias",
             Arc::new(|| vec!["*".to_string()]),
@@ -5597,6 +5589,11 @@ mod tests {
         ch.api_base_url = mock_base_url;
         *ch.bot_token.write().unwrap() = Some("test-token".to_string());
         ch
+    }
+
+    pub(crate) fn seed_inbound_context_token(channel: &WeChatChannel, user_id: &str, token: &str) {
+        // Match the listener's cache update for an accepted inbound message.
+        channel.set_context_token(user_id, token);
     }
 
     fn getupdates_batch(cursor: &str, msgs: serde_json::Value) -> serde_json::Value {

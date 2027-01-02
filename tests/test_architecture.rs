@@ -43,3 +43,6 @@ mod stream_error_terminal;
 
 #[path = "architecture/gateway_feature_edges.rs"]
 mod gateway_feature_edges;
+
+#[path = "architecture/channel_typing_lifecycle.rs"]
+mod channel_typing_lifecycle;

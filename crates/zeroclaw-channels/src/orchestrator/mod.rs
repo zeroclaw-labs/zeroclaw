@@ -48328,6 +48328,225 @@ api_key = "other-key"
         assert_eq!(stops, 1, "stop_typing should be called once");
     }
 
+    #[cfg(feature = "channel-wechat")]
+    #[tokio::test]
+    async fn wechat_concurrent_tool_turns_keep_recipient_typing_until_final_delivery() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Use the real WeChat transport and tool-running turn path. Delay the
+        // post-tool model call so peer-b's turn is active after peer-a ends.
+        struct DelayedToolAnswer(Duration);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for DelayedToolAnswer {
+            async fn chat_with_system(
+                &self,
+                system_prompt: Option<&str>,
+                message: &str,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                ToolCallingModelProvider
+                    .chat_with_system(system_prompt, message, model, temperature)
+                    .await
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                let answer = ToolCallingModelProvider
+                    .chat_with_history(messages, model, temperature)
+                    .await?;
+                if messages
+                    .iter()
+                    .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                {
+                    tokio::time::sleep(self.0).await;
+                }
+                Ok(answer)
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for DelayedToolAnswer {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Attributable::role(&ToolCallingModelProvider)
+            }
+            fn alias(&self) -> &str {
+                "DelayedToolAnswer"
+            }
+        }
+
+        let server = MockServer::start().await;
+        let state = tempfile::tempdir().unwrap();
+        let channel = Arc::new(crate::wechat::tests::wechat_channel_for_mock(
+            state.path().join("state"),
+            server.uri(),
+        ));
+        for recipient in ["peer-a", "peer-b", "peer-c"] {
+            let context_token = format!("context-{recipient}");
+            crate::wechat::tests::seed_inbound_context_token(&channel, recipient, &context_token);
+            Mock::given(method("POST"))
+                .and(path("/ilink/bot/getconfig"))
+                .and(body_partial_json(serde_json::json!({
+                    "ilink_user_id": recipient,
+                    "context_token": context_token
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ret": 0, "typing_ticket": format!("ticket-{recipient}")}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        // The platform receives the cancel request but takes a long time to
+        // acknowledge it. Best-effort cleanup must not hold up peer-a's reply.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendtyping"))
+            .and(body_partial_json(serde_json::json!({
+                "ilink_user_id": "peer-a",
+                "status": 2
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ret": 0}))
+                    .set_delay(Duration::from_secs(8)),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        for endpoint in ["sendtyping", "sendmessage"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/ilink/bot/{endpoint}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let turn = |recipient: &str, delay: Duration, show_tool_calls: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.show_tool_calls = show_tool_calls;
+            let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                channel.clone(),
+                Arc::new(DelayedToolAnswer(delay)),
+                config,
+                Default::default(),
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![Box::new(MockPriceTool)],
+            );
+            // The generic test helper hardcodes true; production carries the
+            // configured value. The default is false.
+            Arc::get_mut(&mut ctx).unwrap().show_tool_calls = show_tool_calls;
+            process_channel_message(
+                ctx,
+                zeroclaw_api::channel::ChannelMessage {
+                    id: format!("msg-{recipient}"),
+                    sender: recipient.to_string(),
+                    reply_target: recipient.to_string(),
+                    channel: "wechat".into(),
+                    explicitly_addressed: true,
+                    ..message_sent_hook_test_message()
+                },
+                CancellationToken::new(),
+            )
+        };
+
+        let (peer_a_result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                turn("peer-a", Duration::from_secs(1), false)
+            ),
+            turn(
+                "peer-b",
+                Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS + 2),
+                false
+            ),
+        );
+        assert!(
+            peer_a_result.is_ok(),
+            "slow native cancellation must not delay final delivery"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let prior_request_count = requests.len();
+        let mut events = Vec::new();
+        for request in requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            match request.url.path() {
+                "/ilink/bot/sendtyping" => {
+                    let recipient = body["ilink_user_id"].as_str().unwrap();
+                    assert_eq!(body["typing_ticket"], format!("ticket-{recipient}"));
+                    events.push((recipient.to_owned(), body["status"].as_i64().unwrap()));
+                }
+                "/ilink/bot/sendmessage" => {
+                    let recipient = body["msg"]["to_user_id"].as_str().unwrap();
+                    assert_eq!(body["msg"]["context_token"], format!("context-{recipient}"));
+                    let items = body["msg"]["item_list"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        items[0]["text_item"]["text"],
+                        "BTC is currently around $65,000 based on latest tool output."
+                    );
+                    events.push((recipient.to_owned(), 0));
+                }
+                _ => {}
+            }
+        }
+        // Exact per-peer order and one final message; no fake draft or
+        // detached retry loop. peer-b must refresh after peer-a's final message.
+        for (recipient, expected) in [("peer-a", vec![1, 2, 0]), ("peer-b", vec![1, 1, 2, 0])] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(peer, _)| peer == recipient)
+                    .map(|(_, state)| *state)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{events:?}",
+            );
+        }
+        let peer_a_final = events
+            .iter()
+            .position(|(peer, state)| peer == "peer-a" && *state == 0)
+            .unwrap();
+        assert!(
+            events[peer_a_final + 1..]
+                .iter()
+                .any(|(peer, state)| peer == "peer-b" && *state == 1)
+        );
+
+        // With the setting enabled, the ordinary turn is allowed to deliver
+        // tool progress as a native text message, followed by the final reply.
+        turn("peer-c", Duration::from_secs(1), true).await;
+        let requests = server.received_requests().await.unwrap();
+        let messages: Vec<String> = requests[prior_request_count..]
+            .iter()
+            .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["msg"]["to_user_id"], "peer-c");
+                assert_eq!(body["msg"]["context_token"], "context-peer-c");
+                let items = body["msg"]["item_list"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                items[0]["text_item"]["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].starts_with('\u{1F527}') && messages[0].contains("mock_price"));
+        assert_eq!(
+            messages[1],
+            "BTC is currently around $65,000 based on latest tool output."
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn aborting_a_channel_message_stops_typing_without_another_refresh() {
         let channel = Arc::new(RecordingChannel::default());

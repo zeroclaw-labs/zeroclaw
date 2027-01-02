@@ -92,7 +92,6 @@ pub struct DiscordChannel {
     /// IDENTIFY mask. Same connection-scoped snapshot semantics as the
     /// mask override above.
     reaction_scope: zeroclaw_config::schema::DiscordReactionScope,
-    typing_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     /// Voice transcription config — when set, audio attachments are
@@ -179,7 +178,6 @@ impl DiscordChannel {
             mention_only,
             intents_mask_override: None,
             reaction_scope: zeroclaw_config::schema::DiscordReactionScope::Off,
-            typing_handles: Mutex::new(HashMap::new()),
             proxy_url: None,
             transcription: None,
             transcription_manager: None,
@@ -775,6 +773,25 @@ impl DiscordChannel {
             "channel.discord",
             self.proxy_url.as_deref(),
         )
+    }
+
+    async fn send_typing_at(&self, recipient: &str, api_base: &str) -> anyhow::Result<()> {
+        // Interaction sentinels are not channel ids; the deferred "thinking…"
+        // state already plays the typing role for slash replies.
+        if parse_discord_interaction_target(recipient).is_some() {
+            return Ok(());
+        }
+        // The reply lifecycle owns refresh cadence and cancellation. A single
+        // best-effort request must not leave a background typing task behind.
+        let _ = self
+            .http_client()
+            .post(format!("{api_base}/channels/{recipient}/typing"))
+            .header("Authorization", format!("Bot {}", self.bot_token))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+
+        Ok(())
     }
 
     /// Check if a Discord user ID is in the allowlist.
@@ -3677,40 +3694,12 @@ impl Channel for DiscordChannel {
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        // Interaction sentinels are not channel ids; the deferred "thinking…"
-        // state already plays the typing role for slash replies.
-        if parse_discord_interaction_target(recipient).is_some() {
-            return Ok(());
-        }
-        self.stop_typing(recipient).await?;
-
-        let client = self.http_client();
-        let token = self.bot_token.clone();
-        let channel_id = recipient.to_string();
-
-        let handle = zeroclaw_spawn::spawn!(async move {
-            let url = format!("https://discord.com/api/v10/channels/{channel_id}/typing");
-            loop {
-                let _ = client
-                    .post(&url)
-                    .header("Authorization", format!("Bot {token}"))
-                    .send()
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-            }
-        });
-
-        let mut guard = self.typing_handles.lock();
-        guard.insert(recipient.to_string(), handle);
-
-        Ok(())
+        self.send_typing_at(recipient, DISCORD_API_BASE).await
     }
 
-    async fn stop_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        let mut guard = self.typing_handles.lock();
-        if let Some(handle) = guard.remove(recipient) {
-            handle.abort();
-        }
+    async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
+        // Discord exposes no explicit cancellation; indicators expire on
+        // their own. The lifecycle stops sending refresh requests.
         Ok(())
     }
 
@@ -7561,98 +7550,85 @@ mod tests {
         assert_eq!(reconstructed, msg);
     }
 
-    #[test]
-    fn typing_handles_start_empty() {
-        let listen_to_bots = false;
-        let mention_only = false;
+    #[tokio::test]
+    async fn typing_refreshes_are_bounded_to_each_call() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
         let ch = DiscordChannel::new(
             "fake".into(),
             vec![],
             "discord_test_alias",
             Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
+            false,
+            false,
         );
-        let guard = ch.typing_handles.lock();
-        assert!(guard.is_empty());
+        let first = Mock::given(method("POST"))
+            .and(path("/channels/111/typing"))
+            .and(header("Authorization", "Bot fake"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let second = Mock::given(method("POST"))
+            .and(path("/channels/222/typing"))
+            .and(header("Authorization", "Bot fake"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let api_base = server.uri();
+        let (a, b) = tokio::join!(
+            ch.send_typing_at("111", &api_base),
+            ch.send_typing_at("222", &api_base),
+        );
+        a.unwrap();
+        b.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.wait_until_satisfied().await;
+            second.wait_until_satisfied().await;
+        })
+        .await
+        .unwrap();
+        ch.stop_typing("111").await.unwrap();
+
+        // No adapter-local 8-second refresh should survive an individual call.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        ch.stop_typing("222").await.unwrap();
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
-    async fn start_typing_sets_handle() {
-        let listen_to_bots = false;
-        let mention_only = false;
-        let ch = DiscordChannel::new(
-            "fake".into(),
-            vec![],
-            "discord_test_alias",
-            Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
-        );
-        let _ = ch.start_typing("123456").await;
-        let guard = ch.typing_handles.lock();
-        assert!(guard.contains_key("123456"));
-    }
+    async fn typing_skips_slash_interactions_and_is_best_effort() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[tokio::test]
-    async fn stop_typing_clears_handle() {
-        let listen_to_bots = false;
-        let mention_only = false;
+        let server = MockServer::start().await;
         let ch = DiscordChannel::new(
             "fake".into(),
             vec![],
             "discord_test_alias",
             Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
+            false,
+            false,
         );
-        let _ = ch.start_typing("123456").await;
-        let _ = ch.stop_typing("123456").await;
-        let guard = ch.typing_handles.lock();
-        assert!(!guard.contains_key("123456"));
-    }
+        let api_base = server.uri();
+        ch.send_typing_at("interaction:123", &api_base)
+            .await
+            .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
 
-    #[tokio::test]
-    async fn stop_typing_is_idempotent() {
-        let listen_to_bots = false;
-        let mention_only = false;
-        let ch = DiscordChannel::new(
-            "fake".into(),
-            vec![],
-            "discord_test_alias",
-            Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
-        );
-        assert!(ch.stop_typing("123456").await.is_ok());
-        assert!(ch.stop_typing("123456").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn concurrent_typing_handles_are_independent() {
-        let listen_to_bots = false;
-        let mention_only = false;
-        let ch = DiscordChannel::new(
-            "fake".into(),
-            vec![],
-            "discord_test_alias",
-            Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
-        );
-        let _ = ch.start_typing("111").await;
-        let _ = ch.start_typing("222").await;
-        {
-            let guard = ch.typing_handles.lock();
-            assert_eq!(guard.len(), 2);
-            assert!(guard.contains_key("111"));
-            assert!(guard.contains_key("222"));
-        }
-        // Stopping one does not affect the other
-        let _ = ch.stop_typing("111").await;
-        let guard = ch.typing_handles.lock();
-        assert_eq!(guard.len(), 1);
-        assert!(guard.contains_key("222"));
+        Mock::given(method("POST"))
+            .and(path("/channels/333/typing"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        ch.send_typing_at("333", &api_base).await.unwrap();
+        ch.stop_typing("333").await.unwrap();
+        server.verify().await;
     }
 
     // ── Emoji encoding for reactions ──────────────────────────────
