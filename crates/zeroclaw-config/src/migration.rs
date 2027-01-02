@@ -5,6 +5,7 @@ use crate::api_error::{ConfigApiCode, ConfigApiError};
 use crate::schema::Config;
 use crate::schema::v1::V1Config;
 use crate::schema::v2::V2Config;
+use crate::toml_read::{ReadError, from_toml_value};
 
 /// The schema version this binary writes and expects on disk.
 ///
@@ -963,6 +964,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
     (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -1490,12 +1494,10 @@ fn round_trip_as_v2_entry(
     wrapped.insert(name.clone(), toml::Value::Table(slot));
     let wrapped = toml::Value::Table(wrapped);
     let round_tripped = match kind {
-        V2EntryKind::ModelProvider => wrapped
-            .try_into::<crate::providers::ModelProviders>()
+        V2EntryKind::ModelProvider => from_toml_value::<crate::providers::ModelProviders>(wrapped)
             .ok()
             .and_then(|parsed| toml::Value::try_from(parsed).ok()),
-        V2EntryKind::Channel => wrapped
-            .try_into::<crate::schema::ChannelsConfig>()
+        V2EntryKind::Channel => from_toml_value::<crate::schema::ChannelsConfig>(wrapped)
             .ok()
             .and_then(|parsed| toml::Value::try_from(parsed).ok()),
     };
@@ -1845,14 +1847,14 @@ fn encrypt_in_place(value: &mut toml::Value, store: &crate::secrets::SecretStore
 pub fn migrate_to_current(input: &str) -> Result<Config> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let (final_value, _notices) = migrate_value(input)?;
-    serde_path_to_error::deserialize(final_value)
+    from_toml_value(final_value)
         .map_err(|e| {
             let field = ConfigApiError::new(
                 ConfigApiCode::ValueTypeMismatch,
                 "value does not match the current schema",
             )
-            .with_path(e.path().to_string());
-            anyhow::Error::new(e.into_inner()).context(field)
+            .with_path(e.path());
+            anyhow::Error::new(e.into_toml_error()).context(field)
         })
         .context("migrated config failed to deserialize as current schema")
 }
@@ -1964,7 +1966,7 @@ fn migrate_value(input: &str) -> Result<(toml::Value, Vec<MigrationNotice>)> {
 /// Strict first; on failure prune broken channel aliases, channel types, then
 /// top-level sections (each → `Default`), so only the broken blocks are lost.
 fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
-    if let Ok(config) = value.clone().try_into::<Config>() {
+    if let Ok(config) = from_toml_value::<Config>(value.clone()) {
         return ResilientLoad {
             config,
             dropped: Vec::new(),
@@ -1984,7 +1986,7 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     prune_bad_top_level_sections(&mut salvaged, &mut dropped);
 
     let mut whole_config_lost = false;
-    let config = salvaged.try_into::<Config>().unwrap_or_else(|err| {
+    let config = from_toml_value::<Config>(salvaged).unwrap_or_else(|err| {
         // Nothing in the root table is individually salvageable (e.g. a
         // non-table root). Boot on defaults so repair surfaces are reachable.
         whole_config_lost = true;
@@ -2083,7 +2085,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<S
     if value.as_table().is_none() {
         return;
     }
-    if value.clone().try_into::<Config>().is_ok() {
+    if from_toml_value::<Config>(value.clone()).is_ok() {
         return;
     }
 
@@ -2100,7 +2102,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<S
         let Some(removed) = root.remove(key) else {
             continue;
         };
-        if value.clone().try_into::<Config>().is_ok() {
+        if from_toml_value::<Config>(value.clone()).is_ok() {
             dropped.push(vec![key.clone()]);
             return;
         }
@@ -2151,14 +2153,14 @@ fn tools_subsection_is_invalid(name: &str, section: &toml::Value) -> bool {
     tools.insert(name.to_string(), section.clone());
     let mut root = toml::value::Table::new();
     root.insert("tools".to_string(), toml::Value::Table(tools));
-    toml::Value::Table(root).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
 }
 
 /// True when top-level `[<key>]`, wrapped alone, fails to deserialize.
 fn top_level_section_is_invalid(key: &str, section: &toml::Value) -> bool {
     let mut root = toml::value::Table::new();
     root.insert(key.to_string(), section.clone());
-    toml::Value::Table(root).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
 }
 
 fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
@@ -2253,7 +2255,7 @@ fn provider_alias_is_invalid(kind: &str, family: &str, alias_value: &toml::Value
     kind_table.insert(kind.to_string(), toml::Value::Table(family_table));
     let mut root = toml::value::Table::new();
     root.insert("providers".to_string(), toml::Value::Table(kind_table));
-    toml::Value::Table(root).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
 }
 
 /// Drop each `[channels.<type>]` block still blocking the load after alias
@@ -2305,7 +2307,7 @@ fn channels_section_is_valid(value: &toml::Value) -> bool {
     };
     let mut root = toml::value::Table::new();
     root.insert("channels".to_string(), channels);
-    toml::Value::Table(root).try_into::<Config>().is_ok()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_ok()
 }
 
 /// True when `[channels.<type>.<alias>]`, wrapped alone, fails to deserialize.
@@ -2316,7 +2318,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
     type_table.insert(chan_type.to_string(), toml::Value::Table(inner));
     let mut channels = toml::value::Table::new();
     channels.insert("channels".to_string(), toml::Value::Table(type_table));
-    toml::Value::Table(channels).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(channels)).is_err()
 }
 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
@@ -2744,11 +2746,11 @@ fn sync_directory(path: &Path) -> Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
-        if let Err(e) = dir.sync_all() {
-            if e.raw_os_error() != Some(5) {
-                return Err(e)
-                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
-            }
+        if let Err(e) = dir.sync_all()
+            && e.raw_os_error() != Some(5)
+        {
+            return Err(e)
+                .with_context(|| format!("failed to fsync directory: {}", path.display()));
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -2841,16 +2843,16 @@ const MIGRATION_STEPS: &[MigrationStep] = &[
     Ok,
     // V1 → V2
     |value| {
-        let v1: V1Config = value
-            .try_into()
+        let v1: V1Config = from_toml_value(value)
+            .map_err(ReadError::into_toml_error)
             .context("failed to deserialize input as V1 schema")?;
         let v2 = v1.migrate();
         toml::Value::try_from(v2).context("failed to serialize V2 intermediate")
     },
     // V2 → V3
     |value| {
-        let v2: V2Config = value
-            .try_into()
+        let v2: V2Config = from_toml_value(value)
+            .map_err(ReadError::into_toml_error)
             .context("failed to deserialize as V2 schema")?;
         v2.migrate().context("failed to migrate V2 → V3")
     },

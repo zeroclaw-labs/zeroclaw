@@ -72,6 +72,27 @@ mod tests {
     const TINYFISH_PROVIDER: &str = "tinyfish";
 
     #[test]
+    fn duckduckgo_lite_requires_an_explicit_selection() {
+        for name in [
+            "duckduckgo-lite",
+            "duckduckgo_lite",
+            " DDG-Lite ",
+            "ddg_lite",
+        ] {
+            let resolved = resolve_web_search_provider(name);
+            assert_eq!(resolved.route, WebSearchProviderRoute::DuckDuckGoLite);
+            assert_eq!(resolved.canonical_provider, "duckduckgo-lite");
+            assert!(!resolved.used_fallback);
+        }
+        for name in ["", "default", "ddg", "duckduckgo"] {
+            let resolved = resolve_web_search_provider(name);
+            assert_eq!(resolved.route, WebSearchProviderRoute::DuckDuckGo);
+            assert_eq!(resolved.canonical_provider, "duckduckgo");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_duckduckgo() {
         let ddg_aliases = ["duckduckgo", "ddg", "duck-duck-go", "duck_duck_go"];
         for alias in ddg_aliases {

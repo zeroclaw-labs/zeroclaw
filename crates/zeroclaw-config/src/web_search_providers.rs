@@ -9,6 +9,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSearchProvider {
     DuckDuckGo,
+    DuckDuckGoLite,
     Brave,
     SearXNG,
     Tavily,
@@ -35,8 +36,9 @@ pub enum WebSearchProvider {
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::DuckDuckGo,
+        Self::DuckDuckGoLite,
         Self::Brave,
         Self::Tavily,
         Self::SearXNG,
@@ -68,6 +70,7 @@ impl WebSearchProvider {
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::DuckDuckGo => "duckduckgo",
+            Self::DuckDuckGoLite => "duckduckgo-lite",
             Self::Brave => "brave",
             Self::SearXNG => "searxng",
             Self::Tavily => "tavily",
@@ -102,6 +105,7 @@ impl WebSearchProvider {
             "" | "default" | "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => {
                 Self::DuckDuckGo
             }
+            "duckduckgo-lite" | "duckduckgo_lite" | "ddg-lite" | "ddg_lite" => Self::DuckDuckGoLite,
             "brave" | "brave-search" | "brave_search" => Self::Brave,
             "searxng" | "searx" | "searx-ng" | "searx_ng" => Self::SearXNG,
             "tavily" | "tavily-search" | "tavily_search" => Self::Tavily,

@@ -13,6 +13,7 @@ use crate::pairing::{
     PAIRING_CODE_TTL_MAX_SECS, PAIRING_CODE_TTL_MIN_SECS, PairingCodePolicy,
 };
 use crate::scattered_types::OutboundSmtp;
+use crate::toml_read::{ReadError, from_toml_value};
 use crate::traits::{ApplicationCapability, ChannelConfig, HasPropKind, PropKind};
 use crate::validation_bail;
 use anyhow::{Context, Result};
@@ -3522,6 +3523,78 @@ pub struct DropRouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Anubis Router ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AnubisRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl AnubisRouterEndpoint {
+    /// Canonical Anubis Router endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AnubisRouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.anubisrouter.com/v1";
+}
+
+impl ModelEndpoint for AnubisRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.anubisrouter"]
+pub struct AnubisRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Guts Verse ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GutsverseEndpoint {
+    #[default]
+    Default,
+}
+
+impl GutsverseEndpoint {
+    /// Canonical Guts Verse endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `GutsverseModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.gutsverse.com/v1";
+}
+
+impl ModelEndpoint for GutsverseEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.gutsverse"]
+pub struct GutsverseModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -3558,6 +3631,18 @@ pub struct Synap402ModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+/// Canonical OakLM OpenAI-compatible API base URL.
+pub const OAKLM_DEFAULT_URL: &str = "https://api.oaklm.com/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.oaklm"]
+pub struct OaklmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── GMI Cloud ──
 
 #[derive(
@@ -3589,6 +3674,42 @@ impl ModelEndpoint for GmiCloudEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.gmicloud"]
 pub struct GmiCloudModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── AI API (aiapi.network) ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AiapiNetworkEndpoint {
+    #[default]
+    Default,
+}
+
+impl AiapiNetworkEndpoint {
+    /// Canonical AI API (aiapi.network) endpoint. `CompatFamilySpec::DEFAULT_URL`
+    /// for `AiapiNetworkModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.aiapi.network/v1";
+}
+
+impl ModelEndpoint for AiapiNetworkEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aiapi_network"]
+pub struct AiapiNetworkModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4914,8 +5035,12 @@ impl_default_family_endpoint! {
     AigrowModelProviderConfig,
     CommentLlmModelProviderConfig,
     DropRouterModelProviderConfig,
+    AnubisRouterModelProviderConfig,
+    GutsverseModelProviderConfig,
     Synap402ModelProviderConfig,
+    OaklmModelProviderConfig,
     GmiCloudModelProviderConfig,
+    AiapiNetworkModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -6640,12 +6765,25 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
-            "mariadb" | "mysql" => self
+            "mariadb" => self
                 .storage
                 .mariadb
                 .get(alias)
                 .map(ActiveStorage::Mariadb)
                 .unwrap_or(ActiveStorage::None),
+            "mysql" => {
+                if let Some(mysql) = self.storage.mysql.get(alias) {
+                    ActiveStorage::Mysql(mysql)
+                } else if let Some(legacy) = self.storage.mariadb.get(alias) {
+                    // Legacy configs used `mysql.<alias>` with
+                    // `[storage.mariadb.<alias>]`; keep resolving it while
+                    // `[storage.mysql.<alias>]` is absent. `collect_warnings`
+                    // reports the deprecation.
+                    ActiveStorage::Mariadb(legacy)
+                } else {
+                    ActiveStorage::None
+                }
+            }
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6675,8 +6813,10 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
-    /// MariaDB/MySQL storage instance.
+    /// MariaDB storage instance.
     Mariadb(&'a MariadbStorageConfig),
+    /// MySQL storage instance (delegates to the shared SQL memory backend).
+    Mysql(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6692,6 +6832,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
             ActiveStorage::Mariadb(_) => "mariadb",
+            ActiveStorage::Mysql(_) => "mysql",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -10702,6 +10843,12 @@ pub struct WebFetchConfig {
     /// Request timeout in seconds (default: 30)
     #[serde(default = "default_web_fetch_timeout_secs")]
     pub timeout_secs: u64,
+    /// User-Agent for direct requests and redirects. Defaults to
+    /// `ZeroClaw/0.1 (web_fetch)`. Use 1–512 printable ASCII characters
+    /// without leading or trailing spaces. Every destination can see this
+    /// value. The Firecrawl API uses a separate client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// Firecrawl fallback configuration (`[web_fetch.firecrawl]`)
     #[serde(default)]
     #[nested]
@@ -10724,6 +10871,31 @@ pub struct WebFetchConfig {
     /// proxies, URL shorteners, form and paste services, request catchers).
     #[serde(default)]
     pub known_hosts_file: Option<String>,
+}
+
+impl WebFetchConfig {
+    /// Keep the existing wire identity unless the operator overrides it.
+    pub fn default_user_agent() -> reqwest::header::HeaderValue {
+        reqwest::header::HeaderValue::from_static("ZeroClaw/0.1 (web_fetch)")
+    }
+
+    /// Validate before sending, including for callers that bypass config loading.
+    pub fn user_agent_header(&self) -> Result<reqwest::header::HeaderValue> {
+        let Some(value) = self.user_agent.as_deref() else {
+            return Ok(Self::default_user_agent());
+        };
+        if !(1..=512).contains(&value.len())
+            || value.trim() != value
+            || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+        {
+            validation_bail!(
+                InvalidFormat,
+                "web_fetch.user_agent",
+                "web_fetch.user_agent must be 1–512 printable ASCII characters with no leading or trailing spaces"
+            );
+        }
+        Ok(reqwest::header::HeaderValue::from_str(value)?)
+    }
 }
 
 /// How `web_fetch` applies the provenance rule (`web_fetch.provenance`).
@@ -10821,6 +10993,7 @@ impl Default for WebFetchConfig {
             allowed_private_hosts: vec![],
             max_response_size: default_web_fetch_max_response_size(),
             timeout_secs: default_web_fetch_timeout_secs(),
+            user_agent: None,
             firecrawl: FirecrawlConfig::default(),
             provenance: WebFetchProvenanceMode::default(),
             known_hosts_file: None,
@@ -10976,7 +11149,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "seltz" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (HTML, default, no key), "duckduckgo-lite" (Lite, no key), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), "seltz" (requires API key), "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -14750,7 +14923,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
 /// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
-/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
+/// PostgreSQL, MariaDB, MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14763,11 +14936,16 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
-    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// MariaDB storage instances (`[storage.mariadb.<alias>]`).
     /// Keyword recall only; embeddings/vector search are not stored.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mariadb: HashMap<String, MariadbStorageConfig>,
+    /// MySQL storage instances (`[storage.mysql.<alias>]`).
+    /// Shares the SQL backend implementation with MariaDB; keyword recall only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mysql: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14832,14 +15010,16 @@ impl Default for PostgresStorageConfig {
     }
 }
 
-/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+/// Shared MariaDB/MySQL storage backend configuration
+/// (`[storage.mariadb.<alias>]` or `[storage.mysql.<alias>]`).
 ///
 /// Mirrors the PostgreSQL connection fields. Persists memory rows without
 /// embeddings: CRUD plus case-insensitive substring recall. `[memory]
 /// embedding_*`, `search_mode`, and vector settings have no effect while this
-/// backend is active. Native MariaDB `VECTOR` support is not implemented.
-/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
-/// collation used by exact keys and scope identifiers; recall also uses
+/// backend is active. Native MariaDB `VECTOR` / MySQL vector search is not
+/// implemented. MariaDB 11.4.5+ (CI tests 11.8) and MySQL 8.4 LTS are
+/// supported; MySQL 8.0.17+ is best-effort and older MySQL is rejected. Exact
+/// keys use the NO PAD `utf8mb4_0900_bin` collation; recall uses
 /// `CAST(... AS DOUBLE)`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -14856,11 +15036,12 @@ pub struct MariadbStorageConfig {
     /// the PostgreSQL default `"public"` is treated as unset for
     /// MariaDB/MySQL compatibility.
     pub schema: String,
-    /// Table name for memory entries.
+    /// Table name for memory entries. `agents` is reserved case-insensitively
+    /// for the agent identity table.
     pub table: String,
     /// Optional connection timeout in seconds.
     pub connect_timeout_secs: Option<u64>,
-    /// Require TLS for the connection.
+    /// Require a verified TLS connection; downgrade URL options are rejected.
     pub tls: bool,
 }
 
@@ -20522,6 +20703,12 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub send_transcript: bool,
+    /// When `true` (default), register the bot command menu with Telegram via
+    /// `setMyCommands` at channel startup. Set to `false` to skip registration
+    /// without disabling the channel; any existing menu is left untouched.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub register_commands: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -20629,6 +20816,7 @@ impl Default for TelegramConfig {
             unauthorized_message: None,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -26010,9 +26198,9 @@ pub(crate) fn install_data_dir(config_dir: &Path) -> PathBuf {
 /// exists. Group and other access stay closed whatever the process umask.
 /// ACL entries inherited on macOS or NFSv4 are outside the mode bits.
 ///
-/// `Config::load_or_init` and `ConfigOwnershipGuard` create the install data
-/// directory through here, and the guard also creates its `.lifecycle`
-/// subdirectory, so a umask such as `0002` no longer leaves either `0775`.
+/// `Config::load_or_init` and `ConfigOwnershipGuard` create the install
+/// directory and its `data` directory through here. The guard also creates
+/// the `.lifecycle` subdirectory.
 /// Missing parents keep the default mode, and an existing directory is left
 /// as it is: this helper does not change the permissions of a directory it
 /// did not just create.
@@ -27208,9 +27396,8 @@ pub async fn persisted_peer_groups(
         // and must not be confused with "could not read it".
         return Ok(Some(std::collections::HashMap::new()));
     };
-    let groups = table
-        .clone()
-        .try_into()
+    let groups = from_toml_value(table.clone())
+        .map_err(ReadError::into_toml_error)
         .context("Failed to deserialize [peer_groups] from config.toml")?;
     Ok(Some(groups))
 }
@@ -27858,9 +28045,8 @@ impl Config {
                 }
                 let mut t = toml::Table::new();
                 t.insert((*key).clone(), raw[key.as_str()].clone());
-                let consumed = toml::to_string(&t)
+                let consumed = from_toml_value::<Config>(toml::Value::Table(t))
                     .ok()
-                    .and_then(|s| toml::from_str::<Config>(&s).ok())
                     .and_then(|c| toml::to_string(&c).ok())
                     .and_then(|s| s.parse::<toml::Table>().ok())
                     .is_some_and(|t| t != *defaults);
@@ -28060,8 +28246,12 @@ impl Config {
 
         let config_path = zeroclaw_dir.join("config.toml");
 
-        // The install dir is the only directory `load_or_init` creates
-        // unconditionally. Per-agent workspaces (`agents/<alias>/workspace/`)
+        // Create the install directory before a child can create it with
+        // the default mode, which may be group-writable under umask 0002.
+        create_owner_only_dir(&zeroclaw_dir)
+            .with_context(|| config_dir_creation_error(&zeroclaw_dir))?;
+
+        // Per-agent workspaces (`agents/<alias>/workspace/`)
         // are seeded lazily at agent-loop entry by
         // `Agent::from_config_with_session_cwd_and_mcp`, which runs
         // `ensure_bootstrap_files` for the agent it is starting. There
@@ -28095,10 +28285,6 @@ impl Config {
                 shared_dir.display()
             )
         })?;
-
-        fs::create_dir_all(&zeroclaw_dir)
-            .await
-            .with_context(|| config_dir_creation_error(&zeroclaw_dir))?;
 
         if config_path.exists() {
             // Warn if config file is world-readable (may contain API keys)
@@ -28498,6 +28684,22 @@ impl Config {
         }
     }
 
+    /// Aliases for which `memory.backend = "mysql.<alias>"` falls back to
+    /// `[storage.mariadb.<alias>]` because no `[storage.mysql.<alias>]` entry
+    /// exists. Used by [`Self::collect_warnings`] to report the deprecated
+    /// config path.
+    fn mysql_legacy_fallback_aliases(&self) -> Vec<String> {
+        let backend = self.memory.backend.trim();
+        let (kind, alias) = backend.split_once('.').unwrap_or((backend, "default"));
+        if kind != "mysql"
+            || self.storage.mysql.contains_key(alias)
+            || !self.storage.mariadb.contains_key(alias)
+        {
+            return Vec::new();
+        }
+        vec![alias.to_string()]
+    }
+
     /// Collect non-fatal validation warnings — config that loads and
     /// validates successfully (`validate()` returns `Ok(())`) but will fail
     /// at runtime because of a logical inconsistency the schema cannot
@@ -28537,6 +28739,18 @@ impl Config {
         }
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
+        }
+        for alias in self.mysql_legacy_fallback_aliases() {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK,
+                format!(
+                    "memory.backend = \"mysql.{alias}\" resolves to the legacy \
+                     [storage.mariadb.{alias}] entry because [storage.mysql.{alias}] is \
+                     missing; move the MySQL configuration to [storage.mysql.{alias}] and \
+                     build with `--features memory-mysql`."
+                ),
+                "memory.backend",
+            ));
         }
         for (alias, entry) in &self.providers.tts.openai {
             if entry
@@ -30129,6 +30343,8 @@ impl Config {
                 }
             }
         }
+
+        self.web_fetch.user_agent_header()?;
 
         // Web search: an unknown provider name used to fall back to DuckDuckGo
         // at search time, so a typo quietly changed which service saw every
@@ -33394,8 +33610,8 @@ fn refuse_changes_to_unread_sections(
         .context("Serialized config is not a TOML table")?;
     // The resilient load resets a section it cannot read to the value the
     // section takes when the file omits it.
-    let omitted: Config = toml::Value::Table(toml::Table::new())
-        .try_into()
+    let omitted: Config = from_toml_value(toml::Value::Table(toml::Table::new()))
+        .map_err(ReadError::into_toml_error)
         .context("An empty config does not deserialize")?;
     let reset: toml::Table = toml::Value::try_from(&omitted)
         .context("Failed to serialize the empty config to TOML value")?
@@ -40244,6 +40460,8 @@ enabled = true
             "Context.dev",
             "perplexity",
             " ddg ",
+            "duckduckgo-lite",
+            " DDG_Lite ",
             "default",
             "",
             "sofya",
@@ -43180,6 +43398,7 @@ auto_save = true
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
         assert!(storage.mariadb.is_empty());
+        assert!(storage.mysql.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -43245,24 +43464,114 @@ auto_save = true
     }
 
     #[test]
-    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+    async fn storage_mysql_defaults_and_roundtrip() {
+        let toml = r#"
+            [mysql.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mysql.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mysql.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mysql.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_routes_mariadb_and_mysql_to_their_maps() {
+        let mut config = Config::default();
+        config.storage.mariadb.insert(
+            "default".to_string(),
+            MariadbStorageConfig {
+                db_url: Some("mysql://mariadb".into()),
+                ..MariadbStorageConfig::default()
+            },
+        );
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+
+        // Legacy configs using `mysql.<alias>` with only
+        // `[storage.mariadb.<alias>]` keep resolving as a deprecated fallback.
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+
+        config.storage.mysql.insert(
+            "default".to_string(),
+            MariadbStorageConfig {
+                db_url: Some("mysql://mysql".into()),
+                ..MariadbStorageConfig::default()
+            },
+        );
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mysql(entry) if entry.db_url.as_deref() == Some("mysql://mysql")
+        ));
+        // Canonical MariaDB never crosses into the MySQL map.
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+        // Unknown aliases stay unresolved.
+        config.memory.backend = "mysql.missing".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::None
+        ));
+    }
+
+    #[test]
+    async fn collect_warnings_flags_legacy_mysql_storage_fallback() {
         let mut config = Config::default();
         config
             .storage
             .mariadb
             .insert("default".to_string(), MariadbStorageConfig::default());
-
-        config.memory.backend = "mariadb.default".into();
-        assert!(matches!(
-            config.resolve_active_storage(),
-            ActiveStorage::Mariadb(_)
-        ));
-
         config.memory.backend = "mysql.default".into();
-        assert!(matches!(
-            config.resolve_active_storage(),
-            ActiveStorage::Mariadb(_)
-        ));
+        let warnings = config.collect_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.code == crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK
+                    && warning.message.contains("[storage.mysql.default]")
+            }),
+            "{warnings:?}"
+        );
+
+        config
+            .storage
+            .mysql
+            .insert("default".to_string(), MariadbStorageConfig::default());
+        let warnings = config.collect_warnings();
+        assert!(
+            !warnings.iter().any(|warning| {
+                warning.code == crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK
+            }),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -43869,6 +44178,7 @@ auto_save = true
 
                         rich_messages: false,
                         send_transcript: false,
+                        register_commands: true,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -46563,6 +46873,7 @@ default_temperature = 0.7
 
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -46618,6 +46929,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
         assert!(enabled.send_transcript);
+    }
+
+    #[test]
+    async fn telegram_config_register_commands_defaults_true_and_parses_false() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(parsed.register_commands);
+        assert!(TelegramConfig::default().register_commands);
+        let disabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","register_commands":false}"#).unwrap();
+        assert!(!disabled.register_commands);
     }
 
     #[test]
@@ -49502,11 +49823,15 @@ scope = "zeroclaw"
 
         assert_eq!(config.data_dir, install.join("data"));
         assert_eq!(mode(&config.data_dir), 0o700);
-        assert_eq!(mode(&install), 0o775, "parents keep the default mode");
+        assert_eq!(mode(&install), 0o700);
         assert!(
             !config.data_dir.join(".lifecycle").exists(),
             "only the ownership guard creates .lifecycle"
         );
+
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o775)).unwrap();
+        Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(mode(&install), 0o775, "preserve an existing install");
     }
 
     #[cfg(unix)]
@@ -55471,6 +55796,7 @@ high_entropy_tokens = false
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
 
@@ -57467,48 +57793,77 @@ channel = "notion"
     /// `xai`, a `custom:` URL is `custom`) do not make a V2 profile's own
     /// map field look like a V3 alias: each loads, migrates and saves as the
     /// same file stated as V1.
-    #[test]
-    async fn v4_review_r4_legacy_provider_synonyms_still_load() {
-        for family in [
-            "grok",
-            "together-ai",
-            "lm-studio",
-            "github-copilot",
-            "qwen-intl",
-            "anthropic-custom",
-            "custom:https://llm.example.invalid/v1",
-        ] {
-            let raw = format!(
-                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
-                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
-            );
-            assert_eq!(
-                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
-                Some(1),
-                "{raw}"
-            );
-            reads_like(
-                &raw,
-                &format!("schema_version = 1\n{raw}"),
-                &["providers", "agents"],
-                None,
-            )
-            .await;
-        }
-        // Negative control: content that cannot be the field still makes an
-        // alias beside V2 fields, under a canonical name too.
-        refused_on_every_path(
-            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
-             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
-        )
-        .await;
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_legacy_provider_synonyms_still_load() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        for family in [
+                            "grok",
+                            "together-ai",
+                            "lm-studio",
+                            "github-copilot",
+                            "qwen-intl",
+                            "anthropic-custom",
+                            "custom:https://llm.example.invalid/v1",
+                        ] {
+                            let raw = format!(
+                                "[providers.models.\"{family}\"]\nmodel = \"keep-model\"\n\n\
+                                 [providers.models.\"{family}\".extra_headers]\nX-Trace = \"keep-header\"\n"
+                            );
+                            assert_eq!(
+                                crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
+                                Some(1),
+                                "{raw}"
+                            );
+                            reads_like(
+                                &raw,
+                                &format!("schema_version = 1\n{raw}"),
+                                &["providers", "agents"],
+                                None,
+                            )
+                            .await;
+                        }
+                        // Negative control: content that cannot be the field still makes an
+                        // alias beside V2 fields, under a canonical name too.
+                        refused_on_every_path(
+                            "[providers.models.grok]\nmodel = \"legacy-model\"\n\n\
+                             [providers.models.grok.extra_headers]\nmodel = \"keep-model\"\ntemperature = 0.25\n",
+                        )
+                        .await;
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// The shared `[transcription]` table beside a V3 alias of the family its
     /// fields would move to: both are kept, on every path, with or without
     /// other V3 sections in the file.
-    #[test]
-    async fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+    #[::core::prelude::v1::test]
+    fn v4_review_r4_transcription_alias_collision_is_not_lost() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(v4_review_r4_transcription_alias_collision_is_not_lost_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn v4_review_r4_transcription_alias_collision_is_not_lost_inner() {
         let transcription_only = "[transcription]\napi_key = \"groq-key-global\"\n\
             model = \"whisper-large-v3\"\n\n\
             [providers.transcription.groq.default]\napi_key = \"groq-key-alias\"\n";
@@ -57829,28 +58184,41 @@ channel = "notion"
             "{written}"
         );
 
-        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
-        for alias in ["dbURL", "database_url", "databaseUrl"] {
-            let (written, reloaded) = edit_incrementally(
-                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
-                |config| {
-                    config.storage.mariadb.get_mut("main").unwrap().db_url =
-                        Some("mysql://edited".to_string());
-                    vec!["storage.mariadb.main.db_url"]
-                },
-            )
-            .await;
-            assert_eq!(
-                reloaded.storage.mariadb["main"].db_url.as_deref(),
-                Some("mysql://edited"),
-                "alias `{alias}`:\n{written}"
-            );
-            let parsed: toml::Value = toml::from_str(&written).unwrap();
-            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
-            assert!(
-                main.contains_key("db_url") && !main.contains_key(alias),
-                "edit must replace alias `{alias}` with `db_url`:\n{written}"
-            );
+        // The same aliases for MariaDB and MySQL stores' `db_url`, under keyed aliases.
+        for section in ["mariadb", "mysql"] {
+            for alias in ["dbURL", "database_url", "databaseUrl"] {
+                let (written, reloaded) = edit_incrementally(
+                    &format!("{current}\n[storage.{section}.main]\n{alias} = \"mysql://keep\"\n"),
+                    |config| {
+                        if section == "mariadb" {
+                            config.storage.mariadb.get_mut("main").unwrap().db_url =
+                                Some("mysql://edited".to_string());
+                            vec!["storage.mariadb.main.db_url"]
+                        } else {
+                            config.storage.mysql.get_mut("main").unwrap().db_url =
+                                Some("mysql://edited".to_string());
+                            vec!["storage.mysql.main.db_url"]
+                        }
+                    },
+                )
+                .await;
+                let reloaded_url = if section == "mariadb" {
+                    reloaded.storage.mariadb["main"].db_url.as_deref()
+                } else {
+                    reloaded.storage.mysql["main"].db_url.as_deref()
+                };
+                assert_eq!(
+                    reloaded_url,
+                    Some("mysql://edited"),
+                    "section `{section}` alias `{alias}`:\n{written}"
+                );
+                let parsed: toml::Value = toml::from_str(&written).unwrap();
+                let main = parsed["storage"][section]["main"].as_table().unwrap();
+                assert!(
+                    main.contains_key("db_url") && !main.contains_key(alias),
+                    "edit must replace alias `{alias}` with `db_url`:\n{written}"
+                );
+            }
         }
 
         // `allowed_paths` for a risk profile's `allowed_roots`.
@@ -58437,6 +58805,7 @@ channel = "notion"
         for (backend, values) in [
             ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
             ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
+            ("mysql", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
             for spellings in [
                 ["db_url", "dbURL"],
@@ -69413,6 +69782,54 @@ model_provider = \"ollama.default\"
         let from_empty: WebFetchConfig = toml::from_str("").unwrap();
         let default = WebFetchConfig::default();
         assert_eq!(from_empty.enabled, default.enabled);
+        assert_eq!(from_empty.user_agent, None);
+        assert!(!toml::to_string(&default).unwrap().contains("user_agent"));
+        assert_eq!(
+            from_empty.user_agent_header().unwrap(),
+            "ZeroClaw/0.1 (web_fetch)"
+        );
+    }
+
+    #[test]
+    async fn web_fetch_user_agent_round_trips_and_rejects_invalid_headers() {
+        let mut config = Config::default();
+        let key = "web_fetch.user_agent";
+        let label = "DocsBot/2.0 (public index)";
+        config.set_prop_persistent_validated(key, label).unwrap();
+        let saved = toml::to_string(&config.web_fetch).unwrap();
+        let restored: WebFetchConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.user_agent_header().unwrap(), label);
+        let error = config
+            .set_prop_persistent_validated(key, "invalid\r\nX-Extra: private-value")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(!error.contains("private-value"));
+        assert_eq!(config.web_fetch.user_agent.as_deref(), Some(label));
+
+        config.web_fetch.user_agent = Some("a".repeat(512));
+        config.validate().unwrap();
+        config.web_fetch.enabled = false;
+        assert!(
+            config
+                .set_prop_persistent_validated(key, "bad\nheader")
+                .is_err()
+        );
+        for invalid in [
+            "",
+            "   ",
+            " padded",
+            "padded ",
+            "a\tb",
+            "a\x7f",
+            "a\0b",
+            "café",
+            &"a".repeat(513),
+        ] {
+            config.web_fetch.user_agent = Some(invalid.into());
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]

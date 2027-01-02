@@ -49,8 +49,12 @@ const REFRESH_SKEW: Duration = Duration::from_secs(60);
 enum SpentRemoval {
     /// The stored profile was the spent one and is gone.
     Removed,
-    /// The disk holds a DIFFERENT (re-minted) profile; keep it.
-    NewerKept,
+    /// A different stored grant was observed before the removal attempt.
+    DifferentKept,
+    /// The locked compare found no matching profile (absent or changed).
+    Declined,
+    /// The store could not confirm removal.
+    Failed,
     /// Nothing usable on disk (absent or unusable), or the store could
     /// not be inspected; whatever is there was kept.
     KeptUnusableOrUnknown,
@@ -61,7 +65,9 @@ impl SpentRemoval {
     fn attr(self) -> &'static str {
         match self {
             SpentRemoval::Removed => "removed",
-            SpentRemoval::NewerKept => "newer_kept",
+            SpentRemoval::DifferentKept => "different_kept",
+            SpentRemoval::Declined => "declined",
+            SpentRemoval::Failed => "failed",
             SpentRemoval::KeptUnusableOrUnknown => "kept_unusable_or_unknown",
         }
     }
@@ -72,11 +78,11 @@ impl SpentRemoval {
     fn sentence(self) -> &'static str {
         match self {
             SpentRemoval::Removed => "the stored profile was removed",
-            SpentRemoval::NewerKept => {
-                "a newer stored sign-in was kept and the next connect uses it"
-            }
+            SpentRemoval::DifferentKept => "a different stored sign-in was kept",
+            SpentRemoval::Declined => "the stored profile was absent or had changed",
+            SpentRemoval::Failed => "removal of the stored profile failed",
             SpentRemoval::KeptUnusableOrUnknown => {
-                "the stored profile was kept (unusable or not inspectable)"
+                "the stored profile was absent, unusable or not inspectable"
             }
         }
     }
@@ -605,7 +611,12 @@ impl McpOAuthManager {
             let removal =
                 McpOAuthManager::clear_spent_grant(&self.store, state, &stale.tokens.access_token)
                     .await;
-            let adopted = if matches!(removal, SpentRemoval::NewerKept) {
+            // A declined compare may also mean the profile vanished. Adoption
+            // re-reads it and checks the issuer before installing anything.
+            let adopted = if matches!(
+                removal,
+                SpentRemoval::DifferentKept | SpentRemoval::Declined
+            ) {
                 self.adopt_newer_sign_in(state, &discovery.auth_server.issuer)
                     .await
             } else {
@@ -1317,69 +1328,58 @@ impl McpOAuthManager {
                  retiring a spent token; keeping it"
             );
         }
-        let removal = match store.load_authorization(&state.canonical).await {
-            Ok(Some(stored)) => {
-                if stored.tokens.access_token == dead_access {
-                    SpentRemoval::Removed
-                } else {
-                    SpentRemoval::NewerKept
-                }
-            }
-            Ok(None) => SpentRemoval::KeptUnusableOrUnknown,
-            Err(err) => {
+        match store.load_authorization(&state.canonical).await {
+            Ok(Some(stored)) if stored.tokens.access_token == dead_access => {}
+            Ok(Some(_)) => return SpentRemoval::DifferentKept,
+            Ok(None) => return SpentRemoval::KeptUnusableOrUnknown,
+            Err(_) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "store-clear",
                             "resource": state.canonical.resource(),
                         })),
-                    &format!(
-                        "MCP OAuth dropped the live spent grant but could not inspect the \
-                         stored profile; keeping it: {err:#}"
-                    )
+                    "MCP OAuth could not inspect the stored profile for a spent grant"
                 );
-                SpentRemoval::KeptUnusableOrUnknown
-            }
-        };
-        if matches!(removal, SpentRemoval::Removed) {
-            match store
-                .clear_if_access_matches(&state.canonical, dead_access)
-                .await
-            {
-                Ok(true) => {}
-                // The compare runs inside the store's own lock, so this is
-                // not the race: a sign-in another process committed AFTER the
-                // inspection above lands here, the removal is declined, and
-                // the caller reports what actually happened rather than a
-                // deletion that never took place.
-                Ok(false) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "mcp_oauth": "store-clear-declined",
-                                "resource": state.canonical.resource(),
-                            })),
-                        "MCP OAuth found a stored profile this verdict did not disprove \
-                         while retiring the spent grant; leaving it in place"
-                    );
-                    return SpentRemoval::NewerKept;
-                }
-                Err(err) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                            .with_attrs(::serde_json::json!({
-                                "mcp_oauth": "store-clear",
-                                "resource": state.canonical.resource(),
-                            })),
-                        &format!("MCP OAuth could not clear a dead grant: {err:#}")
-                    );
-                }
+                return SpentRemoval::KeptUnusableOrUnknown;
             }
         }
-        removal
+
+        // Only the locked compare-and-delete can confirm removal. Store
+        // errors can contain credential material, so keep their text private.
+        match store
+            .clear_if_access_matches(&state.canonical, dead_access)
+            .await
+        {
+            Ok(true) => SpentRemoval::Removed,
+            Ok(false) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "mcp_oauth": "store-clear-declined",
+                            "resource": state.canonical.resource(),
+                        })),
+                    "MCP OAuth skipped removal because the stored profile was absent or had changed"
+                );
+                SpentRemoval::Declined
+            }
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "mcp_oauth": "store-clear",
+                            "resource": state.canonical.resource(),
+                        })),
+                    "MCP OAuth could not clear the stored profile for a spent grant"
+                );
+                SpentRemoval::Failed
+            }
+        }
     }
 
     /// Adopt a stored profile the drift verdict kept. Another process (the
@@ -3930,6 +3930,107 @@ mod tests {
             1,
             "one 401 budget = one token exchange per call"
         );
+    }
+
+    #[tokio::test]
+    async fn spent_removal_failure_reaches_the_expiry_warning_safely() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut manager = McpOAuthManager::new(tmp.path(), true)?;
+        let state = manager.state_for(&McpServerConfig {
+            url: Some("https://example.com/mcp/clear-failure".into()),
+            ..Default::default()
+        })?;
+        let issuer = Url::parse("https://auth.example.com")?;
+        let tokens: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token": "synthetic-spent-token",
+            "expires_at": chrono::Utc::now() - chrono::Duration::minutes(1),
+        }))?;
+        manager
+            .seed_authorization(&state.canonical, "cid", &issuer, tokens.clone())
+            .await?;
+        *state.grant.write().await = Some(Grant {
+            tokens,
+            issuer,
+            client_id: "cid".into(),
+            minted_at: None,
+        });
+        manager.store.before_clear = Some(|_| bail!("write failed for synthetic-spent-token"));
+
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let _hook = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        assert!(manager.refresh_if_expiring(&state).await?.is_none());
+        assert!(state.grant.read().await.is_none());
+        assert!(
+            manager
+                .store
+                .load_authorization(&state.canonical)
+                .await?
+                .is_some()
+        );
+
+        let mut saw_failure = false;
+        let mut leaked = false;
+        let mut saw_expiry = false;
+        while let Ok(event) = events.try_recv() {
+            let attrs = &event["attributes"];
+            if attrs["resource"] != state.canonical.resource() {
+                continue;
+            }
+            leaked |= event.to_string().contains("synthetic-spent-token");
+            match attrs["mcp_oauth"].as_str() {
+                Some("store-clear") => saw_failure = true,
+                Some("dead-grant") => {
+                    assert_eq!(attrs["stored_removal"], "failed");
+                    assert_eq!(
+                        event["message"],
+                        "MCP OAuth grant expired with no refresh token; removal of the stored profile failed"
+                    );
+                    saw_expiry = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_failure && saw_expiry);
+        assert!(!leaked, "store error leaked token material");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spent_removal_distinguishes_a_vanished_profile_from_a_replacement() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut manager = McpOAuthManager::new(tmp.path(), true)?;
+        let state = manager.state_for(&McpServerConfig {
+            url: Some("https://example.com/mcp/clear-race".into()),
+            ..Default::default()
+        })?;
+        let issuer = Url::parse("https://auth.example.com")?;
+        let seed = |access| serde_json::from_value(serde_json::json!({"access_token": access}));
+        manager
+            .seed_authorization(&state.canonical, "cid", &issuer, seed("spent")?)
+            .await?;
+        // The profile vanishes after inspection but before the locked compare.
+        manager.store.before_clear = Some(|path| {
+            std::fs::remove_file(path)?;
+            Ok(())
+        });
+        let removal = McpOAuthManager::clear_spent_grant(&manager.store, &state, "spent").await;
+        assert_eq!(removal.attr(), "declined");
+        assert!(!removal.sentence().contains("newer"));
+
+        manager
+            .seed_authorization(&state.canonical, "cid", &issuer, seed("replacement")?)
+            .await?;
+        let removal = McpOAuthManager::clear_spent_grant(&manager.store, &state, "spent").await;
+        assert_eq!(removal.attr(), "different_kept");
+        let stored = manager
+            .store
+            .load_authorization(&state.canonical)
+            .await?
+            .expect("replacement retained");
+        assert_eq!(stored.tokens.access_token, "replacement");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

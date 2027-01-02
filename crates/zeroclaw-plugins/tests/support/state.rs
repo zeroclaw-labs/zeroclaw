@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use tokio::sync::Semaphore;
 use zeroclaw_plugins::instance::PluginInstanceScope;
 use zeroclaw_plugins::services::{
     PluginStateBackend, PluginStateError, PluginStateKey, PluginStateService, PluginStateValue,
@@ -9,9 +10,26 @@ use zeroclaw_plugins::services::{
 
 type StateRows = HashMap<(String, String), (u64, Vec<u8>)>;
 
-#[derive(Clone, Default)]
-struct TestStateBackend {
+/// Delay a real guest state read at a known host-import suspension point.
+pub struct ReadGate {
+    pub key: &'static str,
+    pub entered: Semaphore,
+    pub release: Semaphore,
+}
+
+#[derive(Clone)]
+pub struct TestStateBackend {
     rows: Arc<Mutex<StateRows>>,
+    gate: Option<Arc<ReadGate>>,
+}
+
+impl TestStateBackend {
+    pub fn new(gate: Option<Arc<ReadGate>>) -> Self {
+        Self {
+            rows: Arc::default(),
+            gate,
+        }
+    }
 }
 
 #[async_trait]
@@ -21,6 +39,16 @@ impl PluginStateBackend for TestStateBackend {
         scope: &PluginInstanceScope,
         key: &PluginStateKey,
     ) -> Result<Option<PluginStateValue>, PluginStateError> {
+        if let Some(gate) = &self.gate
+            && key.as_str() == gate.key
+        {
+            gate.entered.add_permits(1);
+            gate.release
+                .acquire()
+                .await
+                .expect("fixture gate is open")
+                .forget();
+        }
         let owner = scope
             .id()
             .config_entry_key()
@@ -90,5 +118,5 @@ impl PluginStateBackend for TestStateBackend {
 }
 
 pub fn state_service() -> PluginStateService {
-    PluginStateService::new(TestStateBackend::default())
+    PluginStateService::new(TestStateBackend::new(None))
 }

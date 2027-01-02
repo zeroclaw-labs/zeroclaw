@@ -318,6 +318,7 @@ impl LiveConfigAuthority {
         AgentExecutionCapability {
             config: self.live_handle(),
             agent_lifecycle: self.agent_lifecycle(),
+            scheduled_owner: None,
         }
     }
 
@@ -426,6 +427,10 @@ pub enum AgentExecutionError {
 pub struct AgentExecutionCapability {
     config: LiveConfigHandle,
     agent_lifecycle: AgentLifecycleCoordinator,
+    // A scheduled registry (a cron job's or a headless SOP step's) may retain
+    // the workspace and stricter exclusions installed on this exact policy.
+    // Never grant that scope to a child with a policy of its own.
+    scheduled_owner: Option<(Arc<str>, std::sync::Weak<crate::security::SecurityPolicy>)>,
 }
 
 /// An admitted target snapshot and its owned lifecycle lease. Clones share
@@ -544,7 +549,20 @@ impl AgentExecutionCapability {
         Self {
             config,
             agent_lifecycle,
+            scheduled_owner: None,
         }
+    }
+
+    pub(crate) fn owns_scheduled_policy(
+        &self,
+        alias: &str,
+        policy: &Arc<crate::security::SecurityPolicy>,
+    ) -> bool {
+        self.scheduled_owner
+            .as_ref()
+            .is_some_and(|(owner, registered)| {
+                owner.as_ref() == alias && registered.ptr_eq(&Arc::downgrade(policy))
+            })
     }
 
     pub fn config_handle(&self) -> LiveConfigHandle {
@@ -608,6 +626,15 @@ impl AgentExecutionCapability {
 }
 
 impl AgentExecutionAdmission {
+    pub(crate) fn scheduled_registry_capability(
+        &self,
+        policy: &Arc<crate::security::SecurityPolicy>,
+    ) -> AgentExecutionCapability {
+        let mut capability = self.capability();
+        capability.scheduled_owner = Some((Arc::from(self.alias()), Arc::downgrade(policy)));
+        capability
+    }
+
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.config)
     }
@@ -849,8 +876,9 @@ fn remedy_shell_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Append a shell-escaped path to a trusted command for an operator to paste.
 #[cfg(unix)]
-fn remedy_command(command: &str, path: &Path) -> String {
+pub fn remedy_command(command: &str, path: &Path) -> String {
     format!(
         "{command} {}",
         crate::util::shell_escape(remedy_shell_path(path).as_os_str())
@@ -935,6 +963,11 @@ fn validate_lock_file(_file: &File, _path: &Path) -> Result<()> {
 
 impl ConfigOwnershipGuard {
     pub fn acquire(data_dir: &Path) -> std::result::Result<Self, ConfigOwnershipError> {
+        // Daemon and standalone commands take ownership before loading config.
+        if let Some(install) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            zeroclaw_config::schema::create_owner_only_dir(install)
+                .with_context(|| format!("creating config directory {}", install.display()))?;
+        }
         zeroclaw_config::schema::create_owner_only_dir(data_dir)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
         let lock_dir = data_dir.join(LIFECYCLE_DIR);
@@ -2186,8 +2219,7 @@ mod tests {
             mode_of(&data_dir.join(LIFECYCLE_DIR).join(LIFECYCLE_LOCK_FILE)),
             0o600
         );
-        // Missing parents keep the default mode.
-        assert_eq!(mode_of(&install), 0o775);
+        assert_eq!(mode_of(&install), 0o700);
         drop(guard);
     }
 
