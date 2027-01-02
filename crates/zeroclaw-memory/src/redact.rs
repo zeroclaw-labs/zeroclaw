@@ -59,6 +59,9 @@ struct RedactionPattern {
     regex: Regex,
 }
 
+/// The API-key and secret patterns also take any `word_` or `word-` segments
+/// in front of the keyword, so prefixed names such as `OPENAI_API_KEY`,
+/// `GITHUB_TOKEN` or `client_secret` are redacted as a whole.
 static PATTERNS: LazyLock<Vec<RedactionPattern>> = LazyLock::new(|| {
     vec![
         RedactionPattern {
@@ -69,14 +72,14 @@ static PATTERNS: LazyLock<Vec<RedactionPattern>> = LazyLock::new(|| {
         RedactionPattern {
             category: RedactCategory::ApiKey,
             regex: Regex::new(
-                r#"(?i)\b(api[_-]?key)\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{16,}['"]?"#,
+                r#"(?i)\b(?:[a-z0-9]+[_-])*(api[_-]?key)\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{16,}['"]?"#,
             )
             .expect("valid api-key redaction regex"),
         },
         RedactionPattern {
             category: RedactCategory::Secret,
             regex: Regex::new(
-                r#"(?i)\b(secret|token|password|credential)\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{12,}['"]?"#,
+                r#"(?i)\b(?:[a-z0-9]+[_-])*(secret|token|password|credential)\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{12,}['"]?"#,
             )
             .expect("valid secret redaction regex"),
         },
@@ -141,6 +144,21 @@ mod tests {
         assert!(redacted.contains("[REDACTED:secret]"));
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|hit| !hit.byte_range.is_empty()));
+    }
+
+    #[test]
+    fn redacts_values_behind_prefixed_key_names() {
+        let (redacted, hits) = redact(
+            "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuv\n\
+             GITHUB_TOKEN: ghp_abcdefghijklmnopqrst\n\
+             client_secret=\"abcdefghijklmnop\"",
+            &[RedactCategory::ApiKey, RedactCategory::Secret],
+        );
+        assert_eq!(
+            redacted,
+            "[REDACTED:api_key]\n[REDACTED:secret]\n[REDACTED:secret]"
+        );
+        assert_eq!(hits.len(), 3);
     }
 
     #[test]
