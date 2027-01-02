@@ -265,7 +265,15 @@ pub struct WhatsAppChannel {
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
+    /// Test transport: when set, Cloud API message bodies are recorded here
+    /// instead of being POSTed to Meta.
+    #[cfg(test)]
+    sent_bodies: Option<SentBodies>,
 }
+
+/// Where a test channel records the Cloud API bodies it would have sent.
+#[cfg(test)]
+type SentBodies = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
 impl WhatsAppChannel {
     pub fn new(
@@ -285,6 +293,8 @@ impl WhatsAppChannel {
             dm_mention_patterns: Vec::new(),
             group_mention_patterns: Vec::new(),
             approval_timeout_secs: 300,
+            #[cfg(test)]
+            sent_bodies: None,
         }
     }
 
@@ -719,10 +729,12 @@ impl WhatsAppChannel {
         self.post_to_meta(&url, &body).await
     }
 
-    /// Send an interactive list message (more than 3 options, up to 10
-    /// rows per section, up to 10 sections per Meta's limits). `sections`
-    /// each carry a section title + rows. Each row's `id` round-trips
-    /// through the inbound `interactive.list_reply.id` as `[choice]<id>`.
+    /// Send an interactive list message (more than 3 options). Meta allows
+    /// up to 10 sections and up to 10 rows in total across all sections, so
+    /// a list over either limit is rejected before any request is made.
+    /// `sections` each carry a section title + rows. Each row's `id`
+    /// round-trips through the inbound `interactive.list_reply.id` as
+    /// `[choice]<id>`.
     ///
     /// `button_text` is the button label that opens the list (Meta limits
     /// to 20 chars).
@@ -742,14 +754,13 @@ impl WhatsAppChannel {
                 sections.len()
             );
         }
-        for s in sections {
-            if s.rows.len() > 10 {
-                anyhow::bail!(
-                    "WhatsApp interactive list section '{}' capped at 10 rows (got {})",
-                    s.title,
-                    s.rows.len()
-                );
-            }
+        // Meta allows at most 10 rows for all sections combined, not 10 per
+        // section; a list over that is rejected by the Cloud API.
+        let total_rows: usize = sections.iter().map(|s| s.rows.len()).sum();
+        if total_rows > WHATSAPP_LIST_MAX_ROWS {
+            anyhow::bail!(
+                "WhatsApp interactive list capped at {WHATSAPP_LIST_MAX_ROWS} rows across all sections (got {total_rows})"
+            );
         }
         let url = format!(
             "https://graph.facebook.com/v18.0/{}/messages",
@@ -799,6 +810,11 @@ impl WhatsAppChannel {
     }
 
     async fn post_to_meta(&self, url: &str, body: &serde_json::Value) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(sent) = &self.sent_bodies {
+            sent.lock().unwrap().push(body.clone());
+            return Ok(());
+        }
         let resp = self
             .http_client()
             .post(url)
@@ -817,13 +833,38 @@ impl WhatsAppChannel {
     }
 }
 
+/// Most rows an interactive list message may carry, counted across all of
+/// its sections.
+const WHATSAPP_LIST_MAX_ROWS: usize = 10;
+
+/// The list sections `send_choice` sends for `options`, or `None` when the
+/// options do not fit a list message (3 or fewer go out as buttons or text;
+/// more than [`WHATSAPP_LIST_MAX_ROWS`] cannot be sent as one list).
+fn choice_list_sections(options: &[(String, String)]) -> Option<Vec<InteractiveListSection>> {
+    if options.len() <= 3 || options.len() > WHATSAPP_LIST_MAX_ROWS {
+        return None;
+    }
+    Some(vec![InteractiveListSection {
+        title: "Options".to_string(),
+        rows: options
+            .iter()
+            .map(|(id, label)| InteractiveListRow {
+                id: id.clone(),
+                title: label.clone(),
+                description: None,
+            })
+            .collect(),
+    }])
+}
+
 /// One section in an interactive list message. Sections group related
 /// rows under a header.
 #[derive(Debug, Clone)]
 pub struct InteractiveListSection {
     /// Section header (Meta caps at 24 chars; we truncate).
     pub title: String,
-    /// Rows in this section. Up to 10 per Meta's limit.
+    /// Rows in this section. Meta allows 10 rows for the whole list, not
+    /// per section.
     pub rows: Vec<InteractiveListRow>,
 }
 
@@ -842,6 +883,11 @@ pub struct InteractiveListRow {
 impl WhatsAppChannel {
     /// POST one message body to the Cloud API `/messages` endpoint.
     async fn post_message(&self, body: serde_json::Value) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(sent) = &self.sent_bodies {
+            sent.lock().unwrap().push(body);
+            return Ok(());
+        }
         // WhatsApp Cloud API: POST to /v18.0/{phone_number_id}/messages
         let url = format!(
             "https://graph.facebook.com/v18.0/{}/messages",
@@ -1042,9 +1088,10 @@ impl Channel for WhatsAppChannel {
                 .send(&SendMessage::new(trimmed_prompt, recipient))
                 .await;
         }
-        // WhatsApp Cloud interactive: ≤ 3 buttons OR up to 10×10 list rows.
-        // 1 option falls through to plain text — there's no UX win to a
-        // single-button interactive message.
+        // WhatsApp Cloud interactive: ≤ 3 buttons OR up to 10 list rows.
+        // 1 option, or more options than a list can hold, falls through to
+        // plain text — there's no UX win to a single-button interactive
+        // message.
         if options.len() >= 2 && options.len() <= 3 {
             let buttons: Vec<(String, String)> = options
                 .iter()
@@ -1054,50 +1101,13 @@ impl Channel for WhatsAppChannel {
                 .send_interactive_buttons(recipient, prompt, &buttons)
                 .await;
         }
-        if options.len() > 3 {
-            // List messages: max 10 rows per section, max 10 sections per
-            // message → up to 100 options. Chunk into sections of ≤10 rows
-            // each so we don't blow past the per-section row cap. Section
-            // titles mark the index range so list UIs render cleanly.
-            const MAX_ROWS_PER_SECTION: usize = 10;
-            const MAX_SECTIONS: usize = 10;
-            let max_total = MAX_ROWS_PER_SECTION * MAX_SECTIONS;
-            if options.len() > max_total {
-                anyhow::bail!(
-                    "WhatsApp send_choice: {} options exceeds list cap ({}); split the prompt or call send_interactive_list directly",
-                    options.len(),
-                    max_total
-                );
-            }
-            let sections: Vec<InteractiveListSection> = options
-                .chunks(MAX_ROWS_PER_SECTION)
-                .enumerate()
-                .map(|(chunk_idx, chunk)| {
-                    let start = chunk_idx * MAX_ROWS_PER_SECTION + 1;
-                    let end = start + chunk.len() - 1;
-                    let title = if options.len() <= MAX_ROWS_PER_SECTION {
-                        "Options".to_string()
-                    } else {
-                        format!("Options {start} to {end}")
-                    };
-                    InteractiveListSection {
-                        title,
-                        rows: chunk
-                            .iter()
-                            .map(|(id, label)| InteractiveListRow {
-                                id: id.clone(),
-                                title: label.clone(),
-                                description: None,
-                            })
-                            .collect(),
-                    }
-                })
-                .collect();
+        if let Some(sections) = choice_list_sections(options) {
             return self
                 .send_interactive_list(recipient, prompt, "Choose", &sections)
                 .await;
         }
-        // Exactly 1 option → defer to plain text. (Empty case handled above.)
+        // 1 option, or more than one list can hold → plain text. (Empty
+        // case handled above.)
         let mut text = String::new();
         if !trimmed_prompt.is_empty() {
             text.push_str(trimmed_prompt);
@@ -3799,5 +3809,107 @@ mod tests {
         let msgs = ch.parse_webhook_payload(&payload);
         assert_eq!(msgs.len(), 1, "[choice] body must bypass mention-gating");
         assert_eq!(msgs[0].content, "[choice]agent:librarian");
+    }
+
+    fn list_rows(prefix: &str, count: usize) -> Vec<InteractiveListRow> {
+        (1..=count)
+            .map(|i| InteractiveListRow {
+                id: format!("{prefix}{i}"),
+                title: format!("Row {prefix}{i}"),
+                description: None,
+            })
+            .collect()
+    }
+
+    /// A channel whose outbound Cloud API bodies are recorded instead of sent.
+    fn recording_channel() -> (WhatsAppChannel, SentBodies) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut ch = make_channel();
+        ch.sent_bodies = Some(Arc::clone(&sent));
+        (ch, sent)
+    }
+
+    #[tokio::test]
+    async fn interactive_list_rejects_more_than_ten_rows_across_sections() {
+        let (ch, sent) = recording_channel();
+        let sections = vec![
+            InteractiveListSection {
+                title: "First".into(),
+                rows: list_rows("a", 6),
+            },
+            InteractiveListSection {
+                title: "Second".into(),
+                rows: list_rows("b", 6),
+            },
+        ];
+        let err = ch
+            .send_interactive_list("+1234567890", "Pick one", "Choose", &sections)
+            .await
+            .expect_err("Meta allows 10 rows for the whole list");
+        assert!(
+            err.to_string().contains("10 rows across all sections"),
+            "unexpected error: {err}"
+        );
+        assert!(sent.lock().unwrap().is_empty(), "nothing may be sent");
+    }
+
+    fn choice_options(n: usize) -> Vec<(String, String)> {
+        (1..=n)
+            .map(|i| (format!("id{i}"), format!("Option {i}")))
+            .collect()
+    }
+
+    /// Runs `send_choice` with `n` options and returns the bodies it sent.
+    async fn send_choice_bodies(n: usize) -> Vec<serde_json::Value> {
+        let (ch, sent) = recording_channel();
+        ch.send_choice("+1234567890", "Pick a model", &choice_options(n))
+            .await
+            .unwrap_or_else(|e| panic!("send_choice with {n} options failed: {e}"));
+        sent.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn send_choice_sends_four_to_ten_options_as_one_list() {
+        for n in [4, 10] {
+            let bodies = send_choice_bodies(n).await;
+            assert_eq!(bodies.len(), 1, "{n} options: one message");
+            let body = &bodies[0];
+            assert_eq!(body["type"], "interactive");
+            assert_eq!(body["interactive"]["type"], "list");
+            let sections = body["interactive"]["action"]["sections"]
+                .as_array()
+                .unwrap();
+            assert_eq!(sections.len(), 1, "{n} options: one section");
+            let rows = sections[0]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), n);
+            assert_eq!(rows[0]["id"], "id1");
+            assert_eq!(rows[n - 1]["id"], format!("id{n}"));
+            assert_eq!(rows[n - 1]["title"], format!("Option {n}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn send_choice_sends_more_than_ten_options_as_numbered_text() {
+        // 11 is the first count a list cannot hold; 400 is past the old
+        // 100-option error and long enough to be split across messages.
+        for n in [11, 101, 400] {
+            let bodies = send_choice_bodies(n).await;
+            assert!(
+                bodies.iter().all(|b| b["type"] == "text"),
+                "{n} options must go out as text, got {bodies:?}"
+            );
+            let text: String = bodies
+                .iter()
+                .map(|b| b["text"]["body"].as_str().unwrap())
+                .collect();
+            let mut expected = String::from("Pick a model\n\n(reply with name or number)\n");
+            for i in 1..=n {
+                expected.push_str(&format!("{i}. Option {i}\n"));
+            }
+            assert_eq!(text, expected.trim_end(), "{n} options");
+            if n == 400 {
+                assert!(bodies.len() > 1, "long prompt is split");
+            }
+        }
     }
 }
