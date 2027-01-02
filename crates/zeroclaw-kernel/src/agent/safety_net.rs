@@ -2327,7 +2327,7 @@ async fn safety_net_loop_shell_does_not_trust_model_supplied_approved_arg() {
 }
 
 #[tokio::test]
-async fn safety_net_loop_shell_marks_args_approved_after_backchannel_approval() {
+async fn safety_net_loop_shell_keeps_backchannel_approval_out_of_arguments() {
     let exec = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let captured = Arc::new(parking_lot::Mutex::new(None));
@@ -2361,10 +2361,7 @@ async fn safety_net_loop_shell_marks_args_approved_after_backchannel_approval() 
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     assert_eq!(exec.load(Ordering::SeqCst), 1, "approved shell executes");
     let args = captured.lock().clone().expect("executed args captured");
-    assert_eq!(
-        args["approved"], true,
-        "runtime injects approved=true only after a real back-channel approval"
-    );
+    assert!(args.get("approved").is_none());
 }
 
 #[tokio::test]
@@ -2398,10 +2395,7 @@ async fn safety_net_loop_unsupported_approval_backchannel_defers_ordinary_shell_
 
     assert_eq!(exec.load(Ordering::SeqCst), 1, "shell reaches tool policy");
     let args = captured.lock().clone().expect("executed args captured");
-    assert_eq!(
-        args["approved"], false,
-        "unsupported approval must never manufacture operator approval"
-    );
+    assert!(args.get("approved").is_none());
 }
 
 #[tokio::test]
@@ -2510,7 +2504,7 @@ async fn safety_net_loop_shell_keeps_runtime_approval_from_always_allowlist() {
     );
     assert_eq!(exec.load(Ordering::SeqCst), 2, "both shell calls execute");
     let args = captured.lock().clone().expect("executed args captured");
-    assert_eq!(args["approved"], true);
+    assert!(args.get("approved").is_none());
 }
 
 #[tokio::test]

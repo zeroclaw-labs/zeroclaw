@@ -4202,6 +4202,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // tool call paired with a result.
         let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
+            shell_approvals,
             preflight_loop_stopped,
             mut ordered_results,
             mut executable_indices,
@@ -4226,6 +4227,7 @@ async fn run_tool_call_loop_scoped<'a>(
             Err(aborted) if is_tool_loop_cancelled(&aborted.error) => {
                 cancelled_in_preparation = true;
                 PreparedToolCalls {
+                    shell_approvals: Default::default(),
                     ordered_results: aborted.ordered_results,
                     preflight_loop_stopped: false,
                     executable_indices: Vec::new(),
@@ -4323,6 +4325,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // Hooks and preparation may rewrite tool names or arguments. Decide
         // parallel eligibility from the final executable calls so policy is
         // applied to what the runtime will actually dispatch.
+        let approvals = call_prep::retained_shell_approvals(shell_approvals, &executable_indices);
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 
@@ -4354,6 +4357,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     receipt_generator,
                     ctx.event_tx,
                     max_tool_result_chars,
+                    approvals,
                 )
                 .await
             } else {
@@ -4378,6 +4382,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     ctx.event_tx,
                     max_tool_result_chars,
                     Some(&mut sequential_loop_guard),
+                    approvals,
                 )
                 .await
             }

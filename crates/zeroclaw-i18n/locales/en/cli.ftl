@@ -1983,6 +1983,7 @@ tool-shell-failure-with-detail = { $status }: { $detail }
 tool-shell-cleanup-prepare-failed = Failed to prepare runtime cleanup: { $error }
 tool-shell-worker-failed = Shell execution task failed: { $error }
 tool-shell-cancelled = Command was cancelled
+tool-shell-approval-mismatch = Command was not run because the shell approval was already used or did not match this call.
 tool-shell-cleanup-timed-out = Runtime cleanup did not finish within { $seconds } seconds
 tool-shell-cleanup-failed = Shell command ended without confirmed runtime cleanup; its resource may still be running: { $error }
 tool-shell-cleanup-sandbox-unsupported = This host sandbox cannot preserve runtime cleanup authority; shell execution was refused.

@@ -5672,11 +5672,30 @@ mod tests {
                 };
                 let observer = &crate::observability::NoopObserver;
                 let outcomes = if parallel {
-                    execute_tools_parallel(&calls, dispatch, &meta, observer, None, None, None, 0)
-                        .await
+                    execute_tools_parallel(
+                        &calls,
+                        dispatch,
+                        &meta,
+                        observer,
+                        None,
+                        None,
+                        None,
+                        0,
+                        std::iter::empty(),
+                    )
+                    .await
                 } else {
                     execute_tools_sequential(
-                        &calls, dispatch, &meta, observer, None, None, None, 0, None,
+                        &calls,
+                        dispatch,
+                        &meta,
+                        observer,
+                        None,
+                        None,
+                        None,
+                        0,
+                        None,
+                        std::iter::empty(),
                     )
                     .await
                 }

@@ -111,7 +111,8 @@ Preparation happens before the executor runs a tool:
 2. Channel delivery defaults may be injected for channel-aware tools.
 3. The runtime clears any "approved" marker in arguments.
 4. The approval gate evaluates the tool against the `ApprovalManager`.
-5. Approved calls get the runtime-approved marker restored.
+5. The runtime retains shell approval outside the arguments. Scheduling tools
+   keep their existing runtime-only approval marker.
 6. Duplicate-call guards remove repeated identical calls unless the tool is
    exempt.
 
@@ -142,6 +143,14 @@ Approval has different front doors:
 Approval is a pre-execution control. It is not a receipt, and it is not proof
 that a tool ran. Audit entries record the decision and the deciding channel or
 backchannel.
+
+Shell approval belongs to one prepared call. The executor passes it only to
+the native shell through the original execution context. Transparent wrappers
+forward that reference. A direct call, a pipeline step or a copy of the
+context cannot reuse it, even for the same command. The shell ignores
+`approved` in JSON and still applies command policy and sandbox checks.
+The configured approval routes, session decisions and `auto_approve` rules
+are unchanged.
 
 Prompt-required shell calls have an extra loop guard: if the agent repeats the
 same prompt-required shell call before approval, the loop aborts instead of

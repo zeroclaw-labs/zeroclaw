@@ -23388,9 +23388,13 @@ command = "rm independent-delegate-marker"
                     .arguments_summary
                     .starts_with("Independent delegate \"target\" from \"caller\"\n")
             );
-            assert_eq!(
-                request.raw_arguments.as_ref().unwrap()["approved"],
-                false,
+            assert!(
+                request
+                    .raw_arguments
+                    .as_ref()
+                    .unwrap()
+                    .get("approved")
+                    .is_none(),
                 "model-supplied approval must be cleared before asking the operator"
             );
         }

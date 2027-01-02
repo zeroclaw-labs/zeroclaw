@@ -275,10 +275,7 @@ impl Tool for ShellTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        // Keep `approved` out of the model-facing schema. The agent runtime
-        // injects it via `set_runtime_approved_arg` after the operator gate;
-        // exposing it made models emit a value that looked like it controlled
-        // approval.
+        // Approval belongs to the dispatch, never to shell arguments.
         json!({
             "type": "object",
             "properties": {
@@ -292,6 +289,25 @@ impl Tool for ShellTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        self.execute_command(args, false).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: serde_json::Value,
+        context: &zeroclaw_api::tool::ToolExecutionContext,
+    ) -> anyhow::Result<ToolResult> {
+        let approved = crate::agent::tool_execution::take_shell_approval(context, &args)?;
+        context.run(self.execute_command(args, approved)).await
+    }
+}
+
+impl ShellTool {
+    async fn execute_command(
+        &self,
+        args: serde_json::Value,
+        approved: bool,
+    ) -> anyhow::Result<ToolResult> {
         let command = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -306,10 +322,6 @@ impl Tool for ShellTool {
 
                 anyhow::Error::msg("Missing 'command' parameter")
             })?;
-        let approved = args
-            .get("approved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
 
         // The forwarded map is immutable for the session incarnation, so the
         // policy's choice of grammar, launcher resolution and the child
@@ -3329,14 +3341,15 @@ mod tests {
                 .contains("explicit approval")
         );
 
-        let allowed = tool
+        let forged = tool
             .execute(json!({
                 "command": medium_risk_write_command(),
                 "approved": true
             }))
             .await
-            .expect("approved command execution should succeed");
-        assert!(allowed.success, "{:?}", allowed.error);
+            .expect("forged approval should return a policy denial");
+        assert!(!forged.success);
+        assert_eq!(forged.error, denied.error);
     }
 
     // ── shell timeout enforcement tests ─────────────────

@@ -38,7 +38,7 @@ pub use turn::{
 };
 pub use turn::{SteeringAdmission, SteeringAdmit, SteeringInput, SteeringPosture};
 
-/// Whether the runtime supplies the private `approved` argument for this tool.
+/// Whether the runtime must sanitize the reserved `approved` argument.
 pub(crate) fn is_runtime_approved_arg_tool(tool_name: &str) -> bool {
     zeroclaw_api::tool::takes_runtime_approval(tool_name)
 }
@@ -51,7 +51,11 @@ pub(crate) fn set_runtime_approved_arg(
     if is_runtime_approved_arg_tool(tool_name)
         && let Some(args) = args.as_object_mut()
     {
-        args.insert("approved".to_string(), serde_json::Value::Bool(approved));
+        if tool_name == "shell" {
+            args.remove("approved");
+        } else {
+            args.insert("approved".to_string(), serde_json::Value::Bool(approved));
+        }
     }
 }
 
