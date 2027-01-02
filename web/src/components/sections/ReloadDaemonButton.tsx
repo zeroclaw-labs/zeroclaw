@@ -15,13 +15,15 @@
 // elsewhere in software — clarify that nothing is destroyed, the PID
 // stays, and connections will briefly drop.
 
-import { useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2, RotateCw, X } from 'lucide-react';
 import { ApiError, reloadDaemon } from '../../lib/api';
 import { useReloadAvailable } from '../../lib/reloadAvailability';
 import { t } from '@/lib/i18n';
 
 interface ReloadDaemonButtonProps {
+  /** Keep the trigger visible across responsive layout changes while confirming. */
+  onOpen?: () => void;
   /** Called when /health answers post-reload (parent typically reloads its data). */
   onReloaded?: () => void;
   /** Override the default 30s health-poll timeout. */
@@ -36,15 +38,33 @@ type State =
   | { kind: 'back' }            // /health answered after reload
   | { kind: 'error'; message: string };
 
-export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: ReloadDaemonButtonProps) {
+export default function ReloadDaemonButton({ onOpen, onReloaded, timeoutMs = 30_000 }: ReloadDaemonButtonProps) {
   const [state, setState] = useState<State>({ kind: 'idle' });
   const reloadAvailable = useReloadAvailable();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const confirming = state.kind === 'confirming' && reloadAvailable;
+
+  // The native top layer escapes scrolling banners and stacking contexts.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!confirming || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [confirming]);
 
   // The gateway rejects /admin/reload from a remote host unless remote admin
   // and pairing are enabled. When our proxy for that says it can't succeed,
   // hide the whole control rather than offer a button that only errors.
   if (!reloadAvailable) {
     return null;
+  }
+
+  function cancelReload() {
+    dialogRef.current?.close();
+    setState({ kind: 'idle' });
+    triggerRef.current?.focus();
   }
 
   const triggerReload = async () => {
@@ -99,9 +119,14 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
     <>
       <button
         type="button"
-        onClick={() => setState({ kind: 'confirming' })}
+        ref={triggerRef}
+        onClick={() => {
+          onOpen?.();
+          setState({ kind: 'confirming' });
+        }}
         disabled={isBusy}
-        className="btn-secondary flex items-center gap-2 text-sm px-3 py-2"
+        className="btn-secondary flex items-center gap-2 text-sm px-3 py-2 min-h-11"
+        aria-haspopup="dialog"
         title={t('reload_btn.button_title')}
       >
         {state.kind === 'reloading' || state.kind === 'waiting' ? (
@@ -120,7 +145,8 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
 
       {state.kind === 'error' && (
         <div
-          className="rounded-xl border p-3 text-sm mt-2"
+          role="alert"
+          className="min-w-0 wrap-anywhere rounded-xl border p-3 text-sm mt-2"
           style={{
             background: 'rgba(239, 68, 68, 0.08)',
             borderColor: 'rgba(239, 68, 68, 0.2)',
@@ -138,62 +164,73 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
         </div>
       )}
 
-      {state.kind === 'confirming' && (
-        <div className="fixed inset-0 modal-backdrop flex items-center justify-center z-50">
-          <div className="surface-panel p-6 w-full max-w-md mx-4 animate-fade-in-scale">
-            <div className="flex items-center justify-between mb-4">
-              <h3
-                className="text-lg font-semibold flex items-center gap-2"
-                style={{ color: 'var(--pc-text-primary)' }}
-              >
-                <RotateCw className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
-                {t('reload_btn.modal_title')}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setState({ kind: 'idle' })}
-                className="btn-icon"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
-              <p>
-                {t('reload_btn.body_intro')}
-              </p>
-              <ul className="list-disc pl-5 space-y-1">
-                <li>{t('reload_btn.effect_gateway')}</li>
-                <li>{t('reload_btn.effect_channels')}</li>
-                <li>{t('reload_btn.effect_mcp')}</li>
-                <li>{t('reload_btn.effect_providers')}</li>
-              </ul>
-              <p style={{ color: 'var(--pc-text-muted)' }}>
-                {t('reload_btn.body_when')}
-              </p>
-              <p>
-                {t('reload_btn.body_inflight')}
-              </p>
-            </div>
-
-            <div className="flex justify-end gap-3 mt-6">
-              <button
-                type="button"
-                onClick={() => setState({ kind: 'idle' })}
-                className="btn-secondary px-4 py-2 text-sm font-medium"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                onClick={() => void triggerReload()}
-                className="btn-electric px-4 py-2 text-sm font-medium"
-              >
-                {t('reload_btn.reload')}
-              </button>
-            </div>
+      {confirming && (
+        <dialog
+          ref={dialogRef}
+          aria-labelledby={titleId}
+          onCancel={cancelReload}
+          onClose={(event) => {
+            // Ignore a queued close if a subsequent effect already reopened it.
+            if (event.currentTarget === dialogRef.current && !event.currentTarget.open) {
+              setState((previous) => previous.kind === 'confirming' ? { kind: 'idle' } : previous);
+            }
+          }}
+          className="reload-confirmation surface-panel m-auto w-full max-w-md text-pc-text animate-fade-in-scale"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2">
+            <h3
+              id={titleId}
+              className="text-lg font-semibold flex items-center gap-2"
+              style={{ color: 'var(--pc-text-primary)' }}
+            >
+              <RotateCw className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
+              {t('reload_btn.modal_title')}
+            </h3>
+            <button
+              type="button"
+              onClick={cancelReload}
+              aria-label={t('common.close')}
+              className="btn-icon shrink-0"
+            >
+              <X className="h-5 w-5" />
+            </button>
           </div>
-        </div>
+
+          <div tabIndex={0} className="reload-confirmation-body space-y-3 text-sm" style={{ color: 'var(--pc-text-secondary)' }}>
+            <p>
+              {t('reload_btn.body_intro')}
+            </p>
+            <ul className="list-disc pl-5 space-y-1">
+              <li>{t('reload_btn.effect_gateway')}</li>
+              <li>{t('reload_btn.effect_channels')}</li>
+              <li>{t('reload_btn.effect_mcp')}</li>
+              <li>{t('reload_btn.effect_providers')}</li>
+            </ul>
+            <p style={{ color: 'var(--pc-text-muted)' }}>
+              {t('reload_btn.body_when')}
+            </p>
+            <p>
+              {t('reload_btn.body_inflight')}
+            </p>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap justify-end gap-3">
+            <button
+              type="button"
+              onClick={cancelReload}
+              className="btn-secondary px-4 py-2 text-sm font-medium"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerReload()}
+              className="btn-electric px-4 py-2 text-sm font-medium"
+            >
+              {t('reload_btn.reload')}
+            </button>
+          </div>
+        </dialog>
       )}
     </>
   );
