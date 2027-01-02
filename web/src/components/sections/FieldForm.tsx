@@ -1079,7 +1079,6 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       if (loading || loadError || invalidPath !== undefined) return false;
       setSaving(true);
       setSavedAt(null);
-      setSaveWarnings([]);
       setRefreshError(null);
       setSaveFailure(null);
 

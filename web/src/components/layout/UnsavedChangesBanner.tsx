@@ -40,7 +40,7 @@ export default function UnsavedChangesBanner() {
   const [warnings, setWarnings] = useState<ValidationWarning[]>([]);
   const warningTarget = useConfigWarningTarget(setWarnings);
   const [otherWarnings, setOtherWarnings] = useState<ValidationWarning[]>([]);
-  const previousDirtyCount = useRef(dirtyCount);
+  const previousEligibleDirtyCount = useRef(dirtyCount);
 
   useEffect(() => subscribeConfigWarnings((incoming, announce) => {
     // A local writer replaces the previous notice on its own surface.
@@ -54,11 +54,14 @@ export default function UnsavedChangesBanner() {
   }, []);
 
   useEffect(() => {
-    if (previousDirtyCount.current === 0 && dirtyCount > 0) {
+    // An invalid draft cannot start a new edit cycle. Keep the previous
+    // count so correcting that draft can clear the earlier notice.
+    if (invalidPath !== undefined) return;
+    if (previousEligibleDirtyCount.current === 0 && dirtyCount > 0) {
       setWarnings([]);
     }
-    previousDirtyCount.current = dirtyCount;
-  }, [dirtyCount]);
+    previousEligibleDirtyCount.current = dirtyCount;
+  }, [dirtyCount, invalidPath]);
 
   // Load section labels once so "channels" renders as "Channels", etc.
   useEffect(() => {
@@ -109,7 +112,6 @@ export default function UnsavedChangesBanner() {
   const onSave = async () => {
     setSaving(true);
     setError(null);
-    setWarnings([]);
     try {
       await saveAll(warningTarget);
     } catch (e) {

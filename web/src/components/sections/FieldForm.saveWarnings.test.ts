@@ -61,6 +61,7 @@ test("config saves and toggles retain warnings only for the relevant result", as
     "browser.timeout_ms": "5000",
     [ratePath]: "1",
   };
+  const patches: PatchOp[][] = [];
   let mode: "warning" | "other" | "none" | "error" | "notSaved" = "warning";
   let holdNextReply: ((response: Response) => Promise<Response>) | undefined;
   const sendWriteReply = (response: Response) => {
@@ -115,11 +116,12 @@ test("config saves and toggles retain warnings only for the relevant result", as
     }
     assert.equal(url, "/api/config");
     assert.equal(init?.method, "PATCH");
+    const ops = JSON.parse(String(init.body)) as PatchOp[];
+    patches.push(ops);
     if (mode === "error") {
       return Response.json({ code: "invalid_format", message: "fixture save failed" }, { status: 400 });
     }
     if (mode === "notSaved") return sendWriteReply(Response.json({ saved: false, results: [] }));
-    const ops = JSON.parse(String(init.body)) as PatchOp[];
     for (const op of ops) values[op.path] = String(op.value);
     return sendWriteReply(Response.json({
       saved: true, results: ops,
@@ -188,6 +190,15 @@ test("config saves and toggles retain warnings only for the relevant result", as
         input.dispatchEvent(new domWindow.Event("change", { bubbles: true }) as HappyEvent);
       });
     };
+    const submitForm = async () => {
+      const element = domWindow.document.querySelector("#form-host form");
+      assert.ok(element);
+      await act(async () => {
+        element.dispatchEvent(new domWindow.Event("submit", { bubbles: true, cancelable: true }));
+        await flushEffects();
+      });
+    };
+    const readTimeout = () => (domWindow.document.getElementById("browser.timeout_ms") as HappyInput).value;
 
     assert.match(presenter.textContent ?? "", /Audit logging is off/);
     assert.match(presenter.textContent ?? "", /unknown fallback/);
@@ -355,15 +366,29 @@ test("config saves and toggles retain warnings only for the relevant result", as
     mode = "warning";
     await edit("8000");
     await click(form, "Save");
-    mode = "error";
-    await edit("9000");
-    await click(form, "Save");
-    assert.match(form.textContent ?? "", /fixture save failed/);
-    assert.equal(form.querySelector('[role="status"]'), null);
+    await t.test("a no-op Section Save retains the warning without another PATCH", async () => {
+      const before = patches.length;
+      await submitForm();
+      assert.equal(patches.length, before);
+      assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
+    });
+    await t.test("a rejected Section Save retains the last successful warning", async () => {
+      const before = patches.length;
+      mode = "error";
+      await edit("9000");
+      await click(form, "Save");
+      assert.deepEqual(patches.slice(before), [[{ op: "replace", path: "browser.timeout_ms", value: 9000 }]]);
+      assert.equal(values["browser.timeout_ms"], "8000");
+      assert.equal(readTimeout(), "9000");
+      assert.match(form.textContent ?? "", /fixture save failed/);
+      assert.equal((form.textContent?.match(/fixture retained diagnostic/g) ?? []).length, 1);
+      assert.doesNotMatch(banner.textContent ?? "", /fixture retained diagnostic/);
+    });
 
     mode = "warning";
     await click(banner, "Save all");
     assert.match(banner.textContent ?? "", /fixture retained diagnostic/);
+    assert.doesNotMatch(form.textContent ?? "", /fixture retained diagnostic/);
     assert.doesNotMatch(banner.textContent ?? "", /unsaved change/);
     await click(banner, "Dismiss warnings");
     assert.equal(banner.textContent, "");
@@ -388,9 +413,20 @@ test("config saves and toggles retain warnings only for the relevant result", as
     await click(form, "disabled");
     assert.equal(button(form, "enabled").getAttribute("aria-pressed"), "true");
     assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
+    await t.test("a rejected toggle retains the last successful warning and enabled state", async () => {
+      const before = patches.length;
+      mode = "error";
+      await click(form, "enabled");
+      assert.deepEqual(patches.slice(before), [[{ op: "replace", path: "browser.enabled", value: false }]]);
+      assert.equal(values["browser.enabled"], "true");
+      assert.equal(button(form, "enabled").getAttribute("aria-pressed"), "true");
+      assert.match(form.textContent ?? "", /Save failed/i);
+      assert.equal((form.textContent?.match(/fixture retained diagnostic/g) ?? []).length, 1);
+    });
     mode = "none";
     await click(form, "enabled");
     assert.equal(form.querySelector('[role="status"]'), null);
+    assert.doesNotMatch(form.textContent ?? "", /Save failed/i);
     mode = "warning";
     await click(form, "disabled");
     await edit("13000");
@@ -434,16 +470,6 @@ test("config saves and toggles retain warnings only for the relevant result", as
       assert.doesNotMatch(form.textContent ?? "", /fixture retained diagnostic/);
       assert.doesNotMatch(banner.textContent ?? "", /fixture retained diagnostic/);
     };
-    const submitForm = async () => {
-      const element = domWindow.document.querySelector("#form-host form");
-      assert.ok(element);
-      await act(async () => {
-        element.dispatchEvent(new domWindow.Event("submit", { bubbles: true, cancelable: true }));
-        await flushEffects();
-      });
-    };
-    const readTimeout = () => (domWindow.document.getElementById("browser.timeout_ms") as HappyInput).value;
-
     await t.test("a clean Save all keeps a delayed Section Save warning cleared", async () => {
       await clearNotices();
       mode = "warning";

@@ -17,6 +17,7 @@ const cost = "goal.default_cost_limit_usd";
 const numberError = `${token}: Must be a number.`;
 const retainedWarning = "retained diagnostic from the saved request";
 const rejectedSave = "the earlier request was rejected";
+const rejectedRetry = "Synthetic rejection";
 let tree: ReactTestRenderer | undefined;
 const testWindow = new EventTarget();
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -101,7 +102,7 @@ async function fixture(
     }
     if (rejectPatch) {
       rejectPatch = false;
-      return Response.json({ code: "validation_failed", message: "Synthetic rejection", path: token }, { status: 400 });
+      return Response.json({ code: "validation_failed", message: rejectedRetry, path: token }, { status: 400 });
     }
     for (const op of ops) {
       if (op.op !== "comment") {
@@ -242,6 +243,54 @@ test("an initially unset number can become invalid without changing its DOM valu
   assert.equal(f.input(token).props.value, "");
   assert.equal(f.button("Save all"), undefined);
   assert.deepEqual(f.patches, []);
+});
+
+test("an invalid draft retains the warning from a completed Save all", async (t) => {
+  const f = await fixture(t, 500, "warn");
+  await f.show();
+  await f.enter(cost, "3");
+  await f.click("Save all");
+  assert.equal(f.button("Save all"), undefined);
+  assert.equal(f.hasText(retainedWarning), true);
+
+  await f.enter(token, "", true);
+  assert.equal(f.input(token).props["aria-invalid"], true);
+  assert.equal(f.button("Save")?.props.disabled, true);
+  assert.equal(f.button("Save all")?.props.disabled, true);
+  assert.equal(f.hasText(numberError), true);
+  await act(async () => { assert.equal(await f.ref.current?.flushSave(), false); });
+  await assert.rejects(f.store().saveAll(), { message: numberError });
+  assert.deepEqual(f.patches, [[{ op: "replace", path: cost, value: 3 }]]);
+  assert.equal(f.hasText(retainedWarning), true);
+
+  await f.show("away");
+  assert.equal(f.button("Save all")?.props.disabled, true);
+  assert.equal(f.hasText(retainedWarning), true);
+  await f.show();
+  assert.equal(f.input(token).props["aria-invalid"], true);
+
+  await f.enter(token, "650");
+  assert.equal(f.button("Save all")?.props.disabled, false);
+  assert.equal(f.hasText(retainedWarning), false);
+  assert.equal(f.hasText(numberError), false);
+  await f.click("Save all");
+  const completedWrites = [
+    [{ op: "replace", path: cost, value: 3 }],
+    [{ op: "replace", path: token, value: 650 }],
+  ];
+  assert.deepEqual(f.patches, completedWrites);
+  assert.equal(f.input(token).props.value, "650");
+  assert.equal(f.hasText(retainedWarning), true);
+
+  await f.enter(token, "", true);
+  await f.enter(token, "650");
+  assert.equal(f.button("Save all"), undefined);
+  assert.equal(f.hasText(retainedWarning), true);
+  await f.enter(token, "", true);
+  await f.click("Discard all");
+  assert.equal(f.input(token).props.value, "650");
+  assert.equal(f.hasText(retainedWarning), false);
+  assert.deepEqual(f.patches, completedWrites);
 });
 
 for (const [control, input, exact] of [
@@ -386,8 +435,19 @@ for (const control of ["Save", "Save all"]) {
     assert.equal(f.staged(token), 500);
     assert.equal(f.hasText(retainedWarning), true, "settling the older snapshot keeps its warning and newer draft");
     assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+    f.hold();
+    f.reject();
     await f.click(control);
+    assert.equal(f.hasText(retainedWarning), true);
+    await f.finish();
+    assert.equal(f.hasText(rejectedRetry), true);
+    assert.equal(f.hasText(retainedWarning), true);
+    assert.equal(f.staged(token), 500);
     assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 500 }]);
+    await f.click(control);
+    assert.deepEqual(f.patches[2], [{ op: "replace", path: token, value: 500 }]);
+    assert.equal(f.input(token).props.value, "500");
+    assert.equal(f.staged(token), undefined);
   });
 
   test(`a failed ${control} preserves the newer edit and does not adopt the rejected value`, async (t) => {

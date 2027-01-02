@@ -48,7 +48,6 @@ export default function EntityEnabledToggle({
     if (busy) return;
     setBusy(true);
     setError(null);
-    setWarnings([]);
     setDriftConflict(false);
     try {
       await patchConfig(
