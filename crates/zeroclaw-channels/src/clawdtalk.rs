@@ -25,6 +25,8 @@ pub struct ClawdTalkChannel {
     alias: String,
     /// HTTP client for Telnyx API
     client: Client,
+    /// Telnyx API base URL; only tests point it elsewhere.
+    api_base: String,
 }
 
 impl ClawdTalkChannel {
@@ -42,7 +44,15 @@ impl ClawdTalkChannel {
             )
             .build()
             .unwrap_or_else(|_| Client::new()),
+            api_base: Self::TELNYX_API_URL.to_string(),
         }
+    }
+
+    /// Send every Telnyx call to `api_base` instead, so tests can use a mock server.
+    #[cfg(test)]
+    fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
     }
 
     /// Telnyx API base URL
@@ -82,7 +92,7 @@ impl ClawdTalkChannel {
 
         let response = self
             .client
-            .post(format!("{}/calls", Self::TELNYX_API_URL))
+            .post(format!("{}/calls", self.api_base))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -94,7 +104,7 @@ impl ClawdTalkChannel {
             anyhow::bail!("Failed to initiate call: {}", error);
         }
 
-        let call_response: CallResponse = response.json().await?;
+        let call_response = response.json::<CallResponseEnvelope>().await?.data;
 
         Ok(CallSession {
             call_control_id: call_response.call_control_id,
@@ -117,8 +127,7 @@ impl ClawdTalkChannel {
             .client
             .post(format!(
                 "{}/calls/{}/actions/speak",
-                Self::TELNYX_API_URL,
-                call_control_id
+                self.api_base, call_control_id
             ))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -140,8 +149,7 @@ impl ClawdTalkChannel {
             .client
             .post(format!(
                 "{}/calls/{}/actions/hangup",
-                Self::TELNYX_API_URL,
-                call_control_id
+                self.api_base, call_control_id
             ))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
@@ -180,8 +188,7 @@ impl ClawdTalkChannel {
             .client
             .post(format!(
                 "{}/calls/{}/actions/ai_conversation",
-                Self::TELNYX_API_URL,
-                call_control_id
+                self.api_base, call_control_id
             ))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -223,6 +230,12 @@ struct CallRequest {
 #[derive(Debug, Serialize)]
 struct AnsweringMachineDetection {
     mode: String,
+}
+
+/// Telnyx wraps every v2 response object in a top-level `data` field.
+#[derive(Debug, Deserialize)]
+struct CallResponseEnvelope {
+    data: CallResponse,
 }
 
 /// Telnyx call response
@@ -329,7 +342,7 @@ impl Channel for ClawdTalkChannel {
         // Verify API key by checking Telnyx number configuration
         let response = self
             .client
-            .get(format!("{}/phone_numbers", Self::TELNYX_API_URL))
+            .get(format!("{}/phone_numbers", self.api_base))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await;
@@ -444,5 +457,79 @@ mod tests {
             Some("call-123".to_string())
         );
         assert_eq!(event.data.payload.from, Some("+15551112222".to_string()));
+    }
+
+    /// The body Telnyx returns from `POST /v2/calls`: the call object is
+    /// nested under `data`, like every other v2 response.
+    fn dial_response() -> serde_json::Value {
+        serde_json::json!({
+            "data": {
+                "call_control_id": "v3:call-control-123",
+                "call_leg_id": "leg-123",
+                "call_session_id": "session-123",
+                "is_alive": false,
+                "record_type": "call"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn initiate_call_reads_ids_from_telnyx_data_envelope() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/calls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dial_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let channel = ClawdTalkChannel::new("testbot", test_config()).with_api_base(server.uri());
+        let session = channel
+            .initiate_call("+15559876543", None)
+            .await
+            .expect("a successful dial response should parse");
+
+        assert_eq!(session.call_control_id, "v3:call-control-123");
+        assert_eq!(session.call_leg_id, "leg-123");
+        assert_eq!(session.call_session_id, "session-123");
+    }
+
+    #[tokio::test]
+    async fn send_speaks_and_hangs_up_on_the_dialed_call() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/calls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dial_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/calls/v3:call-control-123/actions/speak"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "result": "ok" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/calls/v3:call-control-123/actions/hangup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "result": "ok" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let channel = ClawdTalkChannel::new("testbot", test_config()).with_api_base(server.uri());
+        channel
+            .send(&SendMessage::new("Your build finished.", "+15559876543"))
+            .await
+            .expect("send should dial, speak and hang up");
     }
 }
