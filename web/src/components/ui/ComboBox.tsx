@@ -8,7 +8,7 @@
 // filtered, keyboard-navigable listbox. Typing filters the list and is accepted
 // verbatim (free text), so values not in the list still work.
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { t } from "@/lib/i18n";
 
@@ -47,41 +47,53 @@ export function ComboBox({
   "aria-label": ariaLabel,
 }: ComboBoxProps) {
   const [open, setOpen] = useState(false);
-  // Highlighted option index (keyboard navigation).
-  const [active, setActive] = useState(0);
+  // Only arrow navigation opts into replacing free text on Enter.
+  const [highlighted, setHighlighted] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const reactId = useId();
   const listboxId = `${id ?? reactId}-listbox`;
 
+  // Options are identified by their value for React keys and navigation.
+  const choices = useMemo(() => [...new Set(options)], [options]);
+
   // Filter by the current value (case-insensitive substring). When the value
   // exactly equals an option (i.e. just selected), show the full list so the
   // user can still browse / replace it.
   const filtered = useMemo(() => {
     const q = value.trim().toLowerCase();
-    if (!q || options.includes(value)) return options;
-    return options.filter((o) => o.toLowerCase().includes(q));
-  }, [value, options]);
+    if (!q || choices.includes(value)) return choices;
+    return choices.filter((o) => o.toLowerCase().includes(q));
+  }, [value, choices]);
+  // An exact match expands the list again. Keep the highlight on the
+  // matching value instead of reusing an index from the filtered list.
+  const active = filtered.indexOf(highlighted ?? value);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    setHighlighted(null);
+  }, []);
+
+  // A parent can replace the draft without firing an input event.
+  useEffect(() => {
+    setHighlighted(null);
+  }, [value]);
 
   // Close on outside click.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
+        close();
       }
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
+  }, [open, close]);
 
-  // Keep the highlighted option in range and scrolled into view.
   useEffect(() => {
-    setActive((a) => Math.min(a, Math.max(0, filtered.length - 1)));
-  }, [filtered.length]);
-  useEffect(() => {
-    if (!open) return;
+    if (!open || active < 0) return;
     listRef.current
       ?.querySelector<HTMLElement>(`[data-cb-index="${active}"]`)
       ?.scrollIntoView({ block: "nearest" });
@@ -91,42 +103,50 @@ export function ComboBox({
     onChange(opt);
     inputRef.current?.focus();
     // Returning focus can synchronously trigger openOnFocus; close last.
-    setOpen(false);
+    close();
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowDown") {
+    // WebKit may clear isComposing before the final IME keydown.
+    if (e.nativeEvent.keyCode === 229) return;
+    if (e.nativeEvent.isComposing) {
+      // Chromium can submit a one-field form with the unfinished draft.
+      // Block that default without selecting an option or closing the list.
+      if (e.key === "Enter" && e.nativeEvent.keyCode === 13) e.preventDefault();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      if (!open) {
-        setOpen(true);
-        return;
-      }
-      setActive((a) => (filtered.length ? (a + 1) % filtered.length : 0));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (!open) {
-        setOpen(true);
-        return;
-      }
-      setActive((a) =>
-        filtered.length ? (a - 1 + filtered.length) % filtered.length : 0,
-      );
+      setOpen(true);
+      // Reopening an exact match keeps it selected. For free text the
+      // first arrow moves to the first or last matching suggestion.
+      if (!open && active >= 0) return;
+      const next = e.key === "ArrowDown"
+        ? filtered[active + 1] ?? filtered[0]
+        : filtered[active - 1] ?? filtered[filtered.length - 1];
+      setHighlighted(next ?? null);
     } else if (e.key === "Enter") {
-      const opt = filtered[active];
-      if (open && opt) {
-        e.preventDefault();
-        select(opt);
-      }
-    } else if (e.key === "Escape") {
-      if (open) {
-        e.preventDefault();
-        setOpen(false);
-      }
+      // Even when closed, Enter must not implicitly submit a one-field form.
+      e.preventDefault();
+      if (open && highlighted !== null && active >= 0) select(highlighted);
+      else close();
+    } else if (e.key === "Tab") {
+      // Let the browser move focus to the next control.
+      close();
+    } else if (e.key === "Escape" && open) {
+      e.preventDefault();
+      close();
     }
   };
 
   return (
-    <div ref={rootRef} className={`relative ${className}`}>
+    <div
+      ref={rootRef}
+      className={`relative ${className}`}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) close();
+      }}
+    >
       <div className="relative">
         <input
           ref={inputRef}
@@ -134,6 +154,7 @@ export function ComboBox({
           role="combobox"
           aria-expanded={open}
           aria-controls={listboxId}
+          aria-activedescendant={open && active >= 0 ? `${listboxId}-${active}` : undefined}
           aria-autocomplete="list"
           aria-label={ariaLabel}
           autoComplete="off"
@@ -141,6 +162,7 @@ export function ComboBox({
           value={value}
           placeholder={placeholder}
           onChange={(e) => {
+            setHighlighted(null);
             onChange(e.target.value);
             setOpen(true);
           }}
@@ -159,7 +181,8 @@ export function ComboBox({
           onMouseDown={(e) => {
             e.preventDefault();
             inputRef.current?.focus();
-            setOpen(!open);
+            if (open) close();
+            else setOpen(true);
           }}
           className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 text-pc-text-muted hover:text-pc-text"
         >
@@ -171,6 +194,11 @@ export function ComboBox({
           ref={listRef}
           id={listboxId}
           role="listbox"
+          tabIndex={-1}
+          // Options, padding and the empty row must all keep focus on the input.
+          onMouseDown={(e) => {
+            if (e.button === 0) e.preventDefault();
+          }}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {filtered.length === 0 ? (
@@ -184,9 +212,10 @@ export function ComboBox({
                   <button
                     type="button"
                     role="option"
+                    id={`${listboxId}-${i}`}
+                    tabIndex={-1}
                     aria-selected={sel}
                     data-cb-index={i}
-                    onMouseMove={() => setActive(i)}
                     onClick={() => select(opt)}
                     className={[
                       "flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-sm transition-colors",
