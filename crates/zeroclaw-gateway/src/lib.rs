@@ -3037,7 +3037,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/docs", get(openapi::handle_docs))
         .route("/api/tools", get(api::handle_api_tools))
         .route("/api/cron", get(api::handle_api_cron_list))
-        .route("/api/cron", post(api::handle_api_cron_add))
+        .route("/api/cron", api::cron_add_route())
         .route(
             "/api/cron/settings",
             get(api::handle_api_cron_settings_get).patch(api::handle_api_cron_settings_patch),

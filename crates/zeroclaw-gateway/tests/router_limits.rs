@@ -246,7 +246,7 @@ async fn post(addr: SocketAddr, path: &str, body: &[u8], budget: Duration) -> (u
 /// Stall an ordinary main-router route and assert it is cut off at exactly
 /// `configured_secs` — the gateway's `request_timeout_secs`.
 ///
-/// `handle_api_cron_add` takes a `Json<CronAddBody>` extractor, so a request
+/// `POST /api/cron` uses a JSON body extractor, so a request
 /// whose body never finishes keeps the response future pending until the layer
 /// fires; the 408's arrival time is therefore the budget itself.
 ///
@@ -333,7 +333,7 @@ async fn create_sleep_job(addr: SocketAddr, seconds: u32) -> String {
 /// One byte over `MAX_BODY_SIZE` must be refused by
 /// `RequestBodyLimitLayer::new(MAX_BODY_SIZE)` on the main router, before the
 /// handler sees anything. Without that layer this request reaches
-/// `handle_api_cron_add` and answers 400 (unknown agent) — which
+/// the cron creation handler and receives 400 (unknown agent) — which
 /// `body_at_exactly_the_limit_reaches_the_handler` demonstrates empirically on
 /// this same route, so 413-vs-400 is a sharp signal.
 #[tokio::test]

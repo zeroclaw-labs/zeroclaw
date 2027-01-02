@@ -49,6 +49,78 @@ pub use types::{
 pub(crate) use zeroclaw_config::cron_delivery::CRON_DELIVERY_SCHEMA_CHANNELS;
 pub(crate) use zeroclaw_config::cron_delivery::cron_delivery_channel_pattern;
 
+/// Shared inputs for creating a job. The initial enabled state is written
+/// with the job so a paused job is never eligible between two writes.
+pub struct NewCronJob<'a> {
+    pub agent_alias: &'a str,
+    pub name: Option<String>,
+    pub schedule: Schedule,
+    pub delivery: Option<DeliveryConfig>,
+    pub enabled: bool,
+}
+
+impl<'a> NewCronJob<'a> {
+    fn enabled(
+        agent_alias: &'a str,
+        name: Option<String>,
+        schedule: Schedule,
+        delivery: Option<DeliveryConfig>,
+    ) -> Self {
+        Self {
+            agent_alias,
+            name,
+            schedule,
+            delivery,
+            enabled: true,
+        }
+    }
+
+    pub fn add_agent(
+        self,
+        config: &Config,
+        prompt: &str,
+        session_target: SessionTarget,
+        model: Option<String>,
+        delete_after_run: bool,
+        allowed_tools: Option<Vec<String>>,
+        uses_memory: bool,
+    ) -> Result<CronJob> {
+        store::insert_agent_job(
+            config,
+            self,
+            prompt,
+            session_target,
+            model,
+            delete_after_run,
+            allowed_tools,
+            uses_memory,
+            None,
+        )
+    }
+
+    pub fn add_shell(
+        self,
+        config: &Config,
+        command: &str,
+        approved: bool,
+        shell_output_format: CronShellOutputFormat,
+    ) -> Result<CronJob> {
+        self.add_shell_authorized(config, command, approved, shell_output_format, || Ok(()))
+    }
+
+    fn add_shell_authorized<G>(
+        self,
+        config: &Config,
+        command: &str,
+        approved: bool,
+        shell_output_format: CronShellOutputFormat,
+        authorize: impl FnOnce() -> Result<G>,
+    ) -> Result<CronJob> {
+        validate_shell_command(config, self.agent_alias, command, approved)?;
+        store::add_shell_job_with_format(config, self, command, shell_output_format, authorize)
+    }
+}
+
 /// Validate a shell command against an agent's security policy
 /// (allowlist + risk gate). `agent_alias` names the agent under whose
 /// risk profile the command will run. Returns `Ok(())` if the command
@@ -140,11 +212,8 @@ pub(crate) fn add_shell_job_with_runtime(
     validate_shell_command_with_security(runtime, security, command, approved, &config.data_dir)?;
     store::add_shell_job_with_format(
         config,
-        agent_alias,
-        name,
-        schedule,
+        NewCronJob::enabled(agent_alias, name, schedule, delivery),
         command,
-        delivery,
         CronShellOutputFormat::default(),
         || Ok(()),
     )
@@ -237,14 +306,10 @@ pub(crate) fn add_shell_job_authorized<G>(
     shell_output_format: CronShellOutputFormat,
     authorize: impl FnOnce() -> Result<G>,
 ) -> Result<CronJob> {
-    validate_shell_command(config, agent_alias, command, approved)?;
-    store::add_shell_job_with_format(
+    NewCronJob::enabled(agent_alias, name, schedule, delivery).add_shell_authorized(
         config,
-        agent_alias,
-        name,
-        schedule,
         command,
-        delivery,
+        approved,
         shell_output_format,
         authorize,
     )

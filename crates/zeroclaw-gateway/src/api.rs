@@ -224,6 +224,20 @@ pub struct CronAddBody {
     pub shell_output_format: Option<zeroclaw_config::schema::CronShellOutputFormat>,
 }
 
+// Keep the public CronAddBody usable in existing Rust struct literals.
+#[derive(Deserialize)]
+struct CronAddRequest {
+    #[serde(flatten)]
+    body: CronAddBody,
+    /// Omit to start enabled, or send false to create a paused job.
+    #[serde(default = "default_cron_job_enabled")]
+    enabled: bool,
+}
+
+fn default_cron_job_enabled() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 pub struct CronPatchBody {
     /// Configured agent alias whose risk profile gates the new shell
@@ -565,13 +579,35 @@ pub async fn handle_api_cron_list(
     }
 }
 
-/// POST /api/cron — add a new cron job
+/// Create an enabled job using the original Rust request type.
 pub async fn handle_api_cron_add(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<CronAddBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers) {
+    add_cron_job(&state, &headers, body, default_cron_job_enabled())
+}
+
+/// POST /api/cron — create an enabled or paused job.
+pub(crate) fn cron_add_route() -> axum::routing::MethodRouter<AppState> {
+    axum::routing::post(handle_api_cron_add_request)
+}
+
+async fn handle_api_cron_add_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CronAddRequest>,
+) -> impl IntoResponse {
+    add_cron_job(&state, &headers, request.body, request.enabled)
+}
+
+fn add_cron_job(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: CronAddBody,
+    enabled: bool,
+) -> axum::response::Response {
+    if let Err(e) = require_auth(state, headers) {
         return e.into_response();
     }
 
@@ -636,6 +672,13 @@ pub async fn handle_api_cron_add(
     // Determine job type: explicit field, or infer "agent" when prompt is provided.
     let is_agent =
         matches!(job_type.as_deref(), Some("agent")) || (job_type.is_none() && prompt.is_some());
+    let job = zeroclaw_runtime::cron::NewCronJob {
+        agent_alias: &agent_alias,
+        name,
+        schedule,
+        delivery,
+        enabled,
+    };
 
     let result = if is_agent {
         if shell_output_format.is_some() {
@@ -663,18 +706,14 @@ pub async fn handle_api_cron_add(
             None => zeroclaw_runtime::cron::SessionTarget::Isolated,
         };
 
-        let default_delete = matches!(schedule, zeroclaw_runtime::cron::Schedule::At { .. });
+        let default_delete = matches!(job.schedule, zeroclaw_runtime::cron::Schedule::At { .. });
         let delete_after_run = delete_after_run.unwrap_or(default_delete);
 
-        zeroclaw_runtime::cron::add_agent_job(
+        job.add_agent(
             &config,
-            &agent_alias,
-            name,
-            schedule,
             prompt,
             session_target,
             model,
-            delivery,
             delete_after_run,
             allowed_tools,
             uses_memory.unwrap_or(true),
@@ -691,16 +730,11 @@ pub async fn handle_api_cron_add(
             }
         };
 
-        let fmt = shell_output_format.unwrap_or_default();
-        zeroclaw_runtime::cron::add_shell_job_with_approval_and_format(
+        job.add_shell(
             &config,
-            &agent_alias,
-            name,
-            schedule,
             command,
-            delivery,
             false,
-            fmt,
+            shell_output_format.unwrap_or_default(),
         )
     };
 
@@ -7093,13 +7127,24 @@ pub(crate) mod tests {
         let state = test_state(config.clone());
         let mut cleanup = state.agent_lifecycle.begin_delete("test-agent").unwrap();
         cleanup.commit_destructive_mutation();
+        // Downstream Rust callers can still construct the original public request.
         let body = || {
-            Json(
-                serde_json::from_value::<CronAddBody>(serde_json::json!({
-                    "agent": "test-agent", "schedule": "*/5 * * * *", "command": "echo hello"
-                }))
-                .unwrap(),
-            )
+            Json(CronAddBody {
+                agent: "test-agent".into(),
+                name: None,
+                schedule: "*/5 * * * *".into(),
+                tz: None,
+                command: Some("echo hello".into()),
+                job_type: None,
+                prompt: None,
+                delivery: None,
+                session_target: None,
+                model: None,
+                allowed_tools: None,
+                delete_after_run: None,
+                uses_memory: None,
+                shell_output_format: None,
+            })
         };
         let response = handle_api_cron_add(State(state.clone()), HeaderMap::new(), body())
             .await
@@ -7116,7 +7161,140 @@ pub(crate) mod tests {
             .into_response();
         let result = response_json(response).await;
         assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["job"]["enabled"], true);
         assert_eq!(zeroclaw_runtime::cron::list_jobs(&config).unwrap().len(), 1);
+    }
+
+    fn cron_add_state(tmp: &tempfile::TempDir) -> AppState {
+        let config = with_test_agent(Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        });
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        test_state(config)
+    }
+
+    async fn post_cron_job(state: AppState, body: serde_json::Value) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        axum::Router::new()
+            .route("/api/cron", cron_add_route())
+            .with_state(state)
+            .oneshot(
+                axum::http::Request::post("/api/cron")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cron_api_add_persists_initial_enabled_state_for_both_job_types() {
+        use zeroclaw_runtime::cron::{due_jobs, get_job_for_agent};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = cron_add_state(&tmp);
+        let config = state.config.read().clone();
+        for (kind, field, text) in [
+            ("agent", "prompt", "summarize"),
+            ("shell", "command", "echo hi"),
+        ] {
+            for enabled in [Some(false), None, Some(true)] {
+                let mut body = serde_json::json!({
+                    "agent": "test-agent", "schedule": "*/5 * * * *", "job_type": kind,
+                    (field): text,
+                });
+                if let Some(value) = enabled {
+                    body["enabled"] = value.into();
+                }
+                let response = post_cron_job(state.clone(), body).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let json = response_json(response).await;
+                let expected = enabled.unwrap_or(true);
+                assert_eq!(json["job"]["enabled"], expected, "{kind} {enabled:?}");
+                let id = json["job"]["id"].as_str().unwrap();
+                let job = get_job_for_agent(&config, id, "test-agent").unwrap();
+                assert_eq!(job.enabled, expected);
+                let due = due_jobs(&config, job.next_run).unwrap();
+                assert_eq!(due.iter().any(|candidate| candidate.id == id), expected);
+                if !expected {
+                    let patch =
+                        serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
+                    let response = handle_api_cron_patch(
+                        State(state.clone()),
+                        HeaderMap::new(),
+                        Path(id.into()),
+                        Json(patch),
+                    )
+                    .await
+                    .into_response();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let resumed = get_job_for_agent(&config, id, "test-agent").unwrap();
+                    assert!(resumed.enabled);
+                    let due = due_jobs(&config, resumed.next_run).unwrap();
+                    assert!(due.iter().any(|candidate| candidate.id == id));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_api_add_rejects_non_boolean_enabled_without_creating_a_job() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = cron_add_state(&tmp);
+        for value in [
+            serde_json::json!("false"),
+            serde_json::json!(0),
+            serde_json::Value::Null,
+        ] {
+            let body = serde_json::json!({
+                "agent": "test-agent", "schedule": "*/5 * * * *", "command": "echo hi",
+                "enabled": value,
+            });
+            let response = post_cron_job(state.clone(), body).await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(
+            zeroclaw_runtime::cron::list_jobs(&state.config.read())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_api_add_disabled_shell_job_still_checks_policy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = cron_add_state(&tmp);
+        state.publish_test_config(|config| {
+            config
+                .risk_profiles
+                .get_mut("test-profile")
+                .unwrap()
+                .allowed_commands = vec!["touch".into()];
+        });
+        for (command, reason) in [
+            ("unlisted-command", "blocked by security policy"),
+            ("touch marker", "requires explicit approval"),
+        ] {
+            let body = serde_json::json!({
+                "agent": "test-agent", "schedule": "*/5 * * * *", "command": command,
+                "enabled": false,
+            });
+            let response = post_cron_job(state.clone(), body).await;
+            let json = response_json(response).await;
+            assert!(
+                json["error"].as_str().is_some_and(|e| e.contains(reason)),
+                "{json}"
+            );
+        }
+        assert!(
+            zeroclaw_runtime::cron::list_jobs(&state.config.read())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
