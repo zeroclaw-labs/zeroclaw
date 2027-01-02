@@ -19,6 +19,7 @@ pub mod consolidation;
 pub mod decay;
 pub mod dedup;
 use zeroclaw_providers::embedding as embeddings;
+pub mod document_rag;
 pub mod failed;
 pub mod hygiene;
 pub mod importance;
