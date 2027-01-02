@@ -15,7 +15,7 @@ struct FirejailHardeningSupport {
 }
 
 /// Firejail options that would undo what the wrapper itself relies on: its
-/// own profile and home handling (`--noprofile`, `--private=home`), an
+/// own profile and home handling (`--noprofile`, `--private`), an
 /// option-filter that can drop the wrapper's flags, a debugger escape from
 /// seccomp, or joining another sandbox instead of starting this one.
 const CONFLICTING_EXTRA_ARGS: &[&str] = &[
@@ -29,7 +29,7 @@ const CONFLICTING_EXTRA_ARGS: &[&str] = &[
     "--join-network",
     "--join-filesystem",
     // Chroot mode clears Firejail's `--noroot` and skips the private home
-    // setup, so it would undo the wrapper's `--noroot` and `--private=home`.
+    // setup, so it would undo the wrapper's `--noroot` and `--private`.
     "--chroot",
 ];
 
@@ -39,12 +39,121 @@ const CONFLICTING_EXTRA_ARGS: &[&str] = &[
 /// `--private-dev`, so any of these would weaken its device baseline.
 const PRIVATE_DEV_OVERRIDE_PREFIX: &str = "--keep-dev-";
 
+fn home_dir() -> Option<PathBuf> {
+    home_dir_with(
+        std::env::var_os("HOME").filter(|home| !home.is_empty()),
+        account_home,
+    )
+}
+
+/// Resolve the home directory Firejail will hide.
+///
+/// Firejail reads the account home from the password database, not `$HOME`.
+/// A service can therefore run with `HOME` pointing elsewhere while Firejail
+/// still hides the password-database home. Compare paths against that account
+/// home so a workspace under it is kept visible instead of being hidden behind
+/// `--private`. The environment value is accepted only so the regression test
+/// can prove it is ignored.
+fn home_dir_with(
+    _env_home: Option<OsString>,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    account_home()
+}
+
+/// Current user's home directory from the password database (`getpwuid_r`).
+///
+/// This is the directory Firejail resolves from the account, so it is the
+/// source of truth for whether a path needs whitelisting. `$HOME` is not
+/// interchangeable with it for a service whose environment was overridden.
+fn account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CStr, OsString};
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStringExt;
+
+        const MAX_BUFFER_BYTES: usize = 1 << 20;
+        let uid = unsafe { libc::getuid() };
+        let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+        let mut size = usize::try_from(suggested)
+            .ok()
+            .filter(|size| *size > 0)
+            .unwrap_or(1024);
+        loop {
+            let mut buffer = vec![0u8; size];
+            let mut entry = MaybeUninit::<libc::passwd>::zeroed();
+            let mut result = std::ptr::null_mut();
+            // SAFETY: the buffer and output slot are valid for the call's
+            // lifetime, and `getpwuid_r` writes only into them.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast::<libc::c_char>(),
+                    buffer.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && size < MAX_BUFFER_BYTES {
+                size = (size * 2).min(MAX_BUFFER_BYTES);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` returned success and initialized `entry`.
+            let entry = unsafe { entry.assume_init() };
+            if entry.pw_dir.is_null() {
+                return None;
+            }
+            // SAFETY: `pw_dir` is a NUL-terminated string owned by `entry`'s buffer.
+            let bytes = unsafe { CStr::from_ptr(entry.pw_dir) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsString::from_vec(bytes.to_vec())));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+    }
+}
+
+fn absolute_path(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|dir| dir.join(path))
+    }
+}
+
+/// Whether `path` is inside `home`, following symlinks when both exist.
+fn is_under_home(path: &Path, home: &Path) -> bool {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolve(path).starts_with(resolve(home))
+}
+
+fn flag_with_path(name: &str, path: &Path) -> OsString {
+    let mut flag = OsString::from(name);
+    flag.push("=");
+    flag.push(path.as_os_str());
+    flag
+}
+
 /// Firejail sandbox backend for Linux
 #[derive(Debug, Clone, Default)]
 pub struct FirejailSandbox {
     /// Validated `firejail_args`, passed after the wrapper's own flags and
     /// before the wrapped invocation.
     extra_args: Vec<OsString>,
+    /// Extra allowed writable roots that must stay visible when the temporary
+    /// home hides them.
+    writable_roots: Vec<PathBuf>,
+    /// Extra allowed read-only roots that must stay visible, read-only, when
+    /// the temporary home hides them.
+    read_only_roots: Vec<PathBuf>,
 }
 
 impl FirejailSandbox {
@@ -58,8 +167,22 @@ impl FirejailSandbox {
     /// Firejail option, or that conflicts with the wrapper, is an
     /// `InvalidInput` error rather than being dropped.
     pub fn with_args(args: &[String]) -> std::io::Result<Self> {
+        Self::with_args_and_roots(args, &[], &[])
+    }
+
+    /// Create a Firejail sandbox with configured `firejail_args` and the
+    /// policy's extra allowed roots. Roots under the home directory are kept
+    /// visible through Firejail's whitelist mode, because the temporary home
+    /// would otherwise hide them.
+    pub fn with_args_and_roots(
+        args: &[String],
+        writable_roots: &[PathBuf],
+        read_only_roots: &[PathBuf],
+    ) -> std::io::Result<Self> {
         let sandbox = Self {
             extra_args: Self::validate_extra_args(args)?,
+            writable_roots: writable_roots.to_vec(),
+            read_only_roots: read_only_roots.to_vec(),
         };
         sandbox.version_launcher()?;
         Ok(sandbox)
@@ -231,7 +354,22 @@ impl FirejailSandbox {
         cmd: &mut Command,
         support: FirejailHardeningSupport,
     ) -> std::io::Result<()> {
-        self.wrap_command_with_launcher(cmd, support, Path::new("firejail"))
+        // This entry point fixes the home policy so tests do not depend on
+        // where the test runner's home directory is;
+        // `wrap_command_with_support_in_home` covers both home cases.
+        let invocation = super::shell_identity::invocation(cmd, None)?;
+        self.wrap_invocation_in_home(cmd, support, Path::new("firejail"), &invocation, None)
+    }
+
+    #[cfg(test)]
+    fn wrap_command_with_support_in_home(
+        &self,
+        cmd: &mut Command,
+        support: FirejailHardeningSupport,
+        home: Option<&Path>,
+    ) -> std::io::Result<()> {
+        let invocation = super::shell_identity::invocation(cmd, None)?;
+        self.wrap_invocation_in_home(cmd, support, Path::new("firejail"), &invocation, home)
     }
 
     fn wrap_command_with_launcher(
@@ -251,6 +389,17 @@ impl FirejailSandbox {
         launcher: &Path,
         invocation: &[OsString],
     ) -> std::io::Result<()> {
+        self.wrap_invocation_in_home(cmd, support, launcher, invocation, home_dir().as_deref())
+    }
+
+    fn wrap_invocation_in_home(
+        &self,
+        cmd: &mut Command,
+        support: FirejailHardeningSupport,
+        launcher: &Path,
+        invocation: &[OsString],
+        home: Option<&Path>,
+    ) -> std::io::Result<()> {
         // Firejail stops parsing its own options at the first token without a
         // leading '-', so only the wrapped program slot could be misread as a
         // Firejail flag. Refuse a dash-led program instead of adding `--`:
@@ -267,20 +416,28 @@ impl FirejailSandbox {
             ));
         }
 
-        let current_dir = cmd.get_current_dir().map(std::path::Path::to_path_buf);
+        let current_dir = cmd.get_current_dir().map(Path::to_path_buf);
+        // A command without its own working directory inherits the process
+        // working directory, which the temporary home may hide.
+        let workspace = current_dir.clone().or_else(|| std::env::current_dir().ok());
 
         // Build firejail wrapper with security flags
         let mut firejail_cmd = Command::new(launcher);
+        firejail_cmd.args(Self::home_isolation_flags(
+            workspace.as_deref(),
+            &self.writable_roots,
+            &self.read_only_roots,
+            home,
+        ));
         firejail_cmd.args([
-            "--private=home", // New home directory
-            "--private-dev",  // Minimal /dev
-            "--nosound",      // No audio
-            "--no3d",         // No 3D acceleration
-            "--novideo",      // No video devices
-            "--noinput",      // No input devices
-            "--notv",         // No TV devices
-            "--noprofile",    // Skip profile loading
-            "--quiet",        // Suppress warnings
+            "--private-dev", // Minimal /dev
+            "--nosound",     // No audio
+            "--no3d",        // No 3D acceleration
+            "--novideo",     // No video devices
+            "--noinput",     // No input devices
+            "--notv",        // No TV devices
+            "--noprofile",   // Skip profile loading
+            "--quiet",       // Suppress warnings
         ]);
         Self::append_hardening_flags(&mut firejail_cmd, support);
         // Configured firejail_args: options for Firejail, so they go before
@@ -296,6 +453,79 @@ impl FirejailSandbox {
         // Replace the command
         *cmd = firejail_cmd;
         Ok(())
+    }
+
+    /// Home-isolation flags for one wrapped command.
+    ///
+    /// `--private` mounts an empty temporary filesystem over the user's home
+    /// directory, which also hides a workspace or allowed root inside it: the
+    /// command would write files that disappear when the sandbox exits. When
+    /// any visible path is under the home directory, Firejail's whitelist mode
+    /// hides the rest of the home instead. `--whitelist` keeps the workspace
+    /// and writable roots visible and writable, and `--read-only` keeps
+    /// read-only roots read-only. `--private` stays the baseline when every
+    /// visible path is outside the home directory.
+    ///
+    /// Configured write-only roots are not forwarded to Firejail: it cannot
+    /// grant write access without read access, so those roots stay hidden.
+    fn home_isolation_flags(
+        workspace: Option<&Path>,
+        writable_roots: &[PathBuf],
+        read_only_roots: &[PathBuf],
+        home: Option<&Path>,
+    ) -> Vec<OsString> {
+        let Some(home) = home else {
+            return vec![OsString::from("--private")];
+        };
+
+        let mut visible_writable = Vec::new();
+        if let Some(workspace) = workspace
+            .and_then(absolute_path)
+            .filter(|path| is_under_home(path, home))
+        {
+            visible_writable.push(workspace);
+        }
+        visible_writable.extend(
+            writable_roots
+                .iter()
+                .filter_map(|root| absolute_path(root))
+                .filter(|root| is_under_home(root, home)),
+        );
+        let visible_read_only: Vec<PathBuf> = read_only_roots
+            .iter()
+            .filter_map(|root| absolute_path(root))
+            .filter(|root| is_under_home(root, home))
+            .collect();
+
+        if visible_writable.is_empty() && visible_read_only.is_empty() {
+            return vec![OsString::from("--private")];
+        }
+
+        let mut flags = Vec::new();
+        let mut whitelisted: Vec<PathBuf> = Vec::new();
+        for path in visible_writable {
+            if whitelisted.contains(&path) {
+                continue;
+            }
+            flags.push(flag_with_path("--whitelist", &path));
+            whitelisted.push(path);
+        }
+        // Deduplicate `--read-only` on its own: a workspace the policy grants
+        // read-only access to also appears in `visible_writable`, and skipping
+        // it here would leave it writable.
+        let mut read_only_seen: Vec<PathBuf> = Vec::new();
+        for path in visible_read_only {
+            if read_only_seen.contains(&path) {
+                continue;
+            }
+            read_only_seen.push(path.clone());
+            if !whitelisted.contains(&path) {
+                flags.push(flag_with_path("--whitelist", &path));
+                whitelisted.push(path.clone());
+            }
+            flags.push(flag_with_path("--read-only", &path));
+        }
+        flags
     }
 }
 
@@ -477,7 +707,7 @@ mod tests {
         let args = args(&cmd);
 
         let expected_flags = [
-            "--private=home",
+            "--private",
             "--private-dev",
             "--nosound",
             "--no3d",
@@ -497,6 +727,260 @@ mod tests {
         assert!(
             !args.contains(&"--nowheel".to_string()),
             "--nowheel is not a Firejail option; input devices are disabled with --noinput"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--private=home" || arg.starts_with("--private=")),
+            "--private=home resolves relative to the working directory; use --private or --whitelist"
+        );
+    }
+
+    #[test]
+    fn firejail_whitelists_workspace_under_home_instead_of_private_home() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("agents/a/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = FirejailSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(&workspace);
+
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            args.contains(&format!("--whitelist={}", workspace.display())),
+            "workspace under home must stay visible: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--private".to_string()),
+            "--private would hide the workspace under home: {args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg.starts_with("--private=")));
+    }
+
+    #[test]
+    fn firejail_uses_private_home_when_workspace_is_outside_home() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox = FirejailSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(workspace.path());
+
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            args.contains(&"--private".to_string()),
+            "workspace outside home keeps the private home: {args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg.starts_with("--whitelist")));
+    }
+
+    #[test]
+    fn workspace_under_account_home_stays_visible_when_env_home_points_elsewhere() {
+        let account_home = tempfile::tempdir().unwrap();
+        let env_home = tempfile::tempdir().unwrap();
+        let workspace = account_home.path().join("agents/a/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let resolved_home = home_dir_with(Some(env_home.path().as_os_str().to_os_string()), || {
+            Some(account_home.path().to_path_buf())
+        });
+        assert_eq!(
+            resolved_home.as_deref(),
+            Some(account_home.path()),
+            "isolated account home must win over the environment HOME"
+        );
+
+        let sandbox = FirejailSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(&workspace);
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                resolved_home.as_deref(),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            args.contains(&format!("--whitelist={}", workspace.display())),
+            "workspace under the account home must stay visible: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--private".to_string()),
+            "the account home is the isolation boundary, not the environment HOME: {args:?}"
+        );
+    }
+
+    #[test]
+    fn firejail_whitelists_allowed_roots_under_home_and_keeps_read_only_roots_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let writable_root = home.path().join("shared/writable");
+        let read_only_root = home.path().join("shared/read-only");
+        std::fs::create_dir_all(&writable_root).unwrap();
+        std::fs::create_dir_all(&read_only_root).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sandbox = FirejailSandbox {
+            extra_args: Vec::new(),
+            writable_roots: vec![writable_root.clone(), outside.path().to_path_buf()],
+            read_only_roots: vec![read_only_root.clone()],
+        };
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(outside.path());
+
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            args.contains(&format!("--whitelist={}", writable_root.display())),
+            "writable root under home must stay visible: {args:?}"
+        );
+        assert!(
+            args.contains(&format!("--whitelist={}", read_only_root.display())),
+            "read-only root under home must stay visible: {args:?}"
+        );
+        assert!(
+            args.contains(&format!("--read-only={}", read_only_root.display())),
+            "read-only root must stay read-only: {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains(&outside.path().display().to_string())),
+            "roots outside home need no flag: {args:?}"
+        );
+        assert!(!args.contains(&"--private".to_string()));
+    }
+
+    #[test]
+    fn firejail_keeps_a_read_only_workspace_under_home_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("agents/a/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = FirejailSandbox {
+            extra_args: Vec::new(),
+            writable_roots: Vec::new(),
+            read_only_roots: vec![workspace.clone()],
+        };
+        let mut cmd = Command::new("echo");
+        cmd.arg("test").current_dir(&workspace);
+
+        sandbox
+            .wrap_command_with_support_in_home(
+                &mut cmd,
+                FirejailHardeningSupport::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+
+        let args = args(&cmd);
+        let whitelist = format!("--whitelist={}", workspace.display());
+        assert_eq!(
+            args.iter().filter(|arg| *arg == &whitelist).count(),
+            1,
+            "workspace whitelist must appear once: {args:?}"
+        );
+        assert!(
+            args.contains(&format!("--read-only={}", workspace.display())),
+            "a read-only workspace must stay read-only: {args:?}"
+        );
+    }
+
+    #[test]
+    fn home_dir_uses_the_account_home_and_ignores_home_env() {
+        let account_home = PathBuf::from("/account/home");
+        assert_eq!(
+            home_dir_with(None, || Some(account_home.clone())),
+            Some(account_home.clone())
+        );
+        assert_eq!(
+            home_dir_with(Some(OsString::from("/env/home")), || Some(
+                account_home.clone()
+            )),
+            Some(account_home)
+        );
+        assert_eq!(
+            home_dir_with(Some(OsString::from("/env/home")), || None),
+            None,
+            "an environment HOME must not be used when the account home is unavailable"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn account_home_lookup_resolves_the_current_user() {
+        let home = account_home().expect("current Linux user must have a password-database home");
+        assert!(
+            home.is_absolute(),
+            "password-database home must be an absolute path: {home:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firejail_live_run_keeps_workspace_files_under_home() {
+        let Ok(sandbox) = FirejailSandbox::new() else {
+            eprintln!("skipping live Firejail run: firejail is not available");
+            return;
+        };
+        let probe = Command::new("firejail")
+            .args(["--noprofile", "--quiet", "true"])
+            .output();
+        if !probe.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipping live Firejail run: firejail cannot start a sandbox here");
+            return;
+        }
+        let Some(home) = home_dir() else {
+            eprintln!("skipping live Firejail run: HOME is not set");
+            return;
+        };
+        let workspace = tempfile::Builder::new()
+            .prefix("zeroclaw-firejail-home-")
+            .tempdir_in(&home)
+            .expect("create workspace under home");
+        std::fs::write(workspace.path().join("existing.txt"), "existing").unwrap();
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat existing.txt && echo new > made.txt"])
+            .current_dir(workspace.path());
+        sandbox.wrap_command(&mut cmd).expect("wrap command");
+        let output = cmd.output().expect("run sandboxed command");
+
+        assert!(
+            output.status.success(),
+            "sandboxed command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("existing"),
+            "workspace file must be readable: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("made.txt"))
+                .expect("file written inside the sandbox must remain in the workspace")
+                .trim(),
+            "new"
         );
     }
 
@@ -630,6 +1114,7 @@ mod tests {
                 "--private-tmp".to_string(),
             ])
             .unwrap(),
+            ..Default::default()
         };
         let mut cmd = Command::new("/bin/echo");
         cmd.arg("payload");
@@ -667,6 +1152,7 @@ mod tests {
         let mut empty = Command::new("/bin/echo");
         FirejailSandbox {
             extra_args: FirejailSandbox::validate_extra_args(&[]).unwrap(),
+            ..Default::default()
         }
         .wrap_command_with_support(&mut empty, FirejailHardeningSupport::default())
         .unwrap();
@@ -809,6 +1295,7 @@ mod tests {
                 "--net=none".to_string(),
             ])
             .unwrap(),
+            ..Default::default()
         };
         let mut cmd = Command::new("/bin/echo");
         cmd.arg("payload");
