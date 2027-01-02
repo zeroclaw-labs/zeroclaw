@@ -59,7 +59,7 @@ pub use service::{
 };
 pub(crate) use suggestions::render_missing_skill_install_suggestion;
 pub use zeroclaw_kernel::ports::skills::{
-    Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
+    Skill, SkillCommand, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
     SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
 };
 
@@ -1149,6 +1149,9 @@ fn mark_open_skills_synced(repo_dir: &Path) -> Result<()> {
 fn load_skill_toml(path: &Path) -> Result<Skill> {
     let content = std::fs::read_to_string(path)?;
     let manifest: SkillManifest = toml::from_str(&content)?;
+    for tool in &manifest.tools {
+        tool.validate_literal_argv().map_err(anyhow::Error::msg)?;
+    }
 
     // Merge prompts from both locations: inside the [skill] table (natural
     // location for per-skill prompts) and at the manifest root (historical
@@ -1798,10 +1801,12 @@ pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
     runtime: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
+    let sandbox = explicit_unsandboxed_skill_context(&security);
     prepare_skill_tools_with_runtime(
         skills,
         security,
         runtime,
+        sandbox,
         nat64_prefixes,
         |tool| tool,
         |skill_name, tool, kind_label| {
@@ -1810,12 +1815,23 @@ pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
     )
 }
 
+/// Stand-alone builders have no registry-selected sandbox. Never infer no
+/// sandbox from missing settings or from a runtime's shell capability.
+pub(crate) fn explicit_unsandboxed_skill_context(
+    policy: &zeroclaw_security::security::SecurityPolicy,
+) -> Option<std::sync::Arc<dyn zeroclaw_security::security::Sandbox>> {
+    policy
+        .explicitly_disables_sandbox()
+        .then(|| std::sync::Arc::new(zeroclaw_security::security::NoopSandbox) as _)
+}
+
 /// Prepare a whole batch in the original constructor order. Scoped assembly can
 /// defer binding an elevation without substituting an executable placeholder.
 pub(crate) fn prepare_skill_tools_with_runtime<T>(
     skills: &[Skill],
     security: std::sync::Arc<zeroclaw_security::security::SecurityPolicy>,
     runtime: std::sync::Arc<dyn zeroclaw_kernel::platform::RuntimeAdapter>,
+    sandbox: Option<std::sync::Arc<dyn zeroclaw_security::security::Sandbox>>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
     mut ready: impl FnMut(Box<dyn zeroclaw_api::tool::Tool>) -> T,
     mut resolve: impl FnMut(&str, &SkillTool, &str) -> Option<T>,
@@ -1844,17 +1860,19 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
             }
             match tool.kind.as_str() {
                 "shell" | "script" => {
-                    // A runtime without a shell cannot run these; leave them
-                    // unregistered so the prompt lists them as unavailable
-                    // instead of offering a call that can only fail.
-                    if !runtime.has_shell_access() {
+                    let supported = match &tool.command {
+                        SkillCommand::Text(_) => runtime.has_shell_access(),
+                        SkillCommand::Argv(_) => runtime.supports_literal_argv(),
+                    };
+                    if !supported {
                         continue;
                     }
-                    let inner = crate::skill_tool::SkillShellTool::new_with_runtime(
+                    let inner = crate::skill_tool::SkillShellTool::with_execution_context(
                         &skill.name,
                         tool,
                         security.clone(),
                         runtime.clone(),
+                        sandbox.clone(),
                     );
                     let wrapped =
                         zeroclaw_tools::wrappers::RateLimitedTool::new(inner, security.clone());
@@ -4830,7 +4848,7 @@ mod prompt_callable_name_tests {
             name: name.to_string(),
             description: "desc".to_string(),
             kind: kind.to_string(),
-            command: "echo hi".to_string(),
+            command: "echo hi".into(),
             args: HashMap::new(),
             target: None,
             locked_args: HashMap::new(),
@@ -4986,6 +5004,8 @@ mod prompt_callable_name_tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn runtime_without_shell_omits_shell_and_script_skill_tools() {
+        let mut direct = tool("direct", "shell");
+        direct.command = SkillCommand::Argv(vec!["recorder".into()]);
         let skill = Skill {
             name: "ops".to_string(),
             description: "d".to_string(),
@@ -4997,6 +5017,7 @@ mod prompt_callable_name_tests {
                 tool("run", "shell"),
                 tool("job", "script"),
                 tool("fetch", "http"),
+                direct,
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
@@ -5029,7 +5050,14 @@ mod prompt_callable_name_tests {
         };
 
         let names = names_for(no_shell);
-        assert_eq!(names, vec!["ops__fetch".to_string()], "got {names:?}");
+        assert!(
+            names.contains(&"ops__fetch".to_string()) && names.contains(&"ops__direct".to_string()),
+            "got {names:?}"
+        );
+        assert!(
+            !names.contains(&"ops__run".to_string()) && !names.contains(&"ops__job".to_string()),
+            "got {names:?}"
+        );
         // Positive control: the same skill registers its shell tools with a shell.
         let names = names_for(std::sync::Arc::new(
             zeroclaw_kernel::platform::NativeRuntime::with_shell("sh".into()),

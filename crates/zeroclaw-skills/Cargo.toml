@@ -43,6 +43,7 @@ toml = "1.0"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
 [features]
+sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
 default = []
 plugins-wasm = [
     "dep:zeroclaw-plugins",

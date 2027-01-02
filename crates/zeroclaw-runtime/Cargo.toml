@@ -161,7 +161,7 @@ tool-claude-code = ["zeroclaw-kernel/tool-claude-code", "zeroclaw-tools/tool-cla
 tool-claude-code-runner = ["zeroclaw-kernel/tool-claude-code-runner", "zeroclaw-tools/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-kernel/tool-codex-cli", "zeroclaw-tools/tool-codex-cli"]
 tool-opencode-cli = ["zeroclaw-kernel/tool-opencode-cli", "zeroclaw-tools/tool-opencode-cli"]
-sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/sandbox-bubblewrap"]
+sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/sandbox-bubblewrap", "zeroclaw-skills/sandbox-bubblewrap"]
 # Exposes test-only helpers (including `ScopedToolRegistry::from_raw_for_test`
 # and the deterministic Agent clock seam) to OTHER crates' test builds (e.g.
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
