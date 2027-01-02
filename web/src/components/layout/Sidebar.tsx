@@ -359,7 +359,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
     <>
       {open && (
         <div
-          className="md:hidden fixed inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity"
+          className="md:hidden absolute inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity"
           onClick={onClose}
           onKeyDown={(e) => { if (e.key === 'Escape') onClose(); }}
           role="button"
@@ -372,7 +372,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
           toggle: the rail is the navigation. Grouping is expressed as thin
           divider rules between the icon clusters. */}
       <aside
-        className="hidden md:flex fixed top-0 left-0 h-screen w-14 flex-col border-r z-50"
+        className="hidden md:flex absolute inset-y-0 left-0 w-14 flex-col border-r z-50"
         style={railAsideStyle}
         aria-label={t('nav.aria.primary')}
       >
@@ -405,14 +405,14 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
       {/* Mobile drawer — labelled full version (icons + labels), slides in/out. */}
       <aside
         className={[
-          'md:hidden fixed top-0 left-0 h-screen w-60 flex flex-col border-r z-50 transition-transform duration-200 ease-out',
+          'md:hidden absolute inset-y-0 left-0 w-60 flex flex-col border-r z-50 transition-transform duration-200 ease-out',
           open ? 'translate-x-0' : '-translate-x-full',
         ].join(' ')}
         style={{ background: 'var(--pc-bg-sidebar)', borderColor: 'var(--pc-border)' }}
         aria-label={t('sidebar.mobile_menu')}
       >
         <DrawerLogo />
-        <nav className="flex-1 overflow-y-auto py-3 px-2 space-y-0.5" aria-label={t('nav.aria.primary')}>
+        <nav className="flex-1 min-h-0 overflow-y-auto py-3 px-2 space-y-0.5" aria-label={t('nav.aria.primary')}>
           {visibleGroups.map((group, index) => (
             <DrawerGroup
               key={group.headingKey}
@@ -582,7 +582,7 @@ function RailFooter({ version, hasUpdate, onOpen }: FooterProps) {
 function DrawerFooter({ version, hasUpdate, onOpen }: FooterProps) {
   return (
     <div
-      className="px-5 py-4 border-t text-[10px] uppercase tracking-wider"
+      className="shrink-0 px-5 py-4 border-t text-[10px] uppercase tracking-wider"
       style={{ borderColor: 'var(--pc-border)', color: 'var(--pc-text-faint)' }}
     >
       <button
