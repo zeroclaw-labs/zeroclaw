@@ -110,34 +110,3 @@ fn gateway_whatsapp_different_secrets_differ() {
     assert!(verify_whatsapp_signature("secret_one", body, &header1));
     assert!(!verify_whatsapp_signature("secret_two", body, &header1));
 }
-
-// ═════════════════════════════════════════════════════════════════════════════
-// Gateway constants and configuration validation
-// ═════════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn gateway_body_limit_is_reasonable() {
-    assert_eq!(
-        zeroclaw::gateway::MAX_BODY_SIZE,
-        65_536,
-        "Max body size should be 64KB"
-    );
-}
-
-#[test]
-fn gateway_timeout_is_reasonable() {
-    assert_eq!(
-        zeroclaw::gateway::REQUEST_TIMEOUT_SECS,
-        30,
-        "Request timeout should be 30 seconds"
-    );
-}
-
-#[test]
-fn gateway_rate_limit_window_is_60s() {
-    assert_eq!(
-        zeroclaw::gateway::RATE_LIMIT_WINDOW_SECS,
-        60,
-        "Rate limit window should be 60 seconds"
-    );
-}

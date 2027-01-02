@@ -232,7 +232,11 @@ async fn non_string_variable_values_coerced() {
 
     let result = tool.execute(params).await.unwrap();
     assert!(result.success);
-    // Numbers and booleans should be coerced to strings
-    // null and arrays should result in empty strings
-    assert!(result.output.contains("Project: Test"));
+    // Null and array values leave their sections empty.
+    let values: Vec<_> = result
+        .output
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("## "))
+        .collect();
+    assert_eq!(values, ["Project: Test | Period: 123", "true", "false"]);
 }

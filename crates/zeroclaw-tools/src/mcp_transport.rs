@@ -2990,10 +2990,10 @@ mod tests {
             name: "stdio-orphan-stdout".into(),
             transport: McpTransport::Stdio,
             command: "/bin/sh".into(),
-            // Background a bounded process that inherits stdout, then the
-            // direct shell child exits immediately. stdout stays open long
-            // enough to prove the direct-child watcher wins over EOF.
-            args: vec!["-c".into(), "sleep 2 & exit 0".into()],
+            // A background job normally gets /dev/null as stdin. Save the
+            // transport pipe on fd 3 so the descendant holds stdout open
+            // until close() drops the writer, even on a slow test runner.
+            args: vec!["-c".into(), "exec 3<&0; read -r line <&3 & exit 0".into()],
             ..Default::default()
         };
         let transport = StdioTransport::new(&config).expect("build transport");
@@ -3013,6 +3013,10 @@ mod tests {
             became_unhealthy.is_ok(),
             "health_check kept reporting healthy after the direct child exited \
              (inherited stdout stayed open, so EOF alone is insufficient)"
+        );
+        assert!(
+            transport.alive.load(Ordering::Acquire),
+            "the reader saw EOF before the child-exit watcher reported the exit"
         );
 
         SharedMcpTransportConn::close(&transport)

@@ -515,31 +515,14 @@ mod tests {
     }
 
     #[test]
-    fn tool_name() {
-        let tool = make_tool(AutonomyLevel::Full, 100);
-        assert_eq!(tool.name(), "linkedin");
-    }
-
-    #[test]
-    fn tool_description() {
-        let tool = make_tool(AutonomyLevel::Full, 100);
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("LinkedIn"));
-    }
-
-    #[test]
-    fn parameters_schema_has_required_action() {
-        let tool = make_tool(AutonomyLevel::Full, 100);
-        let schema = tool.parameters_schema();
+    fn linkedin_spec_requires_action_and_lists_post_fields() {
+        let spec = make_tool(AutonomyLevel::Full, 100).spec();
+        assert_eq!(spec.name, "linkedin");
+        assert!(spec.description.contains("LinkedIn"));
+        let schema = spec.parameters;
         assert_eq!(schema["type"], "object");
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("action")));
-    }
-
-    #[test]
-    fn parameters_schema_has_all_properties() {
-        let tool = make_tool(AutonomyLevel::Full, 100);
-        let schema = tool.parameters_schema();
         let props = &schema["properties"];
         assert!(props.get("action").is_some());
         assert!(props.get("text").is_some());

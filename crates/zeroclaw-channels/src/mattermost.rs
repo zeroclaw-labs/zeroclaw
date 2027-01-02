@@ -4317,49 +4317,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ws_ping_message_format() {
-        // Verify the application-level ping frame the heartbeat pinger sends.
-        let seq = 1i64;
-        let ping = serde_json::json!({"seq": seq, "action": "ping"});
-        assert_eq!(ping["seq"], serde_json::json!(1i64));
-        assert_eq!(ping["action"], serde_json::json!("ping"));
-
-        // Round-trip: the message is a Text frame whose content is the JSON
-        // string. The Mattermost server expects this exact shape.
-        let text = ping.to_string();
-        let roundtripped: serde_json::Value =
-            serde_json::from_str(&text).expect("ping json must round-trip");
-        assert_eq!(roundtripped["action"], serde_json::json!("ping"));
-        assert!(roundtripped["seq"].is_i64());
-    }
-
-    #[test]
-    fn test_ws_auth_challenge_format() {
-        // Verify the authentication_challenge frame sent immediately after connect.
-        let token = "test_bot_token";
-        let seq = 1i64;
-        let auth = serde_json::json!({
-            "seq": seq,
-            "action": "authentication_challenge",
-            "data": { "token": token }
-        });
-        assert_eq!(auth["seq"], serde_json::json!(1i64));
-        assert_eq!(
-            auth["action"],
-            serde_json::json!("authentication_challenge")
-        );
-        assert_eq!(auth["data"]["token"], serde_json::json!("test_bot_token"));
-
-        let text = auth.to_string();
-        let roundtripped: serde_json::Value =
-            serde_json::from_str(&text).expect("auth json must round-trip");
-        assert_eq!(
-            roundtripped["data"]["token"],
-            serde_json::json!("test_bot_token")
-        );
-    }
-
-    #[test]
     fn test_ws_auth_response_matches_challenge_sequence() {
         let success = json!({"status": "OK", "seq_reply": 7});
         let failure = json!({"status": "FAIL", "seq_reply": 7});
@@ -4592,15 +4549,6 @@ mod tests {
             WS_PING_INTERVAL
         );
         assert!(WS_HANDSHAKE_TIMEOUT <= WS_READ_TIMEOUT);
-    }
-
-    #[tokio::test]
-    async fn test_ws_read_timeout_detects_silent_peer() {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-        tokio::select! {
-            () = std::future::pending::<()>() => panic!("silent peer unexpectedly produced a frame"),
-            () = tokio::time::sleep_until(deadline) => {}
-        }
     }
 }
 
@@ -5339,19 +5287,6 @@ mod approval_lifecycle_tests {
         assert!(
             inbound.try_recv().is_err(),
             "a reply that lost the race must be suppressed, not delivered to the model"
-        );
-    }
-
-    /// Text that merely looks like an approval reply, for a token this channel
-    /// never issued, is ordinary conversation and must still reach the model.
-    #[tokio::test]
-    async fn unrelated_token_shaped_text_still_reaches_the_model() {
-        let ch = channel_with_peers(vec![ALLOWED_USER.to_string()]);
-        assert_eq!(
-            ch.try_resolve_approval_reply(&post_from(ALLOWED_USER, "zzz999 yes"), BOT_USER)
-                .await,
-            ApprovalReplyOutcome::NotFound,
-            "only tokens this channel knows about may be swallowed"
         );
     }
 

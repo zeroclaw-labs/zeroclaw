@@ -220,12 +220,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn public_url_is_none_before_start() {
-        let tunnel = OpenVpnTunnel::new("client.ovpn".into(), None, None, 30, vec![]);
-        assert!(tunnel.public_url().is_none());
-    }
-
     #[tokio::test]
     async fn health_check_is_false_before_start() {
         let tunnel = OpenVpnTunnel::new("client.ovpn".into(), None, None, 30, vec![]);

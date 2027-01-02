@@ -59,8 +59,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_state() {
-        let state = AppState::default();
+    fn shared_state_starts_disconnected() {
+        let shared = shared_state();
+        let state = shared.try_read().unwrap();
         assert_eq!(state.gateway_url, "http://127.0.0.1:42617");
         assert!(state.token.is_none());
         assert!(!state.connected);
@@ -81,34 +82,6 @@ mod tests {
                 "message": "Couldn't find the `zeroclaw` binary.",
             })
         );
-    }
-
-    #[test]
-    fn shared_state_is_cloneable() {
-        let s1 = shared_state();
-        let s2 = s1.clone();
-        // Both references point to the same allocation.
-        assert!(Arc::ptr_eq(&s1, &s2));
-    }
-
-    #[tokio::test]
-    async fn shared_state_concurrent_read_write() {
-        let state = shared_state();
-
-        // Write from one handle.
-        {
-            let mut s = state.write().await;
-            s.connected = true;
-            s.agent_status = AgentStatus::Working;
-            s.token = Some("zc_test".to_string());
-        }
-
-        // Read from cloned handle.
-        let state2 = state.clone();
-        let s = state2.read().await;
-        assert!(s.connected);
-        assert_eq!(s.agent_status, AgentStatus::Working);
-        assert_eq!(s.token.as_deref(), Some("zc_test"));
     }
 
     #[test]

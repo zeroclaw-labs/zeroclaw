@@ -2214,21 +2214,16 @@ mod tests {
     }
 
     #[test]
-    fn send_message_new_starts_without_attachments() {
+    fn send_message_with_attachments_stores_the_given_files() {
         let msg = SendMessage::new("content", "recipient@example.com");
         assert!(msg.attachments.is_empty());
-    }
 
-    #[test]
-    fn send_message_with_attachments_stores_the_given_files() {
-        let msg = SendMessage::new("content", "recipient@example.com").with_attachments(vec![
-            MediaAttachment {
-                file_name: "test.pdf".to_string(),
-                data: vec![1, 2, 3],
-                mime_type: Some("application/pdf".to_string()),
-                marker: None,
-            },
-        ]);
+        let msg = msg.with_attachments(vec![MediaAttachment {
+            file_name: "test.pdf".to_string(),
+            data: vec![1, 2, 3],
+            mime_type: Some("application/pdf".to_string()),
+            marker: None,
+        }]);
 
         assert_eq!(msg.attachments.len(), 1);
         assert_eq!(msg.attachments[0].file_name, "test.pdf");

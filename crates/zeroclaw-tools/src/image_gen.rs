@@ -844,41 +844,14 @@ mod tests {
     }
 
     #[test]
-    fn tool_name() {
-        let tool = test_tool();
-        assert_eq!(tool.name(), "image_gen");
-    }
-
-    #[test]
-    fn tool_description_is_nonempty() {
-        let tool = test_tool();
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("image"));
-    }
-
-    #[test]
-    fn tool_schema_has_required_prompt() {
-        let tool = test_tool();
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["required"], json!(["prompt"]));
-        assert!(schema["properties"]["prompt"].is_object());
-    }
-
-    #[test]
-    fn tool_schema_has_optional_params() {
-        let tool = test_tool();
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["filename"].is_object());
-        assert!(schema["properties"]["size"].is_object());
-        assert!(schema["properties"]["model"].is_object());
-    }
-
-    #[test]
-    fn tool_spec_roundtrip() {
-        let tool = test_tool();
-        let spec = tool.spec();
+    fn image_gen_spec_requires_a_prompt_and_exposes_output_options() {
+        let spec = test_tool().spec();
         assert_eq!(spec.name, "image_gen");
-        assert!(spec.parameters.is_object());
+        assert!(spec.description.contains("prompt"));
+        assert_eq!(spec.parameters["required"], json!(["prompt"]));
+        for field in ["prompt", "filename", "size", "model"] {
+            assert!(spec.parameters["properties"][field].is_object(), "{field}");
+        }
     }
 
     #[tokio::test]
@@ -1023,23 +996,6 @@ mod tests {
     }
 
     #[test]
-    fn filename_traversal_is_sanitized() {
-        // Verify that path traversal in filenames is stripped to just the final component.
-        let sanitized = PathBuf::from("../../etc/passwd").file_name().map_or_else(
-            || "generated_image".to_string(),
-            |n| n.to_string_lossy().to_string(),
-        );
-        assert_eq!(sanitized, "passwd");
-
-        // ".." alone has no file_name, falls back to default.
-        let sanitized = PathBuf::from("..").file_name().map_or_else(
-            || "generated_image".to_string(),
-            |n| n.to_string_lossy().to_string(),
-        );
-        assert_eq!(sanitized, "generated_image");
-    }
-
-    #[test]
     fn resolve_image_filename_default_is_non_clobbering_and_unique() {
         // Exercises the PRODUCTION filename-selection helper an omitted
         // filename must yield a unique timestamped name, never the bare
@@ -1059,6 +1015,7 @@ mod tests {
             resolve_image_filename(Some("../../etc/passwd"), 1_000),
             "passwd"
         );
+        assert_eq!(resolve_image_filename(Some(".."), 1_000), "generated_image");
         // Blank/whitespace filename falls back to the timestamped default.
         assert_eq!(
             resolve_image_filename(Some("   "), 1_000),

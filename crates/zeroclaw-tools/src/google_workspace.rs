@@ -6,8 +6,6 @@ use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::GoogleWorkspaceAllowedOperation;
 
-#[cfg(test)]
-const DEFAULT_GWS_TIMEOUT_SECS: u64 = 30;
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 
@@ -514,24 +512,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_name() {
+    fn google_workspace_spec_describes_required_arguments() {
         let tool =
             GoogleWorkspaceTool::new(test_security(), vec![], vec![], None, None, 60, 30, false);
-        assert_eq!(tool.name(), "google_workspace");
-    }
-
-    #[test]
-    fn tool_description_non_empty() {
-        let tool =
-            GoogleWorkspaceTool::new(test_security(), vec![], vec![], None, None, 60, 30, false);
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
-    fn tool_schema_has_required_fields() {
-        let tool =
-            GoogleWorkspaceTool::new(test_security(), vec![], vec![], None, None, 60, 30, false);
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "google_workspace");
+        assert!(spec.description.contains("sub_resource"));
+        let schema = spec.parameters;
         assert!(schema["properties"]["service"].is_object());
         assert!(schema["properties"]["resource"].is_object());
         assert!(schema["properties"]["method"].is_object());
@@ -870,11 +857,6 @@ mod tests {
             .expect("rate-limited should return a result");
         assert!(!result.success);
         assert!(result.error.as_deref().unwrap_or("").contains("Rate limit"));
-    }
-
-    #[test]
-    fn gws_timeout_is_reasonable() {
-        assert_eq!(DEFAULT_GWS_TIMEOUT_SECS, 30);
     }
 
     #[test]

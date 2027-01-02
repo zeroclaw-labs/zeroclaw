@@ -4,7 +4,9 @@ use crate::support::helpers::{
     StaticRecallMemory, build_agent, build_agent_xml, build_recording_agent, text_response,
     tool_response,
 };
-use crate::support::{CountingTool, EchoTool, MockModelProvider, RecordingModelProvider};
+use crate::support::{
+    CountingTool, EchoTool, MockModelProvider, RecordingModelProvider, RecordingTool,
+};
 use std::sync::Arc;
 use zeroclaw::providers::traits::ChatMessage;
 use zeroclaw::providers::{ChatResponse, ConversationMessage, ToolCall};
@@ -30,17 +32,19 @@ async fn e2e_single_tool_call_cycle() {
         tool_response(vec![ToolCall {
             id: "tc1".into(),
             name: "echo".into(),
-            arguments: r#"{"message": "hello from tool"}"#.into(),
+            arguments: r#"{"input": "hello from tool"}"#.into(),
             extra_content: None,
         }]),
         text_response("Tool executed successfully"),
     ]));
 
-    let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);
+    let (tool, calls) = RecordingTool::new("echo");
+    let mut agent = build_agent(model_provider, vec![Box::new(tool)]);
     let response = agent.turn("run echo").await.unwrap();
-    assert!(
-        !response.is_empty(),
-        "Expected non-empty response after tool execution"
+    assert_eq!(response, "Tool executed successfully");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[serde_json::json!({"input": "hello from tool"})]
     );
 }
 
@@ -66,10 +70,7 @@ async fn e2e_multi_step_tool_chain() {
 
     let mut agent = build_agent(model_provider, vec![Box::new(counting_tool)]);
     let response = agent.turn("count twice").await.unwrap();
-    assert!(
-        !response.is_empty(),
-        "Expected non-empty response after tool chain"
-    );
+    assert_eq!(response, "Done after 2 tool calls");
     assert_eq!(*count.lock().unwrap(), 2);
 }
 
@@ -79,7 +80,7 @@ async fn e2e_xml_dispatcher_tool_call() {
         ChatResponse {
             text: Some(
                 r#"<tool_call>
-{"name": "echo", "arguments": {"message": "xml dispatch"}}
+{"name": "echo", "arguments": {"input": "xml dispatch"}}
 </tool_call>"#
                     .into(),
             ),
@@ -90,11 +91,13 @@ async fn e2e_xml_dispatcher_tool_call() {
         text_response("XML tool executed"),
     ]));
 
-    let mut agent = build_agent_xml(model_provider, vec![Box::new(EchoTool)]);
+    let (tool, calls) = RecordingTool::new("echo");
+    let mut agent = build_agent_xml(model_provider, vec![Box::new(tool)]);
     let response = agent.turn("test xml dispatch").await.unwrap();
-    assert!(
-        !response.is_empty(),
-        "Expected non-empty response from XML dispatcher"
+    assert_eq!(response, "XML tool executed");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[serde_json::json!({"input": "xml dispatch"})]
     );
 }
 
@@ -127,30 +130,8 @@ async fn xml_tool_call_writes_file_with_flat_arguments() {
 }
 
 #[tokio::test]
-async fn e2e_multi_turn_conversation() {
-    let model_provider = Box::new(MockModelProvider::new(vec![
-        text_response("First response"),
-        text_response("Second response"),
-        text_response("Third response"),
-    ]));
-
-    let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);
-
-    let r1 = agent.turn("turn 1").await.unwrap();
-    assert!(!r1.is_empty(), "Expected non-empty first response");
-
-    let r2 = agent.turn("turn 2").await.unwrap();
-    assert!(!r2.is_empty(), "Expected non-empty second response");
-    assert_ne!(r1, r2, "Sequential turn responses should be distinct");
-
-    let r3 = agent.turn("turn 3").await.unwrap();
-    assert!(!r3.is_empty(), "Expected non-empty third response");
-    assert_ne!(r2, r3, "Sequential turn responses should be distinct");
-}
-
-#[tokio::test]
 async fn e2e_unknown_tool_recovery() {
-    let model_provider = Box::new(MockModelProvider::new(vec![
+    let (model_provider, requests) = RecordingModelProvider::new(vec![
         tool_response(vec![ToolCall {
             id: "tc1".into(),
             name: "nonexistent_tool".into(),
@@ -158,13 +139,17 @@ async fn e2e_unknown_tool_recovery() {
             extra_content: None,
         }]),
         text_response("Recovered from unknown tool"),
-    ]));
+    ]);
 
-    let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);
+    let mut agent = build_agent(Box::new(model_provider), vec![Box::new(EchoTool)]);
     let response = agent.turn("call missing tool").await.unwrap();
+    assert_eq!(response, "Recovered from unknown tool");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
     assert!(
-        !response.is_empty(),
-        "Expected non-empty response after unknown tool recovery"
+        requests[1].iter().any(|message| {
+            message.role == "tool" && message.content.contains("nonexistent_tool")
+        })
     );
 }
 
@@ -192,10 +177,7 @@ async fn e2e_parallel_tool_dispatch() {
 
     let mut agent = build_agent(model_provider, vec![Box::new(counting_tool)]);
     let response = agent.turn("run both").await.unwrap();
-    assert!(
-        !response.is_empty(),
-        "Expected non-empty response after parallel dispatch"
-    );
+    assert_eq!(response, "Both tools ran");
     assert_eq!(*count.lock().unwrap(), 2);
 }
 

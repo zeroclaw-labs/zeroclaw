@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test, { afterEach, beforeEach } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import React, { createElement } from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 
@@ -66,8 +66,16 @@ globalThis.fetch = async () =>
 const auth = await import("../lib/auth.ts");
 const { default: Canvas } = await import("./Canvas.tsx");
 
-// Canvas reconnects after 1 s; wait past that to prove a retry, or its absence.
-const pastRetry = () => new Promise<void>((resolve) => setTimeout(resolve, 1300));
+// Canvas reconnects after 1 s. Mock only the timers used by the page so retry
+// and no-retry assertions advance deterministically without real-time sleeps.
+const enableTimers = (context: TestContext): void => {
+  context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+};
+const pastRetry = async (context: TestContext): Promise<void> => {
+  await act(async () => {
+    context.mock.timers.tick(1000);
+  });
+};
 const sockets = () => FakeWebSocket.instances.length;
 const last = () => {
   const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
@@ -139,29 +147,31 @@ afterEach(async () => {
   auth.setOidcSession(null);
 });
 
-test("session expiry (4401): no timed retry, one reconnect after re-auth", async () => {
+test("session expiry (4401): no timed retry, one reconnect after re-auth", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await openLast();
   const events = countEvents();
   await act(async () => last().serverClose(4401));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   assert.equal(events.sessionEnded, 1);
   await resume();
   assert.equal(sockets(), 2);
   assert.match(last().url, /\/ws\/canvas\/default$/);
   await resume();
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   events.stop();
 });
 
-test("admin removed (4403): no timed retry, one reconnect once access is back", async () => {
+test("admin removed (4403): no timed retry, one reconnect once access is back", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await openLast();
   const events = countEvents();
   await act(async () => last().serverClose(4403));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   assert.equal(events.accessLost, 1);
   await resume();
@@ -169,44 +179,48 @@ test("admin removed (4403): no timed retry, one reconnect once access is back", 
   events.stop();
 });
 
-test("while a re-auth is pending, a refused upgrade is not retried until the resume", async () => {
+test("while a re-auth is pending, a refused upgrade is not retried until the resume", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   auth.markReauthPending(true);
   await act(async () => last().serverClose(1006));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   await resume();
   assert.equal(sockets(), 2);
 });
 
-test("a gateway reload (1001) reconnects after a second, with no auth event", async () => {
+test("a gateway reload (1001) reconnects after a second, with no auth event", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await openLast();
   const events = countEvents();
   await act(async () => last().serverClose(1001));
   assert.equal(sockets(), 1);
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   assert.equal(events.sessionEnded + events.accessLost + events.reauth, 0);
   events.stop();
 });
 
-test("a socket that never opened (a refused upgrade) is retried once", async () => {
+test("a socket that never opened (a refused upgrade) is retried once", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await act(async () => last().serverClose(1006));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   // The retry is refused too: no third try on a timer.
   await act(async () => last().serverClose(1006));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
 });
 
-test("an open socket that drops is left for the Reconnect button, as before", async () => {
+test("an open socket that drops is left for the Reconnect button, as before", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await openLast();
   await act(async () => last().serverClose(1006));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
 });
 
@@ -217,7 +231,8 @@ test("a resume while connected opens no second socket", async () => {
   assert.equal(sockets(), 1);
 });
 
-test("switching canvas replaces the socket, and the old one's close does nothing", async () => {
+test("switching canvas replaces the socket, and the old one's close does nothing", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   const first = last();
   await act(async () => first.open());
@@ -233,13 +248,14 @@ test("switching canvas replaces the socket, and the old one's close does nothing
     first.readyState = 1;
     first.serverClose(1001);
   });
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   assert.equal(events.sessionEnded, 0);
   events.stop();
 });
 
-test("unmount closes the socket and cancels a pending reconnect", async () => {
+test("unmount closes the socket and cancels a pending reconnect", async (context) => {
+  enableTimers(context);
   await mountCanvas();
   await openLast();
   await act(async () => last().serverClose(1001));
@@ -247,7 +263,7 @@ test("unmount closes the socket and cancels a pending reconnect", async () => {
     renderer?.unmount();
   });
   renderer = null;
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
 
   // A socket open at unmount is closed, and a later resume reopens nothing.
@@ -261,6 +277,6 @@ test("unmount closes the socket and cancels a pending reconnect", async () => {
   renderer = null;
   assert.equal(open.readyState, 3);
   await resume();
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
 });

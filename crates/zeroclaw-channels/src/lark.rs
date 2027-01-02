@@ -9054,12 +9054,6 @@ mod tests {
     }
 
     #[test]
-    fn lark_manager_none_when_transcription_not_configured() {
-        let ch = make_channel();
-        assert!(ch.transcription_manager.is_none());
-    }
-
-    #[test]
     fn lark_manager_none_when_disabled() {
         let tc = zeroclaw_config::schema::TranscriptionConfig {
             enabled: false,

@@ -1542,32 +1542,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn linux_memcg_available_returns_bool() {
-        let _result: bool = linux_memcg_available();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_memcg_cgroup_v2_path_probe_does_not_panic() {
-        let _ = std::path::Path::new("/sys/fs/cgroup/memory.max").exists();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_memcg_proc_cgroups_parses_without_panic() {
-        if let Ok(content) = std::fs::read_to_string("/proc/cgroups") {
-            let _found = content.lines().filter(|l| !l.starts_with('#')).any(|l| {
-                let mut f = l.split_whitespace();
-                let name = f.next().unwrap_or("");
-                let _hier = f.next();
-                let _num = f.next();
-                let enabled = f.next().unwrap_or("0");
-                name == "memory" && enabled == "1"
-            });
-        }
-    }
-
     // ── sandbox_policy denial enforcement-gap WARN (Blocker 2c) ──────────
     //
     // Withhold-and-document scope decision: `deny_write`/`deny_read` are

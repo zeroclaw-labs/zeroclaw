@@ -366,36 +366,14 @@ mod tests {
     }
 
     #[test]
-    fn image_info_tool_name() {
-        let tool = ImageInfoTool::new(test_security());
-        assert_eq!(tool.name(), "image_info");
-    }
-
-    #[test]
-    fn image_info_tool_description() {
-        let tool = ImageInfoTool::new(test_security());
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("image"));
-    }
-
-    #[test]
     fn image_info_tool_schema() {
-        let tool = ImageInfoTool::new(test_security());
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["path"].is_object());
-        // `include_base64` was removed: the image now reaches vision models via
-        // an inline `[IMAGE:]` marker, not a bare base64 blob
-        assert!(schema["properties"]["include_base64"].is_null());
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.contains(&json!("path")));
-    }
-
-    #[test]
-    fn image_info_tool_spec() {
         let tool = ImageInfoTool::new(test_security());
         let spec = tool.spec();
         assert_eq!(spec.name, "image_info");
-        assert!(spec.parameters.is_object());
+        assert!(spec.description.contains("image"));
+        let schema = spec.parameters;
+        assert_eq!(schema["properties"]["path"]["type"], "string");
+        assert_eq!(schema["required"], json!(["path"]));
     }
 
     // ── Windows verbatim-prefix stripping ───────────────────────
@@ -439,45 +417,19 @@ mod tests {
     // ── Format detection ────────────────────────────────────────
 
     #[test]
-    fn detect_png() {
-        let bytes = b"\x89PNG\r\n\x1a\n";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "png");
-    }
-
-    #[test]
-    fn detect_jpeg() {
-        let bytes = b"\xFF\xD8\xFF\xE0";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "jpeg");
-    }
-
-    #[test]
-    fn detect_gif() {
-        let bytes = b"GIF89a";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "gif");
-    }
-
-    #[test]
-    fn detect_webp() {
-        let bytes = b"RIFF\x00\x00\x00\x00WEBP";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "webp");
-    }
-
-    #[test]
-    fn detect_bmp() {
-        let bytes = b"BM\x00\x00";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "bmp");
-    }
-
-    #[test]
-    fn detect_unknown_short() {
-        let bytes = b"\x00\x01";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "unknown");
-    }
-
-    #[test]
-    fn detect_unknown_garbage() {
-        let bytes = b"this is not an image";
-        assert_eq!(ImageInfoTool::detect_format(bytes), "unknown");
+    fn detect_format_by_signature() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"\x89PNG\r\n\x1a\n", "png"),
+            (b"\xFF\xD8\xFF\xE0", "jpeg"),
+            (b"GIF89a", "gif"),
+            (b"RIFF\x00\x00\x00\x00WEBP", "webp"),
+            (b"BM\x00\x00", "bmp"),
+            (b"\x00\x01", "unknown"),
+            (b"this is not an image", "unknown"),
+        ];
+        for &(bytes, expected) in cases {
+            assert_eq!(ImageInfoTool::detect_format(bytes), expected, "{bytes:?}");
+        }
     }
 
     // ── Dimension extraction ────────────────────────────────────
@@ -618,8 +570,9 @@ mod tests {
     #[tokio::test]
     async fn execute_nonexistent_file() {
         let tool = ImageInfoTool::new(test_security());
+        let dir = TempDir::new().unwrap();
         let result = tool
-            .execute(json!({"path": "/tmp/nonexistent_image_xyz.png"}))
+            .execute(json!({"path": dir.path().join("missing.png")}))
             .await
             .unwrap();
         assert!(!result.success);

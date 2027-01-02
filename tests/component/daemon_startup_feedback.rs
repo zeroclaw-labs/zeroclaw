@@ -309,18 +309,8 @@ fn captured_daemon_stderr_names_where_log_events_are_recorded() {
 }
 
 #[test]
-fn daemon_guidance_does_not_advertise_unhandled_sigusr1() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let main_source = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
-    assert!(
-        !main_source.contains("SIGUSR1"),
-        "daemon guidance must not advertise the unsupported SIGUSR1 reload path"
-    );
-}
-
-#[test]
 fn daemon_feedback_follows_foreground_job_control_transitions() {
-    let (_foreground_config, foreground_obstruction, foreground_port, foreground_command) =
+    let (foreground_config, foreground_obstruction, foreground_port, foreground_command) =
         daemon_fixture();
     let (_background_config, background_obstruction, _background_port, background_command) =
         daemon_fixture();
@@ -329,20 +319,34 @@ fn daemon_feedback_follows_foreground_job_control_transitions() {
         r#"
 set timeout 15
 log_user 1
+set env(LC_ALL) C
 
-spawn -noecho /bin/sh -i
-expect -re {{[$#] $}}
-send -- "stty -echo\r"
-expect -re {{[$#] $}}
-send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT\r}}
-expect -re {{[$#] $}}
-send -- "set -m\r"
-expect -re {{[$#] $}}
+proc start_shell {{}} {{
+    global spawn_id
+    spawn -noecho /bin/sh -i
+    # Expect otherwise treats unmatched timeouts and EOF as success.
+    expect_after {{
+        timeout {{ puts stderr "timed out waiting for job control or daemon output"; exit 21 }}
+        eof {{ puts stderr "interactive shell closed unexpectedly"; exit 22 }}
+    }}
+    expect -re {{[$#] $}}
+    send -- "stty -echo\r"
+    expect -re {{[$#] $}}
+    # A braced Tcl word preserves backslashes. Send Enter separately.
+    send -- {{trap 'kill -KILL %1 2>/dev/null || :' EXIT HUP && set -m && echo JOB_CONTROL_READY}}
+    send -- "\r"
+    expect "JOB_CONTROL_READY"
+    expect -re {{[$#] $}}
+}}
+
+start_shell
 send -- "{foreground_command}\r"
 expect "daemon starting"
 send -- "\032"
-expect -re {{Stopped}}
-send -- "bg\r"
+# Shells describe a suspended job differently. Require bg to resume it.
+expect -re {{[$#] $}}
+send -- "bg && echo JOB_RESUMED\r"
+expect "JOB_RESUMED"
 expect -re {{[$#] $}}
 file delete -force {foreground_obstruction}
 send -- {{{foreground_probe}}}
@@ -369,17 +373,10 @@ expect -re {{[$#] $}}
 send -- "exit\r"
 expect eof
 
-set timeout 15
-spawn -noecho /bin/sh -i
-expect -re {{[$#] $}}
-send -- "stty -echo\r"
-expect -re {{[$#] $}}
-send -- {{trap 'for pid in $(jobs -p); do kill -TERM "$pid"; done; wait' EXIT\r}}
-expect -re {{[$#] $}}
-send -- "set -m\r"
-expect -re {{[$#] $}}
-send -- "{background_command} &\r"
-expect -re {{\[[0-9]+\] [0-9]+}}
+start_shell
+# Dash does not print Bash's job number and PID when starting a background job.
+send -- "{background_command} & echo JOB_PID=\$!\r"
+expect -re {{JOB_PID=[0-9]+}}
 send -- "fg\r"
 file delete -force {background_obstruction}
 expect "daemon ready"
@@ -393,15 +390,20 @@ expect eof
         background_obstruction = tcl_brace(&background_obstruction),
     );
 
-    let output = Command::new("expect")
+    // A descendant can keep a capture pipe open after Expect times out.
+    // Wait for Expect itself and read its transcript without waiting for EOF.
+    let transcript = foreground_config.path().join("job-control.log");
+    let log = std::fs::File::create(&transcript).unwrap();
+    let status = Command::new("expect")
         .args(["-c", &script])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
         .expect("expect must be installed for the PTY regression test");
     assert!(
-        output.status.success(),
-        "production-binary PTY transitions failed with {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        status.success(),
+        "production-binary PTY transitions failed with {status}\n{}",
+        String::from_utf8_lossy(&std::fs::read(transcript).unwrap()),
     );
 }

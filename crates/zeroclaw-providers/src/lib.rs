@@ -2788,18 +2788,12 @@ mod tests {
         }
     }
 
-    // Compile-time proof that both reqwest TLS-root features are enabled.
-    // `tls_built_in_webpki_certs` is gated on `rustls-tls-webpki-roots-no-provider`;
-    // `tls_built_in_native_certs` is gated on `rustls-tls-native-roots-no-provider`.
-    // If either feature were dropped, this test would fail to compile.
-    #[test]
-    fn provider_http_client_trusts_both_webpki_and_native_roots() {
-        let _client = reqwest::Client::builder()
+    // Both root sources must remain available in provider builds.
+    const _: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder = |builder| {
+        builder
             .tls_built_in_webpki_certs(true)
             .tls_built_in_native_certs(true)
-            .build()
-            .expect("client builder should succeed with both root sets enabled");
-    }
+    };
 
     #[test]
     fn resolve_provider_credential_returns_trimmed_override() {
@@ -3806,46 +3800,9 @@ model = "{MODEL}"
     // ── Primary model_providers ────────────────────────────────────
 
     #[test]
-    fn factory_openrouter() {
-        assert!(create_model_provider("openrouter", Some("provider-test-credential")).is_ok());
-        assert!(create_model_provider("openrouter", None).is_ok());
-    }
-
-    #[test]
-    fn factory_anthropic() {
-        assert!(create_model_provider("anthropic", Some("provider-test-credential")).is_ok());
-    }
-
-    #[test]
-    fn factory_openai() {
-        assert!(create_model_provider("openai", Some("provider-test-credential")).is_ok());
-    }
-
-    #[test]
     fn factory_openai_codex() {
         let options = ModelProviderRuntimeOptions::default();
         assert!(create_model_provider_with_options("openai-codex", None, &options).is_ok());
-    }
-
-    #[test]
-    fn factory_ollama() {
-        assert!(create_model_provider("ollama", None).is_ok());
-        // Ollama may use API key when a remote endpoint is configured.
-        assert!(create_model_provider("ollama", Some("dummy")).is_ok());
-        assert!(create_model_provider("ollama", Some("any-value-here")).is_ok());
-    }
-
-    #[test]
-    fn factory_gemini() {
-        assert!(create_model_provider("gemini", Some("test-key")).is_ok());
-        // Should also work without key (will try CLI auth)
-        assert!(create_model_provider("gemini", None).is_ok());
-    }
-
-    #[test]
-    fn factory_telnyx() {
-        assert!(create_model_provider("telnyx", Some("test-key")).is_ok());
-        assert!(create_model_provider("telnyx", None).is_ok());
     }
 
     // ── OpenAI-compatible model_providers ──────────────────────────
@@ -3882,26 +3839,11 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_vercel() {
-        assert!(create_model_provider("vercel", Some("key")).is_ok());
-    }
-
-    #[test]
     fn vercel_gateway_base_url_matches_public_gateway_endpoint() {
         assert_eq!(
             VERCEL_AI_GATEWAY_BASE_URL,
             "https://ai-gateway.vercel.sh/v1"
         );
-    }
-
-    #[test]
-    fn factory_cloudflare() {
-        assert!(create_model_provider("cloudflare", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_moonshot() {
-        assert!(create_model_provider("moonshot", Some("key")).is_ok());
     }
 
     #[test]
@@ -3967,61 +3909,10 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_synthetic() {
-        assert!(create_model_provider("synthetic", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_opencode() {
-        assert!(create_model_provider("opencode", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_opencode_go() {}
-
-    #[test]
-    fn factory_zai() {
-        assert!(create_model_provider("zai", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_glm() {
-        assert!(create_model_provider("glm", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_minimax() {
-        assert!(create_model_provider("minimax", Some("key")).is_ok());
-    }
-
-    #[test]
     fn factory_minimax_supports_native_tool_calling() {
         let minimax =
             create_model_provider("minimax", Some("key")).expect("model_provider should resolve");
         assert!(minimax.supports_native_tools());
-    }
-
-    #[test]
-    fn factory_bedrock() {
-        // Bedrock uses AWS env vars for credentials, not API key.
-        assert!(create_model_provider("bedrock", None).is_ok());
-        // Passing an api_key is harmless (ignored).
-        assert!(create_model_provider("bedrock", Some("ignored")).is_ok());
-    }
-
-    #[test]
-    fn factory_qianfan() {
-        assert!(create_model_provider("qianfan", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_doubao() {
-        assert!(create_model_provider("doubao", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_qwen() {
-        assert!(create_model_provider("qwen", Some("key")).is_ok());
     }
 
     #[test]
@@ -4044,18 +3935,6 @@ model = "{MODEL}"
                 "alias `{alias}` should report vision capability"
             );
         }
-    }
-
-    #[test]
-    fn factory_lmstudio() {
-        assert!(create_model_provider("lmstudio", Some("key")).is_ok());
-        assert!(create_model_provider("lmstudio", None).is_ok());
-    }
-
-    #[test]
-    fn factory_llamacpp() {
-        assert!(create_model_provider("llamacpp", Some("key")).is_ok());
-        assert!(create_model_provider("llamacpp", None).is_ok());
     }
 
     #[test]
@@ -4429,34 +4308,6 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_sglang() {
-        assert!(create_model_provider("sglang", None).is_ok());
-        assert!(create_model_provider("sglang", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_vllm() {
-        assert!(create_model_provider("vllm", None).is_ok());
-        assert!(create_model_provider("vllm", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_osaurus() {
-        // Osaurus works without an explicit key (defaults to "osaurus").
-        assert!(create_model_provider("osaurus", None).is_ok());
-        // Osaurus also works with an explicit key.
-        assert!(create_model_provider("osaurus", Some("custom-key")).is_ok());
-    }
-
-    #[test]
-    fn factory_osaurus_uses_default_key_when_none() {
-        // Verify that osaurus construction succeeds even without an API
-        // key — the impl provides a default placeholder.
-        let p = create_model_provider_with_url("osaurus", None, None);
-        assert!(p.is_ok());
-    }
-
-    #[test]
     fn factory_osaurus_custom_url() {
         // Verify that a custom api_url overrides the default localhost endpoint.
         let p = create_model_provider_with_url(
@@ -4465,40 +4316,6 @@ model = "{MODEL}"
             Some("http://192.168.1.100:1337/v1"),
         );
         assert!(p.is_ok());
-    }
-
-    #[test]
-    fn resolve_provider_credential_osaurus_env_deleted() {}
-
-    #[test]
-    fn resolve_provider_credential_doubao_volcengine_env_deleted() {}
-
-    #[test]
-    fn resolve_provider_credential_aihubmix_env_deleted() {}
-
-    #[test]
-    fn resolve_provider_credential_siliconflow_env_deleted() {}
-
-    #[test]
-    fn factory_aihubmix() {
-        assert!(create_model_provider("aihubmix", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_siliconflow() {
-        assert!(create_model_provider("siliconflow", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_atomic_chat() {
-        assert!(create_model_provider("atomic_chat", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_atomic_chat_allows_missing_key() {
-        // Local provider — empty key is acceptable; the runtime still
-        // attaches a placeholder Bearer header.
-        assert!(create_model_provider("atomic_chat", None).is_ok());
     }
 
     #[test]
@@ -4512,11 +4329,6 @@ model = "{MODEL}"
     }
 
     // ── Extended ecosystem ───────────────────────────────────
-
-    #[test]
-    fn factory_groq() {
-        assert!(create_model_provider("groq", Some("key")).is_ok());
-    }
 
     #[test]
     fn factory_groq_disables_native_tools_by_default() {
@@ -5132,55 +4944,10 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_mistral() {
-        assert!(create_model_provider("mistral", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_xai() {
-        assert!(create_model_provider("xai", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_deepseek() {
-        assert!(create_model_provider("deepseek", Some("key")).is_ok());
-    }
-
-    #[test]
     fn deepseek_provider_keeps_vision_disabled() {
         let model_provider = create_model_provider("deepseek", Some("key"))
             .expect("deepseek model_provider should build");
         assert!(!model_provider.supports_vision());
-    }
-
-    #[test]
-    fn factory_together() {
-        assert!(create_model_provider("together", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_fireworks() {
-        assert!(create_model_provider("fireworks", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_novita() {
-        assert!(create_model_provider("novita", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_perplexity() {
-        assert!(create_model_provider("perplexity", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_cohere() {
-        assert!(create_model_provider("cohere", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn factory_copilot() {
-        assert!(create_model_provider("copilot", Some("key")).is_ok());
     }
 
     #[test]
@@ -5212,54 +4979,12 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_kilocli() {
-        assert!(create_model_provider("kilocli", None).is_ok());
-    }
-
-    #[test]
-    fn factory_kilo() {
-        assert!(create_model_provider("kilo", Some("kilo-test-key")).is_ok());
-    }
-
-    #[test]
-    fn factory_nvidia() {
-        assert!(create_model_provider("nvidia", Some("nvapi-test")).is_ok());
-    }
-
-    #[test]
     fn factory_nvidia_supports_vision() {
         let provider = create_model_provider("nvidia", Some("nvapi-test")).unwrap();
         assert!(
             provider.supports_vision(),
             "nvidia provider must report supports_vision()=true for multimodal models"
         );
-    }
-
-    // ── AI inference routers ─────────────────────────────────
-
-    #[test]
-    fn factory_astrai() {
-        assert!(create_model_provider("astrai", Some("sk-astrai-test")).is_ok());
-    }
-
-    #[test]
-    fn factory_avian() {
-        assert!(create_model_provider("avian", Some("sk-avian-test")).is_ok());
-    }
-
-    #[test]
-    fn factory_deepmyst() {
-        assert!(create_model_provider("deepmyst", Some("key")).is_ok());
-    }
-
-    #[test]
-    fn resolve_provider_credential_deepmyst_env_deleted() {}
-
-    // ── OpenAI-compatible aggregators & inference hosts ──────
-
-    #[test]
-    fn factory_morph() {
-        assert!(create_model_provider("morph", Some("sk-morph-test")).is_ok());
     }
 
     #[test]
@@ -5270,30 +4995,10 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_upstage() {
-        assert!(create_model_provider("upstage", Some("up-test-key")).is_ok());
-    }
-
-    #[test]
-    fn factory_featherless() {
-        assert!(create_model_provider("featherless", Some("featherless-test")).is_ok());
-    }
-
-    #[test]
-    fn factory_arcee() {
-        assert!(create_model_provider("arcee", Some("arcee-test")).is_ok());
-    }
-
-    #[test]
     fn factory_lambda_ai() {
         assert!(create_model_provider("lambda_ai", Some("lambda-test")).is_ok());
         // Hyphenated form canonicalizes to the underscore slot.
         assert!(create_model_provider("lambda-ai", Some("lambda-test")).is_ok());
-    }
-
-    #[test]
-    fn factory_inception() {
-        assert!(create_model_provider("inception", Some("inception-test")).is_ok());
     }
 
     #[test]
@@ -5832,12 +5537,42 @@ model = "{MODEL}"
             "astrai",
             "avian",
             "ovh",
+            "aihubmix",
+            "arcee",
+            "atomic_chat",
+            "deepmyst",
+            "featherless",
+            "inception",
+            "kilo",
+            "morph",
+            "siliconflow",
+            "upstage",
         ];
         for name in canonical {
-            assert!(
-                create_model_provider(name, Some("test-key")).is_ok(),
-                "Canonical model model_provider '{name}' should create successfully"
-            );
+            create_model_provider(name, Some("test-key"))
+                .unwrap_or_else(|err| panic!("{name} should accept a key: {err}"));
+        }
+    }
+
+    #[test]
+    fn factory_accepts_missing_credentials() {
+        // Local endpoints and providers with deferred or alternative authentication.
+        for name in [
+            "atomic_chat",
+            "bedrock",
+            "gemini",
+            "kilocli",
+            "llamacpp",
+            "lmstudio",
+            "ollama",
+            "openrouter",
+            "osaurus",
+            "sglang",
+            "telnyx",
+            "vllm",
+        ] {
+            create_model_provider(name, None)
+                .unwrap_or_else(|err| panic!("{name} should construct without a key: {err}"));
         }
     }
 

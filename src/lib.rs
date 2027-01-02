@@ -65,8 +65,6 @@ pub mod routines;
 pub mod tools;
 #[cfg(feature = "agent-runtime")]
 pub mod trust;
-#[cfg(feature = "agent-runtime")]
-pub(crate) mod tunnel;
 
 #[cfg(feature = "plugins-wasm")]
 pub mod plugins;

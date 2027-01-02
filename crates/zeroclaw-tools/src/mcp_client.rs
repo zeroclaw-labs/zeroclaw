@@ -1745,12 +1745,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_prefix_format() {
-        let prefixed = format!("{}__{}", "filesystem", "read_file");
-        assert_eq!(prefixed, "filesystem__read_file");
-    }
-
-    #[test]
     fn split_prefix_separates_server_and_rest() {
         assert_eq!(
             McpRegistry::split_prefixed("srvA__file:///x"),
@@ -2035,17 +2029,6 @@ mod tests {
             .await
             .expect_err("should fail for unknown tool");
         assert!(err.to_string().contains("unknown MCP tool"), "got: {err}");
-    }
-
-    #[tokio::test]
-    async fn connect_all_empty_gives_zero_servers() {
-        let registry = McpRegistry::connect_all(&[])
-            .await
-            .expect("connect_all should succeed");
-        // Verify all three count methods agree on zero.
-        assert_eq!(registry.server_count(), 0);
-        assert_eq!(registry.tool_count(), 0);
-        assert!(registry.is_empty());
     }
 
     /// Transport that ignores the request and always returns one preset result.

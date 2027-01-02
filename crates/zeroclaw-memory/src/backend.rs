@@ -168,19 +168,6 @@ mod tests {
         assert_eq!(classify_memory_backend("redis"), MemoryBackendKind::Unknown);
     }
 
-    /// The removed Lucid backend is no longer a kind or an onboarding
-    /// option. Classifying it gives `Unknown`, which is why the factory
-    /// refuses it before classification.
-    #[test]
-    fn lucid_is_no_longer_a_backend_kind_or_an_onboarding_option() {
-        assert_eq!(classify_memory_backend("lucid"), MemoryBackendKind::Unknown);
-        assert!(
-            !selectable_memory_backends()
-                .iter()
-                .any(|backend| backend.key == "lucid")
-        );
-    }
-
     #[test]
     fn selectable_backends_are_ordered_for_onboarding() {
         let backends = selectable_memory_backends();

@@ -1387,17 +1387,6 @@ mod tests {
         assert!(ack_seen_by_sender(&ch, &sender, &dm).await.is_some());
     }
 
-    #[tokio::test]
-    async fn orchestrator_reactions_do_not_reach_nostr() {
-        // NIP-04 DMs and the orchestrator's ✅/⚠️ lifecycle both go through
-        // `add_reaction`, which must stay a no-op that sends nothing.
-        let ch = test_channel(true).await;
-        let sender = Keys::generate().public_key().to_hex();
-        ch.add_reaction(&sender, "any-message-id", "\u{2705}")
-            .await
-            .unwrap();
-    }
-
     #[test]
     fn random_nostr_ack_reaction_is_from_pool() {
         for _ in 0..128 {

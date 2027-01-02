@@ -1798,14 +1798,6 @@ mod tests {
     use wacore::store::traits::{LidPnMappingEntry, ProtocolStore, TcTokenEntry};
 
     #[cfg(feature = "whatsapp-web")]
-    #[test]
-    fn rusqlite_store_creates_database() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let store = RusqliteStore::new(tmp.path()).unwrap();
-        assert_eq!(store.device_id, 1);
-    }
-
-    #[cfg(feature = "whatsapp-web")]
     fn msg_secret(msg_id: &str, expires_at: i64, message_ts: i64) -> MsgSecretEntry {
         // 0.7 narrows these: the JID/id fields are `Arc<str>` and the secret is
         // a fixed `[u8; MESSAGE_SECRET_SIZE]` rather than a `Vec<u8>`.
@@ -1969,6 +1961,7 @@ mod tests {
         let path = tmp.path().join("session.db");
         let store = RusqliteStore::new(&path).unwrap();
 
+        assert_eq!(store.device_id, 1);
         // Initialized schema, no device row at all: no session, no login.
         assert!(!DeviceStoreTrait::exists(&store).await.unwrap());
         assert!(!persisted_device_exists(&path));

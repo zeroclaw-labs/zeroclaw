@@ -38086,7 +38086,7 @@ mod tests {
     /// never-completing probe must yield a `doctor/run` response whose
     /// serialized JSON carries `timed_out_phase`, preserves the earlier
     /// diagnostics, and appends the localized timeout warning exactly once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn doctor_run_timeout_serializes_partial_result() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);

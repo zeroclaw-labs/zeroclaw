@@ -3255,16 +3255,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "browser-native")]
-    #[test]
-    fn reset_session_is_idempotent_without_client() {
-        tokio_test::block_on(async {
-            let mut state = native_backend::NativeBrowserState::default();
-            state.reset_session().await;
-            state.reset_session().await;
-        });
-    }
-
     #[test]
     fn ensure_browser_env_sets_home_when_missing() {
         let mut cmd = Command::new("true");
@@ -3313,23 +3303,6 @@ mod tests {
     #[test]
     fn is_service_environment_false_in_normal_context() {
         assert!(!service_environment_from_markers(false, false, true));
-    }
-
-    #[test]
-    fn windows_command_name_selection() {
-        // Verify the cfg-based command name logic used in is_agent_browser_available
-        // and run_command selects the correct binary name per platform.
-        let cmd = if cfg!(target_os = "windows") {
-            "agent-browser.cmd"
-        } else {
-            "agent-browser"
-        };
-
-        if cfg!(target_os = "windows") {
-            assert_eq!(cmd, "agent-browser.cmd");
-        } else {
-            assert_eq!(cmd, "agent-browser");
-        }
     }
 
     // ── bounded subprocess wait tests ───────────────────────────

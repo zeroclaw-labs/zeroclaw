@@ -2726,23 +2726,14 @@ api_token = "Bearer from-secret"
     }
 
     #[test]
-    fn validate_rejects_localhost() {
-        let tool = test_tool(vec!["localhost"]);
-        let err = tool
-            .validate_url("https://localhost:8080")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("local/private"));
-    }
-
-    #[test]
-    fn validate_rejects_private_ipv4() {
-        let tool = test_tool(vec!["192.168.1.5"]);
-        let err = tool
-            .validate_url("https://192.168.1.5")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("local/private"));
+    fn explicit_domain_allowlist_alone_cannot_enable_private_hosts() {
+        for (host, url) in [
+            ("localhost", "https://localhost:8080"),
+            ("192.168.1.5", "https://192.168.1.5"),
+        ] {
+            let err = test_tool(vec![host]).validate_url(url).unwrap_err();
+            assert!(err.to_string().contains("local/private"), "{url}: {err}");
+        }
     }
 
     #[test]

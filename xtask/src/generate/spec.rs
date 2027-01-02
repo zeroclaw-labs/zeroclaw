@@ -1610,17 +1610,20 @@ mod tests {
     }
 
     #[test]
-    fn dist_broad_is_named_but_not_offered_in_installer_menus() {
-        assert_eq!(Selection::DistBroad.id(), "dist-broad");
+    fn hidden_build_selections_still_resolve_by_name() {
         assert!(matches!(
             Selection::from_id("dist-broad"),
             Some(Selection::DistBroad)
+        ));
+        assert!(matches!(
+            Selection::from_id("cli-only"),
+            Some(Selection::CliOnly)
         ));
         assert!(Selection::from_id("unknown-selection").is_none());
         assert!(
             Selection::menu()
                 .iter()
-                .all(|selection| selection.id() != Selection::DistBroad.id())
+                .all(|selection| !matches!(selection, Selection::DistBroad | Selection::CliOnly))
         );
     }
 
@@ -1649,29 +1652,11 @@ mod tests {
     }
 
     #[test]
-    fn cli_only_is_named_but_not_offered_in_installer_menus() {
-        assert_eq!(Selection::CliOnly.id(), "cli-only");
-        assert!(matches!(
-            Selection::from_id("cli-only"),
-            Some(Selection::CliOnly)
-        ));
-        assert!(
-            Selection::menu()
-                .iter()
-                .all(|selection| selection.id() != Selection::CliOnly.id())
-        );
-    }
-
-    #[test]
-    fn all_is_superset_of_dist() {
-        let dist = resolve(&root(), &Selection::Dist).unwrap();
-        let all = resolve(&root(), &Selection::All).unwrap();
-        // All includes optional features outside the standard distribution.
-        assert!(
-            all.cargo_flags.contains("hardware"),
-            "all is the kitchen sink"
-        );
-        assert!(dist.cargo_flags.len() < all.cargo_flags.len());
+    fn hardware_is_opt_in_for_distribution_builds() {
+        let dist = resolve_feature_list(&root(), &Selection::Dist).unwrap();
+        let all = resolve_feature_list(&root(), &Selection::All).unwrap();
+        assert!(!dist.iter().any(|feature| feature == "hardware"));
+        assert!(all.iter().any(|feature| feature == "hardware"));
     }
 
     #[test]

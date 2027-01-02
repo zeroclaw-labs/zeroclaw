@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test, { afterEach, beforeEach } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import React, { createElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { SopRunSummary } from "../lib/sops.ts";
@@ -52,8 +52,16 @@ const auth = await import("../lib/auth.ts");
 const { default: Runs } = await import("./Runs.tsx");
 const { MemoryRouter } = await import("react-router-dom");
 
-// Runs retries ordinary closes after 2 s; wait past that to prove no retry.
-const pastRetry = () => new Promise<void>((resolve) => setTimeout(resolve, 2300));
+// Runs retries ordinary closes after 2 s. Mock the page timers so retry and
+// no-retry assertions advance deterministically without real-time sleeps.
+const enableTimers = (context: TestContext): void => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+};
+const pastRetry = async (context: TestContext): Promise<void> => {
+  await act(async () => {
+    context.mock.timers.tick(2000);
+  });
+};
 const sockets = () => FakeWebSocket.instances.length;
 const last = () => {
   const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
@@ -109,25 +117,27 @@ afterEach(async () => {
   auth.setOidcSession(null);
 });
 
-test("session expiry (4401): no timed retry, one reconnect after re-auth", async () => {
+test("session expiry (4401): no timed retry, one reconnect after re-auth", async (context) => {
+  enableTimers(context);
   await mountRuns();
   const events = countEvents();
   await act(async () => last().serverClose(4401));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   assert.equal(events.sessionEnded, 1);
   await resume();
   assert.equal(sockets(), 2);
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   events.stop();
 });
 
-test("admin removed (4403): no timed retry, one reconnect once access is back", async () => {
+test("admin removed (4403): no timed retry, one reconnect once access is back", async (context) => {
+  enableTimers(context);
   await mountRuns();
   const events = countEvents();
   await act(async () => last().serverClose(4403));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   assert.equal(events.accessLost, 1);
   await resume();
@@ -135,21 +145,23 @@ test("admin removed (4403): no timed retry, one reconnect once access is back", 
   events.stop();
 });
 
-test("while a re-auth is pending, refused upgrades are not retried", async () => {
+test("while a re-auth is pending, refused upgrades are not retried", async (context) => {
+  enableTimers(context);
   await mountRuns();
   auth.markReauthPending(true);
   await act(async () => last().serverClose(1006));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 1);
   await resume();
   assert.equal(sockets(), 2);
 });
 
-test("a gateway reload (1001) reconnects on the timer", async () => {
+test("a gateway reload (1001) reconnects on the timer", async (context) => {
+  enableTimers(context);
   await mountRuns();
   const events = countEvents();
   await act(async () => last().serverClose(1001));
-  await pastRetry();
+  await pastRetry(context);
   assert.equal(sockets(), 2);
   assert.equal(events.sessionEnded + events.accessLost + events.reauth, 0);
   events.stop();

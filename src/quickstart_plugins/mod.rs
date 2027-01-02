@@ -2618,7 +2618,7 @@ mod tests {
     use zeroclaw_runtime::quickstart::QuickstartStep;
 
     use super::test_support::Publisher;
-    use crate::tests::tool_component_fixture;
+    use crate::tool_component_fixture;
 
     const FIXTURE_NAME: &str = "tool-fixture";
     const FIXTURE_VERSION: &str = "0.1.0";
@@ -2674,8 +2674,7 @@ hosts = ["api.example.com"]
     /// and all.
     fn archive_with(manifest: &str) -> Vec<u8> {
         use std::io::Write as _;
-        let wasm =
-            std::fs::read(tool_component_fixture::wasm()).expect("read the fixture component");
+        let wasm = tool_component_fixture::wasm();
         let mut bytes = std::io::Cursor::new(Vec::new());
         {
             let mut writer = zip::ZipWriter::new(&mut bytes);
@@ -2689,7 +2688,7 @@ hosts = ["api.example.com"]
             writer
                 .start_file("tool-fixture/tool-fixture.wasm", options)
                 .expect("zip component");
-            writer.write_all(&wasm).expect("zip component bytes");
+            writer.write_all(wasm).expect("zip component bytes");
             writer.finish().expect("finish zip");
         }
         bytes.into_inner()
@@ -4285,11 +4284,11 @@ permissions = ["http_client"]
     fn install_with_manifest(workspace: &Workspace, name: &str, manifest: &str) {
         let source = workspace.dir.path().join("source").join(name);
         std::fs::create_dir_all(&source).expect("package source directory");
-        std::fs::copy(
-            tool_component_fixture::wasm(),
+        std::fs::write(
             source.join("tool-fixture.wasm"),
+            tool_component_fixture::wasm(),
         )
-        .expect("copy the component");
+        .expect("write the component");
         std::fs::write(source.join("manifest.toml"), manifest).expect("write the manifest");
         let mut host =
             crate::plugin_host_with_configured_security(&workspace.config).expect("plugin host");

@@ -447,73 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_list_url_no_folder() {
-        let base = user_path("me");
-        let url = format!("{GRAPH_BASE}{base}/messages");
-        assert_eq!(url, "https://graph.microsoft.com/v1.0/me/messages");
-    }
-
-    #[test]
-    fn mail_list_url_with_folder() {
-        let base = user_path("me");
-        let folder = "inbox";
-        let url = format!(
-            "{GRAPH_BASE}{base}/mailFolders/{}/messages",
-            encode_path_segment(folder)
-        );
-        assert_eq!(
-            url,
-            "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages"
-        );
-    }
-
-    #[test]
-    fn calendar_view_url() {
-        let base = user_path("user@example.com");
-        let url = format!("{GRAPH_BASE}{base}/calendarView");
-        assert_eq!(
-            url,
-            "https://graph.microsoft.com/v1.0/users/user%40example.com/calendarView"
-        );
-    }
-
-    #[test]
-    fn teams_message_url() {
-        let url = format!(
-            "{GRAPH_BASE}/teams/{}/channels/{}/messages",
-            encode_path_segment("team-123"),
-            encode_path_segment("channel-456")
-        );
-        assert_eq!(
-            url,
-            "https://graph.microsoft.com/v1.0/teams/team-123/channels/channel-456/messages"
-        );
-    }
-
-    #[test]
-    fn onedrive_root_url() {
-        let base = user_path("me");
-        let url = format!("{GRAPH_BASE}{base}/drive/root/children");
-        assert_eq!(
-            url,
-            "https://graph.microsoft.com/v1.0/me/drive/root/children"
-        );
-    }
-
-    #[test]
-    fn onedrive_path_url() {
-        let base = user_path("me");
-        let encoded = urlencoding::encode("Documents/Reports");
-        let url = format!("{GRAPH_BASE}{base}/drive/root:/{encoded}:/children");
-        assert_eq!(
-            url,
-            "https://graph.microsoft.com/v1.0/me/drive/root:/Documents%2FReports:/children"
-        );
-    }
-
-    #[test]
-    fn sharepoint_search_url() {
-        let url = format!("{GRAPH_BASE}/search/query");
-        assert_eq!(url, "https://graph.microsoft.com/v1.0/search/query");
+    fn path_segment_keeps_slashes_and_query_delimiters_inside_the_id() {
+        assert_eq!(encode_path_segment("a/b?c#d"), "a%2Fb%3Fc%23d");
     }
 }

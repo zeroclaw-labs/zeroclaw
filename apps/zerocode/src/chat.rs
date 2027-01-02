@@ -21598,12 +21598,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_picker_overlay_default_is_closed() {
-        let s = state();
-        assert!(!s.model_picker.is_open());
-    }
-
     #[tokio::test]
     async fn model_picker_catalog_preserves_provider_alias_and_isolates_cache() {
         let (tx, mut requests) = mpsc::channel::<String>(16);
@@ -21651,7 +21645,8 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_overlay_open_states_report_open() {
+    fn model_picker_overlay_is_closed_until_a_picker_is_shown() {
+        assert!(!state().model_picker.is_open());
         let model =
             ModelPickerOverlay::Model(crate::widgets::PickerState::new(vec!["a".into()], None));
         assert!(model.is_open());

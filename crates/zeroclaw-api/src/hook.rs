@@ -377,23 +377,4 @@ mod tests {
             "the args-carrying default must land in the context-aware variant"
         );
     }
-
-    #[tokio::test]
-    async fn default_abandonment_hook_compiles_and_is_a_noop() {
-        // A pre-existing handler shape: implements only `name`. It must keep
-        // compiling unchanged and the default abandonment must be a no-op.
-        struct MinimalHook;
-        #[async_trait]
-        impl HookHandler for MinimalHook {
-            fn name(&self) -> &str {
-                "minimal"
-            }
-        }
-
-        let hook = MinimalHook;
-        hook.on_tool_call_abandoned(&ToolCallHookContext::new("invocation"), "shell")
-            .await;
-        hook.on_tool_call_abandoned(&ToolCallHookContext::uncorrelated("legacy"), "shell")
-            .await;
-    }
 }

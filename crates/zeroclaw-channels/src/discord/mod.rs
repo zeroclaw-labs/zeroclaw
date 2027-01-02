@@ -7048,13 +7048,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_decode_bot_id() {
-        // "MTIzNDU2" decodes to "123456"
-        let decoded = base64_decode("MTIzNDU2");
-        assert_eq!(decoded, Some("123456".to_string()));
-    }
-
-    #[test]
     fn bot_user_id_extraction() {
         // Token format: base64(user_id).timestamp.hmac
         let token = "MTIzNDU2.fake.hmac";
@@ -7201,12 +7194,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_decode_empty_string() {
-        let decoded = base64_decode("");
-        assert_eq!(decoded, Some(String::new()));
-    }
-
-    #[test]
     fn fatal_gateway_close_codes_match_expected_discord_auth_and_intent_errors() {
         for code in [4004_u16, 4010, 4011, 4012, 4013, 4014] {
             assert!(
@@ -7320,14 +7307,20 @@ mod tests {
 
     #[test]
     fn admit_discord_message_requires_mention_when_enabled() {
-        let cleaned = admit_discord_message("hello there", false, true, "12345");
-        assert!(cleaned.is_none());
+        let content = "hello without mention";
+        assert!(admit_discord_message(content, false, true, "12345").is_none());
+        assert_eq!(
+            admit_discord_message(content, false, false, "12345").as_deref(),
+            Some(content)
+        );
     }
 
     #[test]
     fn admit_discord_message_preserves_mention_in_body() {
-        let cleaned = admit_discord_message("  <@!12345> run status  ", false, true, "12345");
-        assert_eq!(cleaned.as_deref(), Some("<@!12345> run status"));
+        for body in ["<@12345> run status", "<@!12345> run status"] {
+            let cleaned = admit_discord_message(&format!("  {body}  "), false, true, "12345");
+            assert_eq!(cleaned.as_deref(), Some(body));
+        }
     }
 
     #[test]
@@ -7370,42 +7363,6 @@ mod tests {
         // regardless of mention_only setting.
         assert!(admit_discord_message("", false, false, "12345").is_none());
         assert!(admit_discord_message("", false, true, "12345").is_none());
-    }
-
-    // mention_only DM-bypass tests
-
-    #[test]
-    fn mention_only_dm_bypasses_mention_gate() {
-        // DMs (no guild_id) must pass through even when mention_only is true
-        // and the message contains no @mention. Mirrors the listen call-site logic.
-        let mention_only = true;
-        let is_dm = true;
-        let effective = mention_only && !is_dm;
-        let cleaned = admit_discord_message("hello without mention", false, effective, "12345");
-        assert_eq!(cleaned.as_deref(), Some("hello without mention"));
-    }
-
-    #[test]
-    fn mention_only_guild_message_without_mention_is_rejected() {
-        // Guild messages (has guild_id, so is_dm = false) must still be rejected
-        // when mention_only is true and the message contains no @mention.
-        let mention_only = true;
-        let is_dm = false;
-        let effective = mention_only && !is_dm;
-        let cleaned = admit_discord_message("hello without mention", false, effective, "12345");
-        assert!(cleaned.is_none());
-    }
-
-    #[test]
-    fn mention_only_guild_message_with_mention_passes_through() {
-        // Guild messages that carry a @mention pass through the gate with
-        // the mention text preserved so downstream consumers (and the agent
-        // it routes to) can see who was addressed.
-        let mention_only = true;
-        let is_dm = false;
-        let effective = mention_only && !is_dm;
-        let cleaned = admit_discord_message("<@12345> run status", false, effective, "12345");
-        assert_eq!(cleaned.as_deref(), Some("<@12345> run status"));
     }
 
     // Message splitting tests
@@ -7561,22 +7518,6 @@ mod tests {
         assert_eq!(reconstructed, msg);
     }
 
-    #[test]
-    fn typing_handles_start_empty() {
-        let listen_to_bots = false;
-        let mention_only = false;
-        let ch = DiscordChannel::new(
-            "fake".into(),
-            vec![],
-            "discord_test_alias",
-            Arc::new(Vec::new),
-            listen_to_bots,
-            mention_only,
-        );
-        let guard = ch.typing_handles.lock();
-        assert!(guard.is_empty());
-    }
-
     #[tokio::test]
     async fn start_typing_sets_handle() {
         let listen_to_bots = false;
@@ -7589,6 +7530,7 @@ mod tests {
             listen_to_bots,
             mention_only,
         );
+        assert!(ch.typing_handles.lock().is_empty());
         let _ = ch.start_typing("123456").await;
         let guard = ch.typing_handles.lock();
         assert!(guard.contains_key("123456"));
@@ -7767,57 +7709,6 @@ mod tests {
     #[test]
     fn encode_emoji_trims_before_encoding_unicode() {
         assert_eq!(encode_emoji_for_discord(" 👀 "), "%F0%9F%91%80");
-    }
-
-    // ── Message ID edge cases ─────────────────────────────────────
-
-    #[test]
-    fn discord_message_id_format_includes_discord_prefix() {
-        // Verify that message IDs follow the format: discord_{message_id}
-        let message_id = "123456789012345678";
-        let expected_id = format!("discord_{message_id}");
-        assert_eq!(expected_id, "discord_123456789012345678");
-    }
-
-    #[test]
-    fn discord_message_id_is_deterministic() {
-        // Same message_id = same ID (prevents duplicates after restart)
-        let message_id = "123456789012345678";
-        let id1 = format!("discord_{message_id}");
-        let id2 = format!("discord_{message_id}");
-        assert_eq!(id1, id2);
-    }
-
-    #[test]
-    fn discord_message_id_different_message_different_id() {
-        // Different message IDs produce different IDs
-        let id1 = "discord_123456789012345678".to_string();
-        let id2 = "discord_987654321098765432".to_string();
-        assert_ne!(id1, id2);
-    }
-
-    #[test]
-    fn discord_message_id_uses_snowflake_id() {
-        // Discord snowflake IDs are numeric strings
-        let message_id = "123456789012345678"; // Typical snowflake format
-        let id = format!("discord_{message_id}");
-        assert!(id.starts_with("discord_"));
-        // Snowflake IDs are numeric
-        assert!(message_id.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    #[test]
-    fn discord_message_id_fallback_to_uuid_on_empty() {
-        // Edge case: empty message_id falls back to UUID
-        let message_id = "";
-        let id = if message_id.is_empty() {
-            format!("discord_{}", uuid::Uuid::new_v4())
-        } else {
-            format!("discord_{message_id}")
-        };
-        assert!(id.starts_with("discord_"));
-        // Should have UUID dashes
-        assert!(id.contains('-'));
     }
 
     // ─────────────────────────────────────────────────────────────────────

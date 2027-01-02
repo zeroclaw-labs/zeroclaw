@@ -718,58 +718,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_name_is_microsoft365() {
-        // Verify the schema is valid JSON with the expected structure.
-        let schema_str = r#"{"type":"object","required":["action"]}"#;
-        let _: serde_json::Value = serde_json::from_str(schema_str).unwrap();
-    }
-
-    #[test]
-    fn parameters_schema_has_action_enum() {
-        let schema = json!({
-            "type": "object",
-            "required": ["action"],
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "mail_list",
-                        "mail_send",
-                        "teams_message_list",
-                        "teams_message_send",
-                        "calendar_events_list",
-                        "calendar_event_create",
-                        "calendar_event_delete",
-                        "onedrive_list",
-                        "onedrive_download",
-                        "sharepoint_search"
-                    ]
-                }
-            }
-        });
-
-        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 10);
-        assert!(actions.contains(&json!("mail_list")));
-        assert!(actions.contains(&json!("sharepoint_search")));
-    }
-
-    #[test]
-    fn action_dispatch_table_is_exhaustive() {
-        let valid_actions = [
-            "mail_list",
-            "mail_send",
-            "teams_message_list",
-            "teams_message_send",
-            "calendar_events_list",
-            "calendar_event_create",
-            "calendar_event_delete",
-            "onedrive_list",
-            "onedrive_download",
-            "sharepoint_search",
-        ];
-        assert_eq!(valid_actions.len(), 10);
-        assert!(!valid_actions.contains(&"invalid_action"));
+    fn microsoft365_schema_advertises_supported_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = calendar_test_tool(dir.path());
+        assert_eq!(tool.name(), "microsoft365");
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["required"], json!(["action"]));
+        let mut actions: Vec<_> = schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        actions.sort_unstable();
+        assert_eq!(
+            actions,
+            [
+                "calendar_event_create",
+                "calendar_event_delete",
+                "calendar_events_list",
+                "mail_list",
+                "mail_send",
+                "onedrive_download",
+                "onedrive_list",
+                "sharepoint_search",
+                "teams_message_list",
+                "teams_message_send",
+            ]
+        );
     }
 
     fn calendar_test_tool(dir: &std::path::Path) -> Microsoft365Tool {

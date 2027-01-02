@@ -791,27 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn tui_entry_env_survives_clone() {
-        // TuiEntry derives Clone — env must be included
-        let mut env = HashMap::new();
-        env.insert("CLONED_VAR".to_string(), "cloned_value".to_string());
-
-        let entry = TuiEntry {
-            tui_id: "tui_cafebabe".to_string(),
-            connected_at: Utc::now(),
-            peer_label: "test".to_string(),
-            transport: "unix".to_string(),
-            remote: false,
-            env,
-        };
-        let cloned = entry.clone();
-        assert_eq!(
-            cloned.env.get("CLONED_VAR").map(|s| s.as_str()),
-            Some("cloned_value")
-        );
-    }
-
-    #[test]
     fn env_for_registration_returns_env_for_connected_tui() {
         let registry = TuiRegistry::new_unsigned();
         let mut env = HashMap::new();

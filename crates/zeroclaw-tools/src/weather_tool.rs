@@ -455,34 +455,13 @@ mod tests {
     // ── Metadata ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn name_is_weather() {
-        assert_eq!(make_tool().name(), "weather");
-    }
-
-    #[test]
-    fn description_is_non_empty() {
-        assert!(!make_tool().description().is_empty());
-    }
-
-    #[test]
-    fn parameters_schema_is_valid_object() {
-        let schema = make_tool().parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"].is_object());
-    }
-
-    #[test]
-    fn schema_requires_location() {
-        let schema = make_tool().parameters_schema();
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.contains(&Value::String("location".into())));
-    }
-
-    #[test]
-    fn schema_location_property_exists() {
-        let schema = make_tool().parameters_schema();
-        assert!(schema["properties"]["location"].is_object());
-        assert_eq!(schema["properties"]["location"]["type"], "string");
+    fn weather_spec_requires_a_location() {
+        let spec = make_tool().spec();
+        assert_eq!(spec.name, "weather");
+        assert!(!spec.description.is_empty());
+        assert_eq!(spec.parameters["type"], "object");
+        assert_eq!(spec.parameters["required"], json!(["location"]));
+        assert_eq!(spec.parameters["properties"]["location"]["type"], "string");
     }
 
     #[test]
@@ -506,57 +485,24 @@ mod tests {
     // ── URL building ──────────────────────────────────────────────────────────
 
     #[test]
-    fn build_url_city_name() {
-        let url = WeatherTool::build_url("London");
-        assert_eq!(url, "https://wttr.in/London?format=j1");
-    }
-
-    #[test]
-    fn build_url_encodes_spaces() {
-        let url = WeatherTool::build_url("New York");
-        assert_eq!(url, "https://wttr.in/New+York?format=j1");
-    }
-
-    #[test]
-    fn build_url_trims_whitespace() {
-        let url = WeatherTool::build_url("  Paris  ");
-        assert_eq!(url, "https://wttr.in/Paris?format=j1");
-    }
-
-    #[test]
-    fn build_url_gps_coordinates() {
-        let url = WeatherTool::build_url("51.5,-0.1");
-        assert_eq!(url, "https://wttr.in/51.5,-0.1?format=j1");
-    }
-
-    #[test]
-    fn build_url_airport_code() {
-        let url = WeatherTool::build_url("LAX");
-        assert_eq!(url, "https://wttr.in/LAX?format=j1");
-    }
-
-    #[test]
-    fn build_url_zip_code() {
-        let url = WeatherTool::build_url("74015");
-        assert_eq!(url, "https://wttr.in/74015?format=j1");
-    }
-
-    #[test]
-    fn build_url_encodes_ampersand_in_location() {
-        let url = WeatherTool::build_url("A&B");
-        assert_eq!(url, "https://wttr.in/A%26B?format=j1");
-    }
-
-    #[test]
-    fn build_url_encodes_query_chars_in_location() {
-        let url = WeatherTool::build_url("Paris?format=3");
-        assert_eq!(url, "https://wttr.in/Paris%3Fformat%3D3?format=j1");
-    }
-
-    #[test]
-    fn build_url_encodes_non_ascii_location() {
-        let url = WeatherTool::build_url("北京");
-        assert_eq!(url, "https://wttr.in/%E5%8C%97%E4%BA%AC?format=j1");
+    fn build_url_encodes_locations_without_changing_the_query() {
+        for (location, path) in [
+            ("London", "London"),
+            ("New York", "New+York"),
+            ("  Paris  ", "Paris"),
+            ("51.5,-0.1", "51.5,-0.1"),
+            ("LAX", "LAX"),
+            ("74015", "74015"),
+            ("A&B", "A%26B"),
+            ("Paris?format=3", "Paris%3Fformat%3D3"),
+            ("北京", "%E5%8C%97%E4%BA%AC"),
+        ] {
+            assert_eq!(
+                WeatherTool::build_url(location),
+                format!("https://wttr.in/{path}?format=j1"),
+                "location {location:?}"
+            );
+        }
     }
 
     // ── execute: parameter validation ─────────────────────────────────────────
@@ -890,29 +836,5 @@ mod tests {
         let out = WeatherTool::format_output(&data, true, 0);
         assert!(out.contains("Tulsa"));
         assert!(out.contains("United States"));
-    }
-
-    // ── days clamping ─────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn execute_clamps_days_above_3() {
-        // We can't hit the network in unit tests, but we can verify that
-        // the days argument is clamped before it reaches fetch by inspecting
-        // format_output: supply a mock response and call format_output directly.
-        let data = make_response();
-        // 99 clamped to 3 → should only emit up to 2 days (our mock has 2)
-        let out = WeatherTool::format_output(&data, true, 3u8);
-        assert!(out.contains("Forecast"));
-    }
-
-    // ── spec ──────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn spec_reflects_tool_metadata() {
-        let tool = make_tool();
-        let spec = tool.spec();
-        assert_eq!(spec.name, "weather");
-        assert_eq!(spec.description, tool.description());
-        assert!(spec.parameters.is_object());
     }
 }

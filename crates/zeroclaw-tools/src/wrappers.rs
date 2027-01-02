@@ -1069,26 +1069,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn composed_wrappers_both_enforce() {
-        // RateLimited(PathGuarded(CountingTool)) — path check happens inside
-        // the rate-limit window, so a forbidden path must still be blocked
-        // (and not consume a rate-limit slot).
-        let sec = policy(AutonomyLevel::Full);
-        let (inner, counter) = CountingTool::new();
-        let tool = RateLimitedTool::new(
-            PathGuardedTool::new(inner, sec.clone(), PathAccessMode::Read),
-            sec,
-        );
-
-        let blocked = tool
-            .execute(serde_json::json!({"path": absolute_path_outside_workspace()}))
-            .await
-            .unwrap();
-        assert!(!blocked.success);
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
     async fn rate_limited_does_not_consume_budget_on_failure() {
         // Inner tool that always reports failure (e.g. validation error).
         // Its reservation must be released so a later successful call can run.

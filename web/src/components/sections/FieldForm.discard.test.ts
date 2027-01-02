@@ -398,26 +398,6 @@ test("Discard all after a persisted toggle then an edit keeps the toggle", async
   });
 });
 
-test("unsaved edits stay until Discard all", async () => {
-  await withForm(async ({ patches, button, editField, fieldValue }) => {
-    await editField("browser.session_name", "keep-until-save");
-    assert.equal(fieldValue("browser.session_name"), "keep-until-save");
-    await act(async () => {
-      button("Save").click();
-      await flushEffects();
-    });
-    assert.deepEqual(patches, [
-      [
-        {
-          op: "replace",
-          path: "browser.session_name",
-          value: "keep-until-save",
-        },
-      ],
-    ]);
-  });
-});
-
 test("Discard all after Save all restores the saved values, not the earlier ones", async () => {
   await withForm(async ({ container, patches, button, editField, fieldValue }) => {
     await editField("browser.session_name", "saved-by-save-all");

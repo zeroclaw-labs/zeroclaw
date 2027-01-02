@@ -183,22 +183,23 @@ async function runIframeInChromium(
   const { spawn } = await import("node:child_process");
   const child = spawn(chromiumBin, args, { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   child.stderr.on("data", (chunk) => {
     stderr += String(chunk);
   });
 
   try {
-    const observed = await Promise.race([
+    return await Promise.race([
       resultPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
           () => reject(new Error(`Chromium did not report Canvas iframe result within 20s. stderr=${stderr}`)),
           20000,
-        ),
-      ),
+        );
+      }),
     ]);
-    return observed;
   } finally {
+    clearTimeout(timeout);
     child.kill("SIGKILL");
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

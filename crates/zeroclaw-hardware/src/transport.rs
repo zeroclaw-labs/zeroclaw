@@ -29,10 +29,4 @@ mod tests {
         assert_eq!(TransportKind::Swd.to_string(), "swd");
         assert_eq!(TransportKind::Native.to_string(), "native");
     }
-
-    #[test]
-    fn transport_kind_equality() {
-        assert_eq!(TransportKind::Serial, TransportKind::Serial);
-        assert_ne!(TransportKind::Serial, TransportKind::Swd);
-    }
 }

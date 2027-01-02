@@ -148,30 +148,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_creation_no_token() {
-        let client = GatewayClient::new("http://127.0.0.1:42617", None);
-        assert_eq!(client.base_url, "http://127.0.0.1:42617");
-        assert!(client.token.is_none());
+    fn custom_gateway_without_token_omits_authorization() {
+        let client = GatewayClient::new("https://zeroclaw.example.com:9999", None);
+        assert_eq!(client.base_url, "https://zeroclaw.example.com:9999");
         assert!(client.auth_header().is_none());
     }
 
     #[test]
-    fn client_creation_with_token() {
-        let client = GatewayClient::new("http://localhost:8080", Some("test-token"));
-        assert_eq!(client.base_url, "http://localhost:8080");
-        assert_eq!(client.token.as_deref(), Some("test-token"));
-        assert_eq!(client.auth_header().unwrap(), "Bearer test-token");
-    }
-
-    #[test]
-    fn client_custom_url() {
-        let client = GatewayClient::new("https://zeroclaw.example.com:9999", None);
-        assert_eq!(client.base_url, "https://zeroclaw.example.com:9999");
-    }
-
-    #[test]
     fn auth_header_format() {
-        let client = GatewayClient::new("http://localhost", Some("zc_abc123"));
+        let client = GatewayClient::new("http://localhost:8080", Some("zc_abc123"));
+        assert_eq!(client.base_url, "http://localhost:8080");
         assert_eq!(client.auth_header().unwrap(), "Bearer zc_abc123");
     }
 

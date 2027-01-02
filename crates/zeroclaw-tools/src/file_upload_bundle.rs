@@ -570,24 +570,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_and_description() {
-        let tmp = TempDir::new().unwrap();
-        let tool = FileUploadBundleTool::new(
-            test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
-            cfg(Some("https://example.com/upload_bundle".into())),
-        );
-        assert_eq!(tool.name(), "file_upload_bundle");
-        assert!(!tool.description().is_empty());
-    }
-
-    #[test]
     fn schema_requires_file_paths_array() {
         let tmp = TempDir::new().unwrap();
         let tool = FileUploadBundleTool::new(
             test_security(tmp.path().to_path_buf(), AutonomyLevel::Full),
             cfg(Some("https://example.com/upload_bundle".into())),
         );
-        let schema = tool.parameters_schema();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "file_upload_bundle");
+        assert!(!spec.description.is_empty());
+        let schema = spec.parameters;
         assert_eq!(schema["type"], "object");
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&serde_json::Value::String("file_paths".into())));
@@ -1017,17 +1009,9 @@ mod tests {
     // ── truncate_utf8 ───────────────────────────────────────────
 
     #[test]
-    fn truncate_utf8_within_limit() {
-        assert_eq!(truncate_utf8("hello", 10), "hello");
-    }
-
-    #[test]
-    fn truncate_utf8_exact_boundary() {
-        assert_eq!(truncate_utf8("hello", 5), "hello");
-    }
-
-    #[test]
     fn truncate_utf8_ascii() {
+        assert_eq!(truncate_utf8("hello", 10), "hello");
+        assert_eq!(truncate_utf8("hello", 5), "hello");
         assert_eq!(truncate_utf8("hello world", 5), "hello");
     }
 

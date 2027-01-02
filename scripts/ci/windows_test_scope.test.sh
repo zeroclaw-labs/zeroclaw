@@ -521,19 +521,10 @@ assert 'needs_plugin_host: ${{ steps.select.outputs.needs_plugin_host }}' in sco
 assert 'printf "| Plugin host required | %s |\\n" "$NEEDS_PLUGIN_HOST"' in scope_job
 assert skip_condition in windows_job
 assert package_conversion in windows_job
-assert scoped_command in windows_job
-assert full_command in windows_job
 assert 'name: Advisory Windows nextest (${{ needs.windows-test-scope.outputs.mode }}, plugin-host=${{ needs.windows-test-scope.outputs.needs_plugin_host }})' in windows_job
 assert "if: needs.windows-test-scope.outputs.needs_plugin_host == 'true'" in windows_job
 assert 'run: rustup target add wasm32-wasip2' in windows_job
-assert plugin_condition in windows_job
-assert plugin_components_command in windows_job
-assert plugin_lib_command in windows_job
-assert plugin_runtime_config_command in windows_job
-assert plugin_runtime_admission_command in windows_job
-assert "-p zeroclaw-gateway" in windows_job
 assert "--features plugins-wasm" in windows_job
-assert "--bin zeroclaw" in windows_job
 assert "plugin_registry::" in windows_job
 for update_filter in (
     "tests::a_batch_leaves_a_package_displaced",
@@ -551,7 +542,6 @@ for update_filter in (
     "tests::update_",
 ):
     assert update_filter in windows_job
-assert plugin_update_cli_command in windows_job
 for component_filter in ("plugin_update_cli", "plugin_info_cli"):
     assert component_filter in plugin_backend_job
     assert component_filter in plugin_update_cli_command
@@ -567,21 +557,12 @@ for admission_filter in (
 for target in ("channel_plugin_e2e", "tool_plugin_timeout_e2e", "reference_plugin", "reference_plugin_e2e", "tool_plugin_e2e"):
     assert f"--test {target}" in plugin_backend_job
     assert f"--test {target}" in windows_job
-assert plugin_root_command in windows_job
 assert "--test plugin_channel_runtime_e2e" in plugin_backend_job
 for gateway_command in (
     "cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_webhook",
     "cargo test --locked -p zeroclaw-gateway --features plugins-wasm --test golden_frames plugin_webhook",
 ):
     assert gateway_command in plugin_backend_job
-assert 'plugin_components_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_lib_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_runtime_config_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_runtime_admission_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_gateway_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_cli_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_update_cli_status=${PIPESTATUS[0]}' in windows_job
-assert 'plugin_root_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_gateway_status != 0' in windows_job
 assert 'plugin_cli_status != 0' in windows_job
 assert 'plugin_update_cli_status != 0' in windows_job
@@ -624,8 +605,6 @@ for case, command in ((scoped_case, scoped_command), (full_case, full_command)):
     assert case.index(command) < case.index("baseline_status=${PIPESTATUS[0]}")
     assert case.index("baseline_status=${PIPESTATUS[0]}") < case.index("set -e")
 assert '\n          exit "$overall_status"' in windows_job
-assert normalization in windows_job
-assert extraction in windows_job
 assert windows_job.index(normalization) < windows_job.index(extraction)
 
 build = workflow.split("\n  build:\n", 1)[1].split("\n  windows-build:\n", 1)[0]

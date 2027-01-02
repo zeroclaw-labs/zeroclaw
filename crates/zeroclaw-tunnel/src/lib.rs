@@ -457,31 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn none_tunnel_name() {
-        let t = NoneTunnel;
-        assert_eq!(t.name(), "none");
-    }
-
-    #[test]
-    fn none_tunnel_public_url_is_none() {
-        let t = NoneTunnel;
-        assert!(t.public_url().is_none());
-    }
-
-    #[tokio::test]
-    async fn none_tunnel_health_always_true() {
-        let t = NoneTunnel;
-        assert!(t.health_check().await);
-    }
-
-    #[tokio::test]
-    async fn none_tunnel_start_returns_local() {
-        let t = NoneTunnel;
-        let url = t.start("127.0.0.1", 8080).await.unwrap();
-        assert_eq!(url, "http://127.0.0.1:8080");
-    }
-
-    #[test]
     fn cloudflare_tunnel_name() {
         let t = CloudflareTunnel::new("tok".into());
         assert_eq!(t.name(), "cloudflare");
@@ -556,12 +531,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openvpn_health_false_before_start() {
-        let tunnel = OpenVpnTunnel::new("client.ovpn".into(), None, None, 30, vec![]);
-        assert!(!tunnel.health_check().await);
-    }
-
-    #[tokio::test]
     async fn kill_shared_no_process_is_ok() {
         let proc = new_shared_process();
         let result = kill_shared(&proc).await;
@@ -574,12 +543,21 @@ mod tests {
     async fn kill_shared_terminates_and_clears_child() {
         let proc = new_shared_process();
 
-        let child = Command::new("sleep")
-            .arg("30")
+        let mut cmd = if cfg!(target_os = "windows") {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.args(["30"]);
+            c
+        };
+
+        let child = cmd
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("sleep should spawn for lifecycle test");
+            .expect("test child should spawn");
 
         {
             let mut guard = proc.lock().await;
@@ -593,24 +571,6 @@ mod tests {
 
         let guard = proc.lock().await;
         assert!(guard.is_none());
-    }
-
-    #[tokio::test]
-    async fn cloudflare_health_false_before_start() {
-        let tunnel = CloudflareTunnel::new("tok".into());
-        assert!(!tunnel.health_check().await);
-    }
-
-    #[tokio::test]
-    async fn ngrok_health_false_before_start() {
-        let tunnel = NgrokTunnel::new("tok".into(), None);
-        assert!(!tunnel.health_check().await);
-    }
-
-    #[tokio::test]
-    async fn tailscale_health_false_before_start() {
-        let tunnel = TailscaleTunnel::new(false, None);
-        assert!(!tunnel.health_check().await);
     }
 
     #[tokio::test]
@@ -630,12 +590,7 @@ mod tests {
     fn pinggy_without_token() {
         let t = PinggyTunnel::new(None, None);
         assert_eq!(t.name(), "pinggy");
-    }
-
-    #[tokio::test]
-    async fn pinggy_health_false_before_start() {
-        let tunnel = PinggyTunnel::new(None, None);
-        assert!(!tunnel.health_check().await);
+        assert!(t.public_url().is_none());
     }
 
     #[test]

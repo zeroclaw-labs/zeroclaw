@@ -1311,33 +1311,12 @@ mod tests {
         Arc::new(SecurityPolicy::default())
     }
 
-    // ── Constructor ───────────────────────────────────────────
-
-    #[test]
-    fn composio_tool_has_correct_name() {
-        let tool = ComposioTool::new("test-key", None, test_security());
-        assert_eq!(tool.name(), "composio");
-    }
-
-    #[test]
-    fn composio_tool_has_description() {
-        let _tool = ComposioTool::new("test-key", None, test_security());
-        assert!(
-            !ComposioTool::new("test-key", None, test_security())
-                .description()
-                .is_empty()
-        );
-        assert!(
-            ComposioTool::new("test-key", None, test_security())
-                .description()
-                .contains("1000+")
-        );
-    }
-
     #[test]
     fn composio_tool_schema_has_required_fields() {
-        let tool = ComposioTool::new("test-key", None, test_security());
-        let schema = tool.parameters_schema();
+        let spec = ComposioTool::new("test-key", None, test_security()).spec();
+        assert_eq!(spec.name, "composio");
+        assert!(spec.description.contains("connected_accounts"));
+        let schema = spec.parameters;
         assert!(schema["properties"]["action"].is_object());
         assert!(schema["properties"]["action_name"].is_object());
         assert!(schema["properties"]["tool_slug"].is_object());
@@ -1354,14 +1333,7 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect::<Vec<_>>();
         assert!(enum_values.contains(&"list_accounts"));
-    }
-
-    #[test]
-    fn composio_tool_spec_roundtrip() {
-        let tool = ComposioTool::new("test-key", None, test_security());
-        let spec = tool.spec();
-        assert_eq!(spec.name, "composio");
-        assert!(spec.parameters.is_object());
+        assert!(enum_values.contains(&"connected_accounts"));
     }
 
     // ── Execute validation ────────────────────────────────────
@@ -1475,6 +1447,7 @@ mod tests {
         let action: ComposioAction = serde_json::from_str(json_str).unwrap();
         assert_eq!(action.name, "GMAIL_FETCH_EMAILS");
         assert_eq!(action.app_name.as_deref(), Some("gmail"));
+        assert_eq!(action.description.as_deref(), Some("Fetch emails"));
         assert!(action.enabled);
     }
 
@@ -1617,14 +1590,19 @@ mod tests {
     }
 
     #[test]
-    fn connected_account_is_usable_for_initializing_active_and_initiated() {
-        for status in ["INITIALIZING", "ACTIVE", "INITIATED"] {
+    fn connected_account_usability_by_status() {
+        for (status, usable) in [
+            ("INITIALIZING", true),
+            ("ACTIVE", true),
+            ("INITIATED", true),
+            ("DISCONNECTED", false),
+        ] {
             let account = ComposioConnectedAccount {
                 id: "ca_1".to_string(),
                 status: status.to_string(),
                 toolkit: None,
             };
-            assert!(account.is_usable(), "status {status} should be usable");
+            assert_eq!(account.is_usable(), usable, "status {status}");
         }
     }
 
@@ -1713,58 +1691,6 @@ mod tests {
     }
 
     #[test]
-    fn composio_action_with_special_characters() {
-        let json_str = r#"{"name": "GMAIL_SEND_EMAIL_WITH_ATTACHMENT", "appName": "gmail", "description": "Send email with attachment & special chars: <>'\"\"", "enabled": true}"#;
-        let action: ComposioAction = serde_json::from_str(json_str).unwrap();
-        assert_eq!(action.name, "GMAIL_SEND_EMAIL_WITH_ATTACHMENT");
-        assert!(action.description.as_ref().unwrap().contains('&'));
-        assert!(action.description.as_ref().unwrap().contains('<'));
-    }
-
-    #[test]
-    fn composio_action_with_unicode() {
-        let json_str = r#"{"name": "SLACK_SEND_MESSAGE", "appName": "slack", "description": "Send message with emoji 🎉 and unicode Ω", "enabled": true}"#;
-        let action: ComposioAction = serde_json::from_str(json_str).unwrap();
-        assert!(action.description.as_ref().unwrap().contains("🎉"));
-        assert!(action.description.as_ref().unwrap().contains("Ω"));
-    }
-
-    #[test]
-    fn composio_malformed_json_returns_error() {
-        let json_str = r#"{"name": "TEST_ACTION", "appName": "gmail", }"#;
-        let result: Result<ComposioAction, _> = serde_json::from_str(json_str);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn composio_empty_json_string_returns_error() {
-        let json_str = r#" ""#;
-        let result: Result<ComposioAction, _> = serde_json::from_str(json_str);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn composio_large_actions_list() {
-        let mut items = Vec::new();
-        for i in 0..100 {
-            items.push(json!({
-                "slug": format!("action-{i}"),
-                "name": format!("ACTION_{i}"),
-                "app_name": "test",
-                "description": "Test action"
-            }));
-        }
-        let json_str = json!({"items": items}).to_string();
-        let resp: ComposioToolsResponse = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(resp.items.len(), 100);
-    }
-
-    #[test]
-    fn composio_api_base_url_is_v3() {
-        assert_eq!(COMPOSIO_API_BASE_V3, "https://backend.composio.dev/api/v3");
-    }
-
-    #[test]
     fn build_execute_action_v3_request_uses_fixed_endpoint_and_body_account_id() {
         let (url, body) = ComposioTool::build_execute_action_v3_request(
             "gmail-send-email",
@@ -1811,107 +1737,21 @@ mod tests {
         assert_eq!(query.get("toolkit_slug"), Some(&"github".to_string()));
     }
 
-    // ── resolve_connected_account_ref (multi-account fix) ────
-
-    #[test]
-    fn resolve_picks_first_usable_when_multiple_accounts_exist() {
-        // Regression test for previously returned None when
-        // multiple accounts existed, causing the LLM to loop on the OAuth URL.
-        let accounts = vec![
-            ComposioConnectedAccount {
-                id: "ca_old".to_string(),
-                status: "ACTIVE".to_string(),
-                toolkit: None,
-            },
-            ComposioConnectedAccount {
-                id: "ca_new".to_string(),
-                status: "ACTIVE".to_string(),
-                toolkit: None,
-            },
-        ];
-        // Simulate what resolve_connected_account_ref does: find first usable.
-        let resolved = accounts.into_iter().find(|a| a.is_usable()).map(|a| a.id);
-        assert_eq!(resolved.as_deref(), Some("ca_old"));
-    }
-
-    #[test]
-    fn resolve_picks_first_usable_skipping_unusable_head() {
-        let accounts = vec![
-            ComposioConnectedAccount {
-                id: "ca_dead".to_string(),
-                status: "DISCONNECTED".to_string(),
-                toolkit: None,
-            },
-            ComposioConnectedAccount {
-                id: "ca_live".to_string(),
-                status: "ACTIVE".to_string(),
-                toolkit: None,
-            },
-        ];
-        let resolved = accounts.into_iter().find(|a| a.is_usable()).map(|a| a.id);
-        assert_eq!(resolved.as_deref(), Some("ca_live"));
-    }
-
-    #[test]
-    fn resolve_returns_none_when_no_usable_accounts() {
-        let accounts = vec![ComposioConnectedAccount {
-            id: "ca_dead".to_string(),
-            status: "DISCONNECTED".to_string(),
-            toolkit: None,
-        }];
-        let resolved = accounts.into_iter().find(|a| a.is_usable()).map(|a| a.id);
-        assert!(resolved.is_none());
-    }
-
-    #[test]
-    fn resolve_returns_none_for_empty_accounts() {
-        let accounts: Vec<ComposioConnectedAccount> = vec![];
-        let resolved = accounts.into_iter().find(|a| a.is_usable()).map(|a| a.id);
-        assert!(resolved.is_none());
-    }
-
     // ── connected_accounts alias ──────────────────────────────
 
     #[tokio::test]
     async fn connected_accounts_alias_dispatches_same_as_list_accounts() {
-        // Both spellings should reach the same handler and return the same
-        // shape of error (network failure in test, not a dispatch error).
-        let tool = ComposioTool::new("test-key", None, test_security());
-        let r1 = tool
-            .execute(json!({"action": "list_accounts"}))
-            .await
-            .unwrap();
-        let r2 = tool
-            .execute(json!({"action": "connected_accounts"}))
-            .await
-            .unwrap();
-        // Both fail the same way (network) — neither is a dispatch error.
-        assert!(!r1.success);
-        assert!(!r2.success);
-        let e1 = r1.error.unwrap_or_default();
-        let e2 = r2.error.unwrap_or_default();
-        assert!(!e1.contains("Unknown action"), "list_accounts: {e1}");
-        assert!(!e2.contains("Unknown action"), "connected_accounts: {e2}");
-    }
-
-    #[test]
-    fn schema_enum_includes_connected_accounts_alias() {
-        let tool = ComposioTool::new("test-key", None, test_security());
-        let schema = tool.parameters_schema();
-        let values: Vec<&str> = schema["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(values.contains(&"connected_accounts"));
-        assert!(values.contains(&"list_accounts"));
-    }
-
-    #[test]
-    fn description_mentions_connected_accounts() {
-        let tool = ComposioTool::new("test-key", None, test_security());
-        assert!(tool.description().contains("connected_accounts"));
+        // An invalid header value makes the request fail locally, before any I/O.
+        let tool = ComposioTool::new("invalid\nheader", None, test_security());
+        for action in ["list_accounts", "connected_accounts"] {
+            let result = tool.execute(json!({"action": action})).await.unwrap();
+            assert!(!result.success);
+            let error = result.error.expect("account lookup should fail");
+            assert!(
+                error.starts_with("Failed to list connected accounts:"),
+                "{action}: {error}"
+            );
+        }
     }
 
     #[test]

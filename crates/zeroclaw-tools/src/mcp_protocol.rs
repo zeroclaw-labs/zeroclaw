@@ -103,6 +103,7 @@ mod tests {
     fn notification_omits_id() {
         let notif =
             JsonRpcRequest::notification("notifications/initialized", serde_json::json!({}));
+        assert!(notif.id.is_none());
         let s = serde_json::to_string(&notif).unwrap();
         assert!(!s.contains("\"id\""));
     }
@@ -133,14 +134,6 @@ mod tests {
         assert_eq!(req.id, Some(serde_json::json!(42)));
         assert_eq!(req.method, "ping");
         assert_eq!(req.jsonrpc, JSONRPC_VERSION);
-    }
-
-    #[test]
-    fn notification_has_no_id_field_in_serialized_json() {
-        let n = JsonRpcRequest::notification("tools/list", serde_json::json!({}));
-        assert!(n.id.is_none());
-        let s = serde_json::to_string(&n).unwrap();
-        assert!(!s.contains("\"id\""));
     }
 
     #[test]

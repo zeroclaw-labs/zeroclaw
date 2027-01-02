@@ -29,21 +29,18 @@ fn config_unknown_keys_parse_without_error() {
     let config = migrate(
         r#"
 default_temperature = 0.7
-default_model_provider = "openai"
+model_provider = "openai"
 totally_unknown_key = "should be ignored"
 another_fake = 42
 "#,
     );
-    assert!(
-        (config
+    assert_eq!(
+        config
             .providers
             .models
             .find("openai", "default")
-            .and_then(|e| e.temperature)
-            .unwrap_or(0.7)
-            - 0.7)
-            .abs()
-            < f64::EPSILON
+            .and_then(|entry| entry.temperature),
+        Some(0.7)
     );
 }
 
@@ -430,24 +427,6 @@ allowed_paths = ["/tmp/data"]
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn config_empty_toml_uses_default_temperature() {
-    let config = migrate("");
-    assert!(
-        (config
-            .providers
-            .models
-            .iter_entries()
-            .next()
-            .map(|(_, _, e)| e)
-            .and_then(|e| e.temperature)
-            .unwrap_or(0.7)
-            - 0.7)
-            .abs()
-            < f64::EPSILON
-    );
-}
-
-#[test]
 fn config_minimal_toml_with_temperature_uses_defaults() {
     let config = migrate("default_temperature = 0.7\ndefault_provider = \"openai\"\n");
     // Migration synthesizes [agents.default] from the V2 shape.
@@ -460,16 +439,13 @@ fn config_minimal_toml_with_temperature_uses_defaults() {
 #[test]
 fn config_only_temperature_parses() {
     let config = migrate("default_temperature = 1.2\ndefault_provider = \"openai\"\n");
-    assert!(
-        (config
+    assert_eq!(
+        config
             .providers
             .models
             .find("openai", "default")
-            .and_then(|e| e.temperature)
-            .unwrap_or(0.7)
-            - 1.2)
-            .abs()
-            < f64::EPSILON
+            .and_then(|entry| entry.temperature),
+        Some(1.2)
     );
     let agent = config
         .agent("default")
@@ -488,16 +464,13 @@ future_feature = true
 value = 123
 "#,
     );
-    assert!(
-        (config
+    assert_eq!(
+        config
             .providers
             .models
             .find("openai", "default")
-            .and_then(|e| e.temperature)
-            .unwrap_or(0.7)
-            - 0.5)
-            .abs()
-            < f64::EPSILON
+            .and_then(|entry| entry.temperature),
+        Some(0.5)
     );
 }
 

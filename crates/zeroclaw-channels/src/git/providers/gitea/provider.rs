@@ -448,40 +448,6 @@ mod tests {
         );
     }
 
-    // Live smoke against a real Gitea/Forgejo instance. Ignored by default;
-    // run with `GITEA_TEST_BASE` + `GITEA_TEST_TOKEN` set and `-- --ignored
-    // --nocapture`. Exercises identity resolution + an issue poll end-to-end.
-    #[tokio::test]
-    #[ignore = "requires live Gitea creds via GITEA_TEST_BASE + GITEA_TEST_TOKEN"]
-    async fn gitea_live_identity_and_poll() {
-        let (Ok(base), Ok(token)) = (
-            std::env::var("GITEA_TEST_BASE"),
-            std::env::var("GITEA_TEST_TOKEN"),
-        ) else {
-            eprintln!("SKIP: set GITEA_TEST_BASE + GITEA_TEST_TOKEN");
-            return;
-        };
-        let repo_str = std::env::var("GITEA_TEST_REPO").unwrap_or_else(|_| "Nillth/Hello".into());
-        let provider = GiteaProvider::new(base, token, None);
-        match provider.self_identity().await {
-            Ok(id) => eprintln!(
-                "IDENTITY OK: bot_login={} mention={}",
-                id.bot_login, id.mention_handle
-            ),
-            Err(e) => eprintln!("IDENTITY ERR: {e:?}"),
-        }
-        let repo = RepoRef::parse(&repo_str).unwrap();
-        let since = chrono::Utc::now() - chrono::Duration::days(3650);
-        match provider.fetch_issues("", &repo, since).await {
-            Ok(page) => eprintln!(
-                "POLL OK: {} events, advance_to={:?}",
-                page.events.len(),
-                page.advance_to
-            ),
-            Err(e) => eprintln!("POLL ERR: {e:?}"),
-        }
-    }
-
     // Regression for the cursor bug: a PR created before the cursor but
     // closed/merged after it emits a transition timed at `closed_at`; the cursor
     // must advance past that transition, not stall at `created_at` (which would

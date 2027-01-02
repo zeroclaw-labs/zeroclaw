@@ -100,10 +100,4 @@ mod tests {
         assert!(s.contains("AmountOutOfRange"));
         assert!(s.contains("50000 > 40000 USD"));
     }
-
-    #[test]
-    fn error_kind_equality() {
-        assert_eq!(ViErrorKind::Expired, ViErrorKind::Expired);
-        assert_ne!(ViErrorKind::Expired, ViErrorKind::SignatureInvalid);
-    }
 }

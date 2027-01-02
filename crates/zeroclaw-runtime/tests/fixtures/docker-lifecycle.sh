@@ -4,6 +4,14 @@
 set -eu
 state=${ZEROCLAW_DOCKER_TEST_STATE:?}
 
+create_container() {
+    # The test reads the name as soon as "created" exists. Publish it only
+    # after both the name and the simulated container are ready.
+    printf '%s' "$name" > "$state/created.tmp"
+    /bin/mkdir "$state/$name"
+    /bin/mv "$state/created.tmp" "$state/created"
+}
+
 if [ -f "$state/record-env" ]; then
     printf '%s\n%s\n%s\n' "${DOCKER_HOST-unset}" "${DOCKER_CONTEXT-unset}" \
         "${ZC_CLEANUP_DAEMON_ONLY-unset}" > "$state/$1-env"
@@ -20,8 +28,7 @@ case "$1" in
         fi
         : > "$state/launcher-ready"
         while [ -f "$state/defer-create" ]; do /bin/sleep 0.02; done
-        /bin/mkdir "$state/$name"
-        printf '%s' "$name" > "$state/created"
+        create_container
         if [ -f "$state/emit-before-cleanup" ]; then
             echo partial-output
             echo partial-diagnostic >&2
@@ -52,7 +59,7 @@ case "$1" in
             exit 1
         fi
         while [ -f "$state/hang-cleanup" ]; do /bin/sleep 0.02; done
-        if [ -d "$state/$name" ]; then
+        if [ -f "$state/created" ] && [ -d "$state/$name" ]; then
             /bin/rmdir "$state/$name"
             echo "$name"
             exit 0
@@ -61,8 +68,7 @@ case "$1" in
             # This response observed absence, but creation and launcher exit
             # happen before the caller receives it. That absence is stale.
             /bin/rm "$state/create-after-miss"
-            /bin/mkdir "$state/$name"
-            printf '%s' "$name" > "$state/created"
+            create_container
             read -r launcher < "$state/launcher-pid"
             /bin/kill -KILL "$launcher"
             /bin/sleep 0.05

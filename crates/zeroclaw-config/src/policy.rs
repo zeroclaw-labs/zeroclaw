@@ -11850,14 +11850,9 @@ mod tests {
     // ── ActionTracker / rate limiting ───────────────────────
 
     #[test]
-    fn action_tracker_starts_at_zero() {
-        let tracker = ActionTracker::new();
-        assert_eq!(tracker.count(), 0);
-    }
-
-    #[test]
     fn action_tracker_records_actions() {
         let tracker = ActionTracker::new();
+        assert_eq!(tracker.count(), 0);
         assert_eq!(tracker.record(), 1);
         assert_eq!(tracker.record(), 2);
         assert_eq!(tracker.record(), 3);

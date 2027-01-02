@@ -42,8 +42,8 @@ done
 check true push docs/README.md
 check true merge_group docs/README.md
 : > "$fixture"
-[[ "$(bash "$script_dir/windows_recovery_change_filter.sh" pull_request "$fixture")" == windows_recovery=true ]]
-[[ "$(bash "$script_dir/windows_recovery_change_filter.sh" pull_request "$fixture.missing")" == windows_recovery=true ]]
+[[ "$(bash "$script_dir/windows_recovery_change_filter.sh" pull_request "$fixture" "$metadata" "$repo_root")" == windows_recovery=true ]]
+[[ "$(bash "$script_dir/windows_recovery_change_filter.sh" pull_request "$fixture.missing" "$metadata" "$repo_root")" == windows_recovery=true ]]
 printf '%s\n' docs/README.md > "$fixture"
 [[ "$(bash "$script_dir/windows_recovery_change_filter.sh" pull_request "$fixture")" == windows_recovery=true ]]
 echo 'Windows recovery selection: pass'

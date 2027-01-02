@@ -504,17 +504,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_path_escape() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = test_tool(dir.path().to_path_buf());
-        let result = tool
-            .execute(json!({"path": "../outside.txt"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-    }
-
-    #[tokio::test]
     async fn rejects_oversized_file() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("big.bin");
@@ -588,7 +577,10 @@ mod tests {
     #[tokio::test]
     async fn failure_omits_success_uri() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = test_tool(dir.path().to_path_buf());
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), b"outside").unwrap();
+        let tool = test_tool(workspace);
         let result = tool
             .execute(json!({"path": "../outside.txt"}))
             .await

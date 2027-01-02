@@ -76,16 +76,10 @@ const { default: Logs } = await import("./Logs.tsx");
 
 let renderer: ReactTestRenderer | null = null;
 
-async function wait(ms: number): Promise<void> {
-  await act(async () => {
-    await new Promise<void>((resolve) => setTimeout(resolve, ms));
-  });
-}
 async function mount(): Promise<ReactTestInstance> {
   await act(async () => {
     renderer = create(createElement(Logs));
   });
-  await wait(60);
   assert.ok(renderer);
   return renderer.root;
 }
@@ -115,7 +109,8 @@ afterEach(async () => {
   auth.setOidcSession(null);
 });
 
-test("a first page that failed is asked for again on the poll interval", async () => {
+test("a first page that failed is asked for again on the poll interval", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setInterval"] });
   let calls = 0;
   handler = () => {
     calls += 1;
@@ -123,14 +118,15 @@ test("a first page that failed is asked for again on the poll interval", async (
   };
   const root = await mount();
   assert.ok(text(root).includes("API 500"), "the failed load is reported");
-  await wait(1000);
+  await act(async () => { mock.timers.tick(2999); });
   assert.equal(requests.length, 1, "no second request before the poll interval has passed");
-  await wait(2600); // past the 3 s poll interval
+  await act(async () => { mock.timers.tick(1); });
   assert.ok(text(root).includes(ROW), "the list fills in without a manual refresh");
   assert.equal(text(root).includes("API 500"), false, "the error from the failed load is cleared");
 });
 
-test("a refresh that fails after the list was loaded is left to the ordinary poll", async () => {
+test("a refresh that fails after the list was loaded is left to the ordinary poll", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setInterval"] });
   let failLoads = false;
   handler = (p) => {
     if (isPoll(p)) return json(200, page([], null));
@@ -144,11 +140,10 @@ test("a refresh that fails after the list was loaded is left to the ordinary pol
   await act(async () => {
     refresh.props.onClick();
   });
-  await wait(100);
   assert.ok(text(root).includes("API 500"), "the failed refresh is reported");
   const loadsAfterRefresh = count("load");
   const pollsAfterRefresh = count("poll");
-  await wait(3600); // past the 3 s poll interval
+  await act(async () => { mock.timers.tick(3000); });
   assert.equal(count("load"), loadsAfterRefresh, "the refresh is not repeated");
   assert.ok(count("poll") > pollsAfterRefresh, "the ordinary poll keeps running");
   assert.ok(text(root).includes(ROW), "the loaded rows stay");

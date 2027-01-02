@@ -5415,13 +5415,8 @@ mod tests {
     // ── truncate_tool_result tests ────────────────────────────────
 
     #[test]
-    fn truncate_tool_result_short_passthrough() {
-        let output = "short output";
-        assert_eq!(truncate_tool_result(output, 100), output);
-    }
-
-    #[test]
-    fn truncate_tool_result_exact_boundary() {
+    fn truncate_tool_result_preserves_text_up_to_the_limit() {
+        assert_eq!(truncate_tool_result("short output", 100), "short output");
         let output = "a".repeat(100);
         assert_eq!(truncate_tool_result(&output, 100), output);
     }
@@ -17819,11 +17814,6 @@ This is an example, not an invocation."#;
         assert!(DEFAULT_MAX_HISTORY_MESSAGES > 0);
         assert!(DEFAULT_MAX_HISTORY_MESSAGES <= 1000);
     };
-
-    #[test]
-    fn constants_bounds_are_compile_time_checked() {
-        // Bounds are enforced by the const assertions above.
-    }
 
     // ─────────────────────────────────────────────────────────────────────
     // TG4 (inline): scrub_credentials edge cases

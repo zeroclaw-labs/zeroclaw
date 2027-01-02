@@ -9,51 +9,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
+use super::tool_component_fixture::wasm as fixture;
 use sha2::{Digest, Sha256};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
 
 const PACKAGE: &str = "fixture-tool";
-
-/// Build the in-tree tool fixture once per test binary and return its
-/// component. It builds into its own target directory, so the nested Cargo
-/// run cannot contend with this test's build lock.
-fn fixture() -> PathBuf {
-    static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
-    FIXTURE
-        .get_or_init(|| {
-            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
-            let target_dir =
-                PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("plugin-update-fixture");
-            let status = Command::new(env!("CARGO"))
-                .current_dir(&fixture_dir)
-                .args([
-                    "build",
-                    "--locked",
-                    "--quiet",
-                    "--package",
-                    "zeroclaw-tool-plugin-fixture",
-                    "--target",
-                    "wasm32-wasip2",
-                    "--target-dir",
-                ])
-                .arg(&target_dir)
-                .status()
-                .expect("run Cargo for the tool component fixture");
-            assert!(
-                status.success(),
-                "tool fixture must build; install the wasm32-wasip2 target"
-            );
-            let wasm = target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
-            assert!(wasm.is_file(), "tool fixture WASM was not produced");
-            wasm
-        })
-        .clone()
-}
 
 fn manifest(version: &str, extra: &str) -> String {
     format!(
@@ -82,7 +45,7 @@ fn config_dir_with_package(manifest_toml: &str, config_extra: &str) -> tempfile:
     let package = plugins_dir.join(PACKAGE);
     std::fs::create_dir_all(&package).expect("create the installed package");
     std::fs::write(package.join("manifest.toml"), manifest_toml).expect("write manifest");
-    std::fs::copy(fixture(), package.join("plugin.wasm")).expect("copy the fixture component");
+    std::fs::write(package.join("plugin.wasm"), fixture()).expect("write the fixture component");
     let plugins_dir = plugins_dir.to_str().expect("utf-8 temp path");
     assert!(
         !plugins_dir.contains('\''),
@@ -237,18 +200,18 @@ fn run_plugin_with_registries(config_dir: &Path, selection: &str, args: &[&str])
 async fn multi_registry_update_requires_explicit_origin_after_original_publisher_removes_package() {
     let a = MockServer::start().await;
     let b = MockServer::start().await;
-    let component = std::fs::read(fixture()).unwrap();
+    let component = fixture();
     serve_registry(
         &a,
         "1.0.0",
-        package_archive(&manifest("1.0.0", ""), &component),
+        package_archive(&manifest("1.0.0", ""), component),
         1,
     )
     .await;
     serve_registry(
         &b,
         "2.0.0",
-        package_archive(&manifest("2.0.0", ""), &component),
+        package_archive(&manifest("2.0.0", ""), component),
         0,
     )
     .await;
@@ -289,7 +252,7 @@ async fn multi_registry_update_requires_explicit_origin_after_original_publisher
 #[tokio::test]
 async fn refused_install_points_at_the_resolved_origin_in_a_registry_list() {
     let server = MockServer::start().await;
-    let archive = package_archive(&manifest("2.0.0", ""), &std::fs::read(fixture()).unwrap());
+    let archive = package_archive(&manifest("2.0.0", ""), fixture());
     serve_registry(&server, "2.0.0", archive, 1).await;
     Mock::given(method("GET"))
         .and(path("/empty.json"))
@@ -322,7 +285,7 @@ async fn approval_from_environment_selected_origin_pins_that_origin_in_the_real_
     let a = MockServer::start().await;
     let archive = package_archive(
         &manifest("2.0.0", "permissions = [\"state_read\"]\n"),
-        &std::fs::read(fixture()).unwrap(),
+        fixture(),
     );
     serve_registry(&a, "2.0.0", archive, 1).await;
     let config_dir = config_dir_with_installed_fixture();
@@ -388,7 +351,7 @@ async fn approval_withholds_non_copyable_registry_command_and_keeps_installed_ve
     let version = "2.0&preview";
     let archive = package_archive(
         &manifest(version, "permissions = [\"state_read\"]\n"),
-        &std::fs::read(fixture()).unwrap(),
+        fixture(),
     );
     serve_registry_at(&server, index_path, version, archive, 1).await;
     let query = if cfg!(windows) {
@@ -472,10 +435,7 @@ fn combined(out: &Output) -> String {
 #[tokio::test]
 async fn update_replaces_the_installed_package_with_the_registry_version() {
     let server = MockServer::start().await;
-    let archive = package_archive(
-        &manifest("2.0.0", ""),
-        &std::fs::read(fixture()).expect("read fixture"),
-    );
+    let archive = package_archive(&manifest("2.0.0", ""), fixture());
     serve_registry(&server, "2.0.0", archive, 1).await;
     let config_dir = config_dir_with_installed_fixture();
     let registry = format!("{}/registry.json", server.uri());
@@ -541,7 +501,7 @@ async fn update_refuses_added_authority_until_accepted_with_the_printed_items() 
     let server = MockServer::start().await;
     let archive = package_archive(
         &manifest("2.0.0", "permissions = [\"state_read\"]\n"),
-        &std::fs::read(fixture()).expect("read fixture"),
+        fixture(),
     );
     serve_registry(&server, "2.0.0", archive, 3).await;
     let config_dir = config_dir_with_installed_fixture();
@@ -636,7 +596,7 @@ async fn update_keeps_the_installed_package_when_the_replacement_does_not_load()
                 .join("plugin.wasm")
         )
         .expect("installed component"),
-        std::fs::read(fixture()).expect("read fixture"),
+        fixture(),
         "the installed component is untouched"
     );
 }
@@ -646,19 +606,19 @@ async fn update_keeps_the_installed_package_when_the_replacement_does_not_load()
 /// keeps its installed package; the plugin after it is still replaced.
 #[tokio::test]
 async fn one_plugin_failing_does_not_stop_the_update_of_the_next() {
-    let component = std::fs::read(fixture()).expect("read fixture");
+    let component = fixture();
     let config_dir = config_dir_with_installed_fixture();
     let other = config_dir.path().join("plugins").join("other-tool");
     std::fs::create_dir_all(&other).expect("create the second package");
     let other_manifest = manifest("1.0.0", "").replace(PACKAGE, "other-tool");
     std::fs::write(other.join("manifest.toml"), &other_manifest).expect("write manifest");
-    std::fs::copy(fixture(), other.join("plugin.wasm")).expect("copy the component");
+    std::fs::write(other.join("plugin.wasm"), fixture()).expect("write the component");
 
     let server = MockServer::start().await;
-    let good = package_archive(&manifest("2.0.0", ""), &component);
+    let good = package_archive(&manifest("2.0.0", ""), component);
     let tampered = package_archive(
         &manifest("2.0.0", "").replace(PACKAGE, "other-tool"),
-        &component,
+        component,
     );
     let index = serde_json::json!({
         "plugins": [
@@ -747,18 +707,18 @@ async fn all_counts_a_displaced_package_as_skipped() {
         manifest("1.0.0", "").replace(PACKAGE, "other-tool"),
     )
     .expect("write manifest");
-    std::fs::copy(fixture(), other.join("plugin.wasm")).expect("copy the component");
+    std::fs::write(other.join("plugin.wasm"), fixture()).expect("write the component");
     let claim = plugins.join(format!(".other-tool.replacing-v1-{}", "0".repeat(32)));
     std::fs::create_dir(&claim).expect("claim directory");
     std::fs::write(claim.join("lease"), b"").expect("lease");
     std::fs::rename(&other, claim.join("package")).expect("claim the package");
 
     let server = MockServer::start().await;
-    let component = std::fs::read(fixture()).expect("read fixture");
+    let component = fixture();
     serve_registry(
         &server,
         "1.0.0",
-        package_archive(&manifest("1.0.0", ""), &component),
+        package_archive(&manifest("1.0.0", ""), component),
         0,
     )
     .await;
@@ -855,7 +815,7 @@ fn installing_an_installed_local_package_points_at_updating_it_from_that_directo
     let source = tempfile::tempdir().expect("source dir");
     std::fs::write(source.path().join("manifest.toml"), manifest("1.0.0", ""))
         .expect("write manifest");
-    std::fs::copy(fixture(), source.path().join("plugin.wasm")).expect("copy component");
+    std::fs::write(source.path().join("plugin.wasm"), fixture()).expect("write component");
     let source_arg = source.path().to_str().expect("utf-8 temp path");
 
     let first = run_plugin(config_dir.path(), &["install", source_arg]);
@@ -1044,7 +1004,7 @@ async fn duplicate_target_cannot_publish_rows_left_by_a_failed_save() {
     );
 
     let server = MockServer::start().await;
-    let archive = package_archive(&candidate, &std::fs::read(fixture()).expect("fixture"));
+    let archive = package_archive(&candidate, fixture());
     let archive_path = format!("/{PACKAGE}-2.0.0.zip");
     let index = serde_json::json!({
         "plugins": [{
@@ -1183,10 +1143,7 @@ async fn update_leaves_the_instance_config_row_as_it_was() {
     );
     let config_dir = config_dir_with_installed(CONFIG_SCHEMA, &row);
     let server = MockServer::start().await;
-    let archive = package_archive(
-        &manifest("2.0.0", CONFIG_SCHEMA),
-        &std::fs::read(fixture()).expect("read fixture"),
-    );
+    let archive = package_archive(&manifest("2.0.0", CONFIG_SCHEMA), fixture());
     serve_registry(&server, "2.0.0", archive, 1).await;
     let registry = format!("{}/registry.json", server.uri());
 
@@ -1229,7 +1186,7 @@ async fn update_never_grants_egress_even_in_a_row_it_creates() {
             "2.0.0",
             "permissions = [\"http_client\"]\n\n[egress]\nhosts = [\"api.example.com\"]\n",
         ),
-        &std::fs::read(fixture()).expect("read fixture"),
+        fixture(),
     );
     serve_registry(&server, "2.0.0", archive, 1).await;
     let config_dir = config_dir_with_installed_fixture();
@@ -1302,11 +1259,11 @@ fn signed_manifest(
 /// installed.
 #[tokio::test]
 async fn update_applies_the_configured_signature_policy() {
-    let component = std::fs::read(fixture()).expect("read fixture");
+    let component = fixture();
     let (private_key, public_key) =
         zeroclaw_plugins::signature::generate_signing_key().expect("signing key");
     let config_dir = config_dir_with_package(
-        &signed_manifest("1.0.0", &component, &private_key, &public_key),
+        &signed_manifest("1.0.0", component, &private_key, &public_key),
         &format!(
             "\n[plugins.security]\nsignature_mode = \"strict\"\ntrusted_publisher_keys = [\"{public_key}\"]\n"
         ),
@@ -1317,7 +1274,7 @@ async fn update_applies_the_configured_signature_policy() {
     serve_registry(
         &unsigned,
         "2.0.0",
-        package_archive(&manifest("2.0.0", ""), &component),
+        package_archive(&manifest("2.0.0", ""), component),
         1,
     )
     .await;
@@ -1345,8 +1302,8 @@ async fn update_applies_the_configured_signature_policy() {
         &signed,
         "2.0.0",
         package_archive(
-            &signed_manifest("2.0.0", &component, &private_key, &public_key),
-            &component,
+            &signed_manifest("2.0.0", component, &private_key, &public_key),
+            component,
         ),
         1,
     )
@@ -1367,7 +1324,7 @@ async fn update_applies_the_configured_signature_policy() {
 /// nor the result line may carry a raw control byte.
 #[tokio::test]
 async fn update_output_never_carries_a_control_byte_from_the_manifest() {
-    let component = std::fs::read(fixture()).expect("read fixture");
+    let component = fixture();
     let config_dir = config_dir_with_installed(CONFIG_SCHEMA, "");
     let required = CONFIG_SCHEMA.replace(
         "additionalProperties = false",
@@ -1376,7 +1333,7 @@ async fn update_output_never_carries_a_control_byte_from_the_manifest() {
     let candidate = format!(
         "name = \"{PACKAGE}\"\nversion = \"2.0.0\\u001B[2K\"\nwasm_path = \"plugin.wasm\"\ncapabilities = [\"tool\"]\n{required}"
     );
-    let archive = package_archive(&candidate, &component);
+    let archive = package_archive(&candidate, component);
     let server = MockServer::start().await;
     let index = serde_json::json!({
         "plugins": [{
@@ -1439,8 +1396,8 @@ fn update_refuses_a_package_whose_config_row_uses_the_pre_1_0_key() {
         manifest("2.0.0", egress),
     )
     .expect("write the replacement manifest");
-    std::fs::copy(fixture(), source.path().join("plugin.wasm"))
-        .expect("copy the fixture component");
+    std::fs::write(source.path().join("plugin.wasm"), fixture())
+        .expect("write the fixture component");
     let source_arg = source.path().to_str().expect("utf-8 temp path");
 
     let out = run_plugin(
@@ -1543,7 +1500,7 @@ fn local_update_rejects_incomplete_materialized_skill_and_preserves_config() {
         bundle_manifest("2.0.0"),
     )
     .unwrap();
-    std::fs::copy(fixture(), source.path().join("plugin.wasm")).unwrap();
+    std::fs::write(source.path().join("plugin.wasm"), fixture()).unwrap();
     std::fs::create_dir_all(source.path().join("skills/beta")).unwrap();
     let target = source.path().join("skill-target.md");
     std::fs::write(

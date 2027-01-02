@@ -2065,12 +2065,6 @@ mod tests {
 
     // ── ModelProvider construction tests ─────────────────────────────
 
-    #[test]
-    fn creates_without_credentials() {
-        // ModelProvider should construct even without env vars.
-        let _provider = BedrockModelProvider::builder("test").build();
-    }
-
     #[tokio::test]
     #[expect(
         clippy::await_holding_lock,
@@ -3227,19 +3221,6 @@ credential_process=some-command
         let soon = chrono::Utc::now() + chrono::Duration::seconds(30);
         let creds = make_creds(Some(soon));
         assert!(creds.is_expired());
-    }
-
-    #[test]
-    fn cached_credentials_returns_none_when_empty() {
-        let model_provider = BedrockModelProvider {
-            alias: "test".to_string(),
-            auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
-            cred_cache: Mutex::new(None),
-            test_base_url: None,
-        };
-        assert!(model_provider.cached_credentials().is_none());
     }
 
     #[test]

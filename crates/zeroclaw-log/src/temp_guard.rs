@@ -790,39 +790,15 @@ mod tests {
         drop(file);
 
         cleanup.before_rename();
+        #[cfg(windows)]
+        assert!(!cleanup.holds_lock());
+        #[cfg(unix)]
+        assert!(cleanup.holds_lock());
         fs::rename(&path, &active).unwrap();
         cleanup.disarm();
 
         assert_eq!(fs::read_to_string(&active).unwrap(), "new\n");
         assert!(!path.exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn on_windows_the_lock_is_released_before_the_rename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let active = tmp.path().join("trace.jsonl");
-        let (file, _path, mut cleanup) =
-            create_staged_temp(&active, TempKind::Trim, "trim").unwrap();
-        drop(file);
-
-        cleanup.before_rename();
-
-        assert!(!cleanup.holds_lock());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn on_unix_the_advisory_lock_stays_through_the_rename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let active = tmp.path().join("trace.jsonl");
-        let (file, _path, mut cleanup) =
-            create_staged_temp(&active, TempKind::Trim, "trim").unwrap();
-        drop(file);
-
-        cleanup.before_rename();
-
-        assert!(cleanup.holds_lock());
     }
 
     #[test]

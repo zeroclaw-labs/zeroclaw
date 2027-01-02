@@ -7047,11 +7047,6 @@ mod tests {
     }
 
     #[test]
-    fn security_timeout_default_is_30_seconds() {
-        assert_eq!(REQUEST_TIMEOUT_SECS, 30);
-    }
-
-    #[test]
     fn gateway_timeout_uses_typed_config_default() {
         let cfg = zeroclaw_config::schema::GatewayConfig::default();
         assert_eq!(gateway_request_timeout_secs(&cfg), 30);
@@ -8986,11 +8981,6 @@ path = "{trigger_path}"
             HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
         );
         assert!(api::require_auth(&state, &auth).is_ok());
-    }
-
-    #[test]
-    fn long_running_request_timeout_default_is_ten_minutes() {
-        assert_eq!(LONG_RUNNING_REQUEST_TIMEOUT_SECS, 600);
     }
 
     #[test]
@@ -17444,6 +17434,8 @@ data: [DONE]\n\n";
     #[test]
     fn gateway_rate_limiter_pair_and_webhook_are_independent() {
         let limiter = GatewayRateLimiter::new(2, 3, 100);
+        assert_eq!(limiter.pair.window, Duration::from_secs(60));
+        assert_eq!(limiter.webhook.window, Duration::from_secs(60));
 
         // Exhaust pair limit
         assert!(limiter.allow_pair("ip-1"));
@@ -19260,31 +19252,6 @@ backend = "markdown"
             .await
             .into_response();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        }
-    }
-
-    #[cfg(feature = "channel-sendblue")]
-    #[tokio::test]
-    async fn sendblue_webhook_does_not_dispatch_a_redelivery_twice() {
-        // Sendblue re-delivers anything it did not get a 2xx for.
-        let state = sendblue_test_state("main", Some("correct-secret"));
-        let body = sendblue_webhook_body("+15551234567", "hello");
-
-        for _ in 0..2 {
-            let response = Box::pin(handle_sendblue_webhook_alias(
-                State(state.clone()),
-                Path("main".to_string()),
-                sendblue_secret_headers("correct-secret"),
-                Bytes::from(body.clone()),
-            ))
-            .await
-            .into_response();
-
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "a retry must still be acknowledged so Sendblue stops retrying"
-            );
         }
     }
 

@@ -976,7 +976,8 @@ mod tests {
 
         assert!(result.success);
         let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-        assert!(output["count"].as_u64().unwrap() > 0);
+        assert_eq!(output["count"], 1);
+        assert_eq!(output["results"][0]["title"], "Use Kubernetes");
     }
 
     #[tokio::test]

@@ -857,12 +857,6 @@ mod tests {
         assert_eq!(tunnel.hostname.as_deref(), Some("myhost.tailnet.ts.net"));
     }
 
-    #[test]
-    fn public_url_is_none_before_start() {
-        let tunnel = TailscaleTunnel::new(false, None);
-        assert!(tunnel.public_url().is_none());
-    }
-
     #[tokio::test]
     async fn health_check_is_false_before_start() {
         let tunnel = TailscaleTunnel::new(false, None);
