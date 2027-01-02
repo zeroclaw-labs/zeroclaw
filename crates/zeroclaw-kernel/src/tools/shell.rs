@@ -25,33 +25,88 @@ const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 const RUNTIME_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Default grace between the `SIGTERM` sweep of a returned command's process
+/// group and the `SIGKILL` escalation. Mirrors
+/// `[shell_tool].reap_grace_secs`.
+const DEFAULT_BACKGROUND_REAP_GRACE: Duration = Duration::from_secs(2);
+/// How often the sweep re-checks whether the signalled group has drained.
+const BACKGROUND_REAP_POLL: Duration = Duration::from_millis(20);
+
+/// A process group this tool created for one command, addressed by the leader
+/// that anchors it.
+///
+/// The group id is the leader's PID, which is only *this* command's group while
+/// the leader is unreaped: a zombie keeps its PID reserved, and every member of
+/// its group holds a reference to it, so the id cannot be handed to an
+/// unrelated process. Once the leader is reaped that guarantee is gone and
+/// `kill(-pgid, …)` could signal a stranger.
+///
+/// Holding one therefore stands for "this group is still ours". It is created
+/// after the child's `setsid()` has run, and it is only dropped once the leader
+/// has been reaped and its status collected — never while a sweep, an
+/// escalation or a caretaker signal still has to address the group.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct OwnedProcessGroup {
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl OwnedProcessGroup {
+    /// The group created by the child's `setsid()`, or `None` when the pid is
+    /// unknown or is not a usable positive id.
+    fn of_child(child_pid: Option<u32>) -> Option<Self> {
+        let pgid = i32::try_from(child_pid?).ok()?;
+        (pgid > 0).then_some(Self { pgid })
+    }
+
+    /// The group id. Only meaningful while the leader is unreaped.
+    fn pgid(&self) -> i32 {
+        self.pgid
+    }
+}
 
 /// Drop guard that SIGKILLs the child's process group on cancel/timeout paths.
-/// Disarmed after `child.wait()` returns so it never signals a recycled PID.
+/// Disarmed once the group has been drained on the normal-return path.
+///
+/// It holds the group only while the leader is unreaped, and disarming clears
+/// it, so the guard can never signal a group id after the leader has been
+/// reaped and the number released.
 #[cfg(unix)]
 struct ChildGroupGuard {
-    pgid: std::sync::atomic::AtomicI32,
+    group: std::sync::atomic::AtomicI32,
 }
 
 #[cfg(unix)]
 impl ChildGroupGuard {
-    fn new(child_pid: Option<u32>) -> Self {
-        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+    fn new(group: Option<OwnedProcessGroup>) -> Self {
+        let pgid = group.map_or(0, |group| group.pgid());
         Self {
-            pgid: std::sync::atomic::AtomicI32::new(pgid),
+            group: std::sync::atomic::AtomicI32::new(pgid),
         }
     }
 
+    /// The group id while the guard is armed, or `0` once disarmed.
+    fn pgid(&self) -> i32 {
+        self.group.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The owned group while the guard is armed.
+    fn group(&self) -> Option<OwnedProcessGroup> {
+        let pgid = self.pgid();
+        (pgid > 0).then_some(OwnedProcessGroup { pgid })
+    }
+
     fn disarm(&self) {
-        self.pgid.store(0, std::sync::atomic::Ordering::Release);
+        self.group.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
 #[cfg(unix)]
 impl Drop for ChildGroupGuard {
     fn drop(&mut self) {
-        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
-        if pgid <= 0 {
+        let pgid = self.pgid();
+        if !is_foreign_process_group(pgid) || launcher_already_reaped(pgid) {
             return;
         }
         ::zeroclaw_log::record!(
@@ -61,13 +116,235 @@ impl Drop for ChildGroupGuard {
                 .with_attrs(::serde_json::json!({ "pgid": pgid, "signal": "SIGKILL" })),
             "shell tool reaping child process group"
         );
-        // SAFETY: `pgid` was published only after the spawned child created
-        // its own process group; a negative PID targets that group, and this
-        // best-effort signal call passes no pointers.
+        // SAFETY: an armed guard holds a group whose leader is still unreaped,
+        // so `-pgid` can only address that group. The call passes no pointers.
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
+}
+
+/// True when `pgid` names a real process group that is not the daemon's own.
+///
+/// `kill(0, …)` and `kill(getpgrp(), …)` both signal *this* process, so a
+/// group id that is not positive and foreign would turn a cleanup sweep into a
+/// self-signal.
+#[cfg(unix)]
+fn is_foreign_process_group(pgid: i32) -> bool {
+    pgid > 0
+        // SAFETY: `getpgrp()` reads the caller's own group id and takes no
+        // arguments or pointers.
+        && unsafe { libc::getpgrp() } != pgid
+}
+
+/// True when the leader of `pgid` has been reaped, which releases the id.
+///
+/// A guard can outlive a reap it did not perform: a runtime cleanup may collect
+/// the launcher while the command is being torn down. `waitid` reports
+/// `ECHILD` for a child that has already been collected.
+#[cfg(unix)]
+fn launcher_already_reaped(pgid: i32) -> bool {
+    let Ok(pid) = u32::try_from(pgid) else {
+        return true;
+    };
+    matches!(
+        super::subprocess_memory::waitid_exited_unreaped(pid),
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD)
+    )
+}
+
+/// The process-group id a `/proc/<pid>/stat` line reports, when the platform
+/// publishes it.
+///
+/// The `comm` field is parenthesised and may itself contain spaces and `)`,
+/// so the numeric fields after it are read from the *last* `)`: what follows
+/// is `state`, `ppid`, then `pgrp`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_stat_process_group(stat: &str) -> Option<i32> {
+    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+    after_comm.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// The state character from a `/proc/<pid>/stat` line (`Z` is a zombie).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_stat_state(stat: &str) -> Option<char> {
+    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+/// True while any thread of the process at `process` (its `/proc/<pid>`
+/// directory) is still running.
+///
+/// A process-level `Z` describes the main thread only: it reads that way after
+/// the main thread exits while other threads carry on.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_has_running_task(process: &std::path::Path) -> bool {
+    let Ok(tasks) = std::fs::read_dir(process.join("task")) else {
+        return false;
+    };
+    tasks.flatten().any(|task| {
+        std::fs::read_to_string(task.path().join("stat"))
+            .ok()
+            .and_then(|stat| proc_stat_state(&stat))
+            .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+    })
+}
+
+/// True while `pgid` still has a member that is not a zombie, blocking the
+/// calling thread while it reads `/proc`.
+///
+/// A zombie has exited; only its status is left to collect, so it cannot act
+/// and does not keep the group busy. Counting one would make a group whose
+/// members are all zombies — the unreaped leader included — look alive, so a
+/// sweep would pay its whole grace and report an escalation that killed
+/// nothing.
+///
+/// Other Unixes publish no per-task group id, so they rely on signal 0: it
+/// succeeds only while the group holds a process that can be signalled, and a
+/// group of zombies answers with an error.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_group_has_live_member(pgid: i32) -> bool {
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        // Without /proc, fall back to the existence check rather than claiming
+        // the group is drained.
+        Err(_) => return process_group_alive(pgid),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // A process that exits between the listing and the read is simply not
+        // counted; the next poll repeats the scan.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if proc_stat_process_group(&stat) == Some(pgid)
+            && (proc_stat_state(&stat) != Some('Z') || process_has_running_task(&entry.path()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True while `pgid` names an existing process group. Only the fallback for an
+/// unreadable `/proc`.
+///
+/// `kill(-pgid, 0)` reports `EPERM` for a group that exists but holds nothing
+/// this caller may signal; that still means the group exists. Only `ESRCH` —
+/// every member has exited and been reaped — reports a group that is gone.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 performs the existence and permission check and
+    // delivers nothing to the group.
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn process_group_has_live_member(pgid: i32) -> bool {
+    // SAFETY: signal 0 performs the existence and permission check and
+    // delivers nothing to the group.
+    (unsafe { libc::kill(-pgid, 0) }) == 0
+}
+
+/// True while the group still has a member that is not a zombie.
+///
+/// The `/proc` read is blocking, so it runs off the async worker thread. A
+/// failed blocking task is reported as "still busy" so the caller polls again
+/// rather than mistaking a panic for a drained group.
+#[cfg(unix)]
+async fn process_group_busy(pgid: i32) -> bool {
+    tokio::task::spawn_blocking(move || process_group_has_live_member(pgid))
+        .await
+        .unwrap_or(true)
+}
+
+/// Signal every member of `pgid`, which must already have passed
+/// [`is_foreign_process_group`].
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, signal: i32) {
+    // SAFETY: the negative PID can only address the one group `setsid()`
+    // created for this command, and the call passes no pointers. Failure is
+    // best effort: a member that exited first is already the outcome wanted.
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+/// Wait for the signalled group to drain, polling until `grace` expires.
+/// Returns true when the group emptied before the deadline.
+#[cfg(unix)]
+async fn wait_for_process_group_exit(pgid: i32, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if !process_group_busy(pgid).await {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(remaining.min(BACKGROUND_REAP_POLL)).await;
+    }
+}
+
+/// Terminate whatever the command left running in its own process group once
+/// the command has returned.
+///
+/// This is the group `ChildGroupGuard` already owns, but the guard only fires
+/// when the command itself is torn down (timeout, cancellation). A command
+/// that returns normally while a background child of its own is still alive
+/// disarmed the guard and answered the model, leaving that child running with
+/// nothing left to bound it: no timeout applies any more, and the process is
+/// reparented to init and outlives the turn, the job, and any daemon restart.
+///
+/// The sweep is `SIGTERM`, a bounded grace, then `SIGKILL`, so a cooperative
+/// child flushes and exits on its own terms. Only `-pgid` is ever signalled,
+/// after the existence check above refused a degenerate or self group, so the
+/// sweep cannot reach the daemon or an unrelated process. A descendant that
+/// called `setsid()`/`setpgid()` itself still escapes, exactly as it does on
+/// the timeout and cancellation paths.
+///
+/// The group is taken by reference so the borrow proves the leader is still
+/// unreaped: the id cannot have been released, so nothing but this command's
+/// group can be addressed. A group holding only zombies, the unreaped leader
+/// included, is already finished and costs no grace.
+#[cfg(unix)]
+async fn reap_background_process_group(group: &OwnedProcessGroup, grace: Duration) {
+    let pgid = group.pgid();
+    if !is_foreign_process_group(pgid) || !process_group_busy(pgid).await {
+        return;
+    }
+
+    signal_process_group(pgid, libc::SIGTERM);
+    let escalated = !wait_for_process_group_exit(pgid, grace).await;
+    if escalated {
+        signal_process_group(pgid, libc::SIGKILL);
+    }
+
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Kill)
+            .with_outcome(if escalated {
+                ::zeroclaw_log::EventOutcome::Failure
+            } else {
+                ::zeroclaw_log::EventOutcome::Success
+            })
+            .with_attrs(::serde_json::json!({
+                "pgid": pgid,
+                "grace_ms": grace.as_millis(),
+                "signal": if escalated { "SIGKILL" } else { "SIGTERM" },
+            })),
+        "shell tool reaped background processes left running by a returned command"
+    );
 }
 
 // The host broker executes outside OS sandboxes. Never pass that capability
@@ -110,6 +387,11 @@ pub struct ShellTool {
     /// one map throughout that incarnation.
     tui_env: Option<ForwardedEnvironment>,
     persistent_writes: bool,
+    /// Grace given to the process group a returned command left behind before
+    /// the hard `SIGKILL` sweep, or `None` when that sweep is disabled.
+    /// Mirrors `[shell_tool].reap_background_on_return` and
+    /// `[shell_tool].reap_grace_secs`.
+    background_reap: Option<Duration>,
 }
 
 impl ShellTool {
@@ -141,6 +423,7 @@ impl ShellTool {
             timeout_secs,
             tui_env: None,
             persistent_writes: true,
+            background_reap: Some(DEFAULT_BACKGROUND_REAP_GRACE),
         }
     }
 
@@ -157,6 +440,7 @@ impl ShellTool {
             timeout_secs,
             tui_env: None,
             persistent_writes: true,
+            background_reap: Some(DEFAULT_BACKGROUND_REAP_GRACE),
         }
     }
 
@@ -168,6 +452,18 @@ impl ShellTool {
     /// Override the command execution timeout (in seconds).
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;
+        self
+    }
+
+    /// Terminate whatever the command left running in its own process group
+    /// after a normal return, giving it `grace` to exit on `SIGTERM` before
+    /// the `SIGKILL` sweep. `reap = false` leaves the group alone, for an
+    /// operator who deliberately starts detached daemons through this tool.
+    ///
+    /// Unix only: without a process group of its own there is nothing to
+    /// sweep, so the setting has no effect on Windows.
+    pub fn with_background_reap(mut self, reap: bool, grace: Duration) -> Self {
+        self.background_reap = reap.then_some(grace);
         self
     }
 
@@ -535,6 +831,7 @@ impl Tool for ShellTool {
                 cleanup,
                 cancelled,
                 (command.to_owned(), target.dialect),
+                self.background_reap,
             );
             // Dropping the caller closes `cancel`, but does not abort the
             // resource owner. It removes the runtime resource before reaping
@@ -563,6 +860,7 @@ impl Tool for ShellTool {
                 self.timeout_secs,
                 self.security.shell_max_memory_mb,
                 Some((command, target.dialect)),
+                self.background_reap,
             )
             .await
         };
@@ -590,7 +888,7 @@ pub async fn run_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
 ) -> ToolResult {
-    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
+    capture_shell_command(cmd, timeout_secs, memory_mb, None, None).await
 }
 
 /// Runner counts for SOP bindings. Never infer command success from output.
@@ -643,6 +941,7 @@ async fn capture_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
     command: Option<(&str, ShellDialect)>,
+    background_reap: Option<Duration>,
 ) -> ToolResult {
     prepare_shell_command(&mut cmd);
 
@@ -657,36 +956,94 @@ async fn capture_shell_command(
         }
     };
     #[cfg(unix)]
-    let group_guard = ChildGroupGuard::new(child.id());
+    let group = OwnedProcessGroup::of_child(child.id());
+    #[cfg(unix)]
+    let group_guard = ChildGroupGuard::new(group);
     let stdout_drain = spawn_drain(child.stdout().take(), MAX_OUTPUT_BYTES);
     let stderr_drain = spawn_drain(child.stderr().take(), MAX_OUTPUT_BYTES);
-    let wait = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        child.wait_with_memory(memory_mb),
-    )
+    // Wait for the command under its timeout, observing the leader's exit
+    // without reaping it. The leader stays a zombie, so its PID — and with it
+    // the process group's id — stays reserved until the group is swept and
+    // the status collected below.
+    let wait = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        #[cfg(unix)]
+        {
+            child.wait_with_memory_unreaped(memory_mb).await
+        }
+        #[cfg(not(unix))]
+        {
+            child.wait_with_memory(memory_mb).await.map(|_| ())
+        }
+    })
     .await;
 
-    let error = match wait {
-        Ok(Ok(status)) => {
-            // Reaping invalidates group ownership. Never signal this PID again.
+    match wait {
+        Ok(Ok(())) => {
+            // The command answered, but it may have left a background child of
+            // its own group still running. Sweep that group before the drains:
+            // a background child usually holds the pipe open, so draining
+            // first would spend the post-exit drain budget waiting on a
+            // process this is about to kill. The guard stays armed across the
+            // sweep so a cancellation during the grace still ends the group,
+            // and the leader is still unreaped, so `-pgid` still names this
+            // command's group.
             #[cfg(unix)]
-            group_guard.disarm();
+            {
+                if let Some(group) = group
+                    && let Some(grace) = background_reap
+                {
+                    reap_background_process_group(&group, grace).await;
+                }
+                // Ownership ends here, before the reap that releases the id.
+                group_guard.disarm();
+            }
+            #[cfg(not(unix))]
+            let _ = background_reap;
+            // Collect the status the unreaped leader has been holding.
+            #[cfg(unix)]
+            let status = child.collect().await;
+            #[cfg(not(unix))]
+            let status = child.wait().await;
+            match status {
+                Ok(status) => {
+                    let (stdout_capture, stderr_capture) =
+                        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+                    completed_shell_result(status, stdout_capture, stderr_capture, command)
+                }
+                Err(error) => {
+                    let error = super::runtime_command_error::format_memory_wait_error(
+                        &super::subprocess_memory::MemoryWaitError::Io(error),
+                    );
+                    let (stdout_capture, stderr_capture) =
+                        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+                    partial_shell_result(error, stdout_capture, stderr_capture)
+                }
+            }
+        }
+        Ok(Err(error)) => {
+            // A memory-limit or monitor failure leaves the root unreaped, so
+            // its group is still the owned one: kill it before reaping.
+            #[cfg(unix)]
+            drop(group_guard);
+            let error = super::runtime_command_error::format_memory_wait_error(&error);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(CHILD_CLEANUP_TIMEOUT, child.wait()).await;
             let (stdout_capture, stderr_capture) =
                 tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-            return completed_shell_result(status, stdout_capture, stderr_capture, command);
+            partial_shell_result(error, stdout_capture, stderr_capture)
         }
-        Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
-        Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
-    };
-    // Kill the still-owned group before reaping its leader. The Windows child
-    // wrapper terminates its owned Job Object through start_kill.
-    #[cfg(unix)]
-    drop(group_guard);
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(CHILD_CLEANUP_TIMEOUT, child.wait()).await;
-    let (stdout_capture, stderr_capture) =
-        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-    partial_shell_result(error, stdout_capture, stderr_capture)
+        Err(_) => {
+            // Kill the still-owned group before reaping its leader.
+            #[cfg(unix)]
+            drop(group_guard);
+            let error = format!("Command timed out after {timeout_secs}s and was killed");
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(CHILD_CLEANUP_TIMEOUT, child.wait()).await;
+            let (stdout_capture, stderr_capture) =
+                tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+            partial_shell_result(error, stdout_capture, stderr_capture)
+        }
+    }
 }
 
 fn completed_shell_result(
@@ -776,6 +1133,47 @@ fn partial_shell_result(
     }
 }
 
+/// Wait until the launcher has exited, leaving it unreaped.
+///
+/// On Unix the exit is observed with `waitid(P_PID, …, WEXITED | WNOWAIT)`
+/// (through [`ManagedChild`]), so the launcher stays a zombie: its PID, and
+/// therefore the id of the process group it leads, stays reserved until
+/// [`collect_launcher_status`] reaps it. Reaping first would release the id,
+/// and a later `kill(-pgid, …)` could signal an unrelated process handed the
+/// same number.
+///
+/// On Windows the process handle already anchors an exited child, so there is
+/// no zombie to preserve and the exit is observed by waiting for it.
+#[cfg(unix)]
+async fn wait_for_launcher_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    super::subprocess_memory::wait_for_child_exit_unreaped(pid).await
+}
+
+#[cfg(not(unix))]
+async fn wait_for_launcher_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    child.wait().await.map(|_| ())
+}
+
+/// Collect the exit status of a launcher whose exit was observed without
+/// reaping it. This is the reap that ends the window in which the group id
+/// stays reserved, so callers sweep before calling it.
+async fn collect_launcher_status(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    child.wait().await
+}
+
+/// How the wait ended, before any exit status has been collected.
+enum LauncherWait {
+    /// The launcher exited; its status is still uncollected.
+    Exited(std::io::Result<()>),
+    TimedOut,
+    Cancelled,
+}
+
 enum ShellCommandExit {
     Finished(std::io::Result<std::process::ExitStatus>),
     TimedOut,
@@ -789,13 +1187,56 @@ async fn wait_for_shell_command(
     mut cleanup: Box<dyn ShellCommandCleanup>,
     cancelled: tokio::sync::oneshot::Receiver<()>,
     command: (String, ShellDialect),
+    background_reap: Option<Duration>,
 ) -> ToolResult {
+    #[cfg(unix)]
+    let group_guard = ChildGroupGuard::new(OwnedProcessGroup::of_child(child.id()));
+    #[cfg(unix)]
+    let group = group_guard.group();
     let stdout_drain = spawn_drain(child.stdout.take(), MAX_OUTPUT_BYTES);
     let stderr_drain = spawn_drain(child.stderr.take(), MAX_OUTPUT_BYTES);
-    let exit = tokio::select! {
-        status = child.wait() => ShellCommandExit::Finished(status),
-        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => ShellCommandExit::TimedOut,
-        _ = cancelled => ShellCommandExit::Cancelled,
+    // Wait for the launcher to exit but leave it unreaped: its zombie keeps the
+    // PID — and so the process group's id — reserved through the sweep. The
+    // status is collected after the sweep, never before.
+    let observed = tokio::select! {
+        observed = wait_for_launcher_exit(&mut child) => LauncherWait::Exited(observed),
+        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => LauncherWait::TimedOut,
+        _ = cancelled => LauncherWait::Cancelled,
+    };
+    // A command that exited normally may have left a background child of its
+    // own group still running. Sweep that group before the drains: a background
+    // child usually holds the pipe open, so draining first would spend the
+    // post-exit drain budget waiting on a process this is about to kill. The
+    // guard stays armed across the sweep so a cancellation during the grace
+    // still ends the group, and the leader is unreaped, so `-pgid` still names
+    // this command's group.
+    let exit = match observed {
+        LauncherWait::Exited(Ok(())) => {
+            #[cfg(unix)]
+            {
+                if let Some(group) = group
+                    && let Some(grace) = background_reap
+                {
+                    reap_background_process_group(&group, grace).await;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = background_reap;
+            // The sweep is done; collect the status the unreaped launcher held.
+            let status = collect_launcher_status(&mut child).await;
+            // Ownership ends only once the launcher is reaped: before this the
+            // group id was still reserved, after it the id can be reused.
+            #[cfg(unix)]
+            group_guard.disarm();
+            ShellCommandExit::Finished(status)
+        }
+        LauncherWait::Exited(Err(error)) => {
+            // The exit could not be observed; the launcher is still ours until
+            // the cleanup path reaps it.
+            ShellCommandExit::Finished(Err(error))
+        }
+        LauncherWait::TimedOut => ShellCommandExit::TimedOut,
+        LauncherWait::Cancelled => ShellCommandExit::Cancelled,
     };
     let needs_cleanup =
         !matches!(&exit, ShellCommandExit::Finished(Ok(status)) if status.success());
@@ -825,10 +1266,11 @@ async fn wait_for_shell_command(
                 "shell runtime resource cleanup failed"
             );
         }
-        // Cleanup may have reaped the launcher. Resolve its still-owned
-        // PID now, and signal its host helpers before the final wait.
+        // Cleanup may have reaped the launcher, which releases the group id.
+        // Dropping the guard signals the group only while the launcher is still
+        // unreaped, so host helpers are ended before the final wait.
         #[cfg(unix)]
-        drop(ChildGroupGuard::new(child.id()));
+        drop(group_guard);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(POST_EXIT_DRAIN, child.wait()).await;
         error
@@ -1169,6 +1611,34 @@ pub mod shell_grammar_test_support {
 #[cfg(test)]
 mod cleanup_tests;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod running_task_tests {
+    use super::process_has_running_task;
+
+    fn process_with_task_states(states: &[char]) -> tempfile::TempDir {
+        let process = tempfile::tempdir().expect("temp dir");
+        for (tid, state) in states.iter().enumerate() {
+            let task = process.path().join("task").join(tid.to_string());
+            std::fs::create_dir_all(&task).expect("task dir");
+            std::fs::write(task.join("stat"), format!("{tid} (a) b) {state} 1 1"))
+                .expect("task stat");
+        }
+        process
+    }
+
+    #[test]
+    fn exited_main_thread_with_a_running_thread_counts_as_running() {
+        let process = process_with_task_states(&['Z', 'S']);
+        assert!(process_has_running_task(process.path()));
+    }
+
+    #[test]
+    fn process_with_only_exited_threads_is_finished() {
+        let process = process_with_task_states(&['Z', 'X']);
+        assert!(!process_has_running_task(process.path()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
@@ -1281,6 +1751,7 @@ mod tests {
             10,
             0,
             Some(("python -m unittest discover", ShellDialect::Posix)),
+            None,
         )
         .await;
         assert!(result.success);
@@ -1302,7 +1773,8 @@ mod tests {
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
+        let result =
+            capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix)), None).await;
         assert!(result.success);
         assert_eq!(
             result.output.data().unwrap()["verification"]["status"],
@@ -1408,6 +1880,7 @@ mod tests {
                 10,
                 0,
                 Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
+                None,
             )
             .await;
             assert_eq!(result.success, verified);
@@ -1562,7 +2035,7 @@ mod tests {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", "echo '2 passed in 0.12s'"]);
             let result =
-                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
+                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix)), None).await;
             assert!(result.success);
             assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
             let wire = serde_json::to_value(&result.output).unwrap();
@@ -1583,9 +2056,14 @@ mod tests {
             "-c",
             "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
         ]);
-        let result =
-            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
-                .await;
+        let result = capture_shell_command(
+            cmd,
+            10,
+            0,
+            Some(("python -m pytest", ShellDialect::Posix)),
+            None,
+        )
+        .await;
         assert!(!result.success);
         assert!(result.output.is_empty());
         assert!(result.error.unwrap().contains("1 failed, 2 passed"));
@@ -3444,6 +3922,272 @@ mod tests {
             return true;
         }
         !state.starts_with('Z')
+    }
+
+    // ── background-process reaping on normal return ─────────────
+
+    /// A command that backgrounds a long-lived sleeper holding the tool's pipes,
+    /// publishes that sleeper's PID, and returns as soon as the PID is readable.
+    /// The rename keeps a reader from seeing a half-written PID, and the wait
+    /// loop keeps the command from returning before the sleeper exists —
+    /// otherwise the test would race the very reap it is measuring. The loop is
+    /// bounded by the tool timeout rather than by a `sleep`, so it stays
+    /// portable.
+    #[cfg(unix)]
+    fn background_sleeper_command() -> &'static str {
+        "sh -c 'echo $$ > pid.tmp && mv pid.tmp descendant.pid && exec sleep 300' & \
+         while [ ! -f descendant.pid ]; do :; done; echo returned"
+    }
+
+    /// Same as [`background_sleeper_command`], but the sleeper ignores
+    /// `SIGTERM`, so only the `SIGKILL` escalation can end it. `SIG_IGN`
+    /// dispositions survive `exec`, so the published PID is the sleeper's.
+    #[cfg(unix)]
+    fn sigterm_ignoring_background_sleeper_command() -> &'static str {
+        "sh -c 'trap \"\" TERM; echo $$ > pid.tmp && mv pid.tmp descendant.pid && exec sleep 300' & \
+         while [ ! -f descendant.pid ]; do :; done; echo returned"
+    }
+
+    #[cfg(unix)]
+    async fn read_descendant_pid(pid_file: &std::path::Path) -> libc::pid_t {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(pid_file) {
+                    break text.trim().parse().expect("descendant PID");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the backgrounded descendant should publish its PID")
+    }
+
+    /// Poll until the descendant is gone, killing only that exact PID if it
+    /// outlives the wait so a regression leaves nothing running.
+    #[cfg(unix)]
+    async fn await_descendant_exit(pid: libc::pid_t, within: Duration) -> bool {
+        let exited = tokio::time::timeout(within, async {
+            while descendant_running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if !exited {
+            // SAFETY: kill only signals the PID the descendant itself reported.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        exited
+    }
+
+    #[cfg(unix)]
+    fn background_sleeper_tool(reap: bool, grace: Duration) -> (ShellTool, tempfile::TempDir) {
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.path().to_path_buf(),
+            ..(*unrestricted_shell_test_security()).clone()
+        });
+        let tool = ShellTool::new(security, test_runtime())
+            .with_background_reap(reap, grace)
+            .with_timeout_secs(10);
+        (tool, workspace)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_reaps_background_processes_after_a_normal_return() {
+        let (tool, workspace) = background_sleeper_tool(true, Duration::from_secs(2));
+
+        let result = tool
+            .execute(json!({ "command": background_sleeper_command() }))
+            .await
+            .expect("a returning command should produce a result");
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result.output.contains("returned"),
+            "the command's own output must survive the reap: {:?}",
+            result.output
+        );
+
+        let pid = read_descendant_pid(&workspace.path().join("descendant.pid")).await;
+        assert!(
+            await_descendant_exit(pid, Duration::from_secs(5)).await,
+            "descendant {pid} outlived the command that returned"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_escalates_to_sigkill_when_the_grace_expires() {
+        let (tool, workspace) = background_sleeper_tool(true, Duration::from_millis(200));
+
+        let result = tool
+            .execute(json!({
+                "command": sigterm_ignoring_background_sleeper_command()
+            }))
+            .await
+            .expect("a returning command should produce a result");
+        assert!(result.success, "{:?}", result.error);
+
+        let pid = read_descendant_pid(&workspace.path().join("descendant.pid")).await;
+        assert!(
+            await_descendant_exit(pid, Duration::from_secs(5)).await,
+            "a descendant that ignores SIGTERM must still be swept"
+        );
+    }
+
+    /// The leader stays unreaped for as long as the sweep addresses its group,
+    /// and a cancellation that arrives after it has exited still ends the group.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_cancellation_after_leader_exit_still_ends_the_owned_group() {
+        let (tool, workspace) = background_sleeper_tool(true, Duration::from_secs(30));
+        let command = format!(
+            "echo $$ > leader.pid; {}",
+            sigterm_ignoring_background_sleeper_command()
+        );
+        let call =
+            ::zeroclaw_spawn::spawn!(
+                async move { tool.execute(json!({ "command": command })).await }
+            );
+
+        let descendant = read_descendant_pid(&workspace.path().join("descendant.pid")).await;
+        let leader = read_descendant_pid(&workspace.path().join("leader.pid")).await;
+        // SAFETY: getpgid only reads the group id of the PID it is given.
+        let group = unsafe { libc::getpgid(descendant) };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{group}/stat"))
+                    .expect("the group leader must stay unreaped during the sweep");
+                if proc_stat_state(&stat) == Some('Z') {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the leader never exited");
+        assert!(leader > 0 && group > 0);
+        assert!(
+            descendant_running(descendant),
+            "the sweep is still in its grace"
+        );
+
+        call.abort();
+        let _ = call.await;
+
+        assert!(
+            await_descendant_exit(descendant, Duration::from_secs(5)).await,
+            "descendant {descendant} survived cancellation during the sweep"
+        );
+    }
+
+    /// A group holding only zombies has finished; it must not cost the grace.
+    #[cfg(unix)]
+    #[test]
+    fn a_zombie_only_process_group_is_not_busy() {
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .expect("spawn true");
+        let pgid = i32::try_from(child.id()).expect("pid fits");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_group_has_live_member(pgid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an unreaped, exited leader still counts as running work"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.wait().expect("reap");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_keeps_background_processes_when_reaping_is_disabled() {
+        let (tool, workspace) = background_sleeper_tool(false, Duration::from_secs(2));
+
+        let result = tool
+            .execute(json!({ "command": background_sleeper_command() }))
+            .await
+            .expect("a returning command should produce a result");
+        assert!(result.success, "{:?}", result.error);
+
+        let pid = read_descendant_pid(&workspace.path().join("descendant.pid")).await;
+        // An operator who opted out is running detached daemons on purpose, so
+        // the sleeper must still be there after the call returned.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let survived = descendant_running(pid);
+        if survived {
+            // SAFETY: kill only signals the PID the descendant itself reported.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(survived, "descendant {pid} was reaped despite the opt-out");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_reap_refuses_degenerate_and_self_process_groups() {
+        // SAFETY: `getpgrp()` reads this process's own group id and takes no
+        // arguments or pointers.
+        let own = unsafe { libc::getpgrp() };
+        assert!(!is_foreign_process_group(0));
+        assert!(!is_foreign_process_group(-own));
+        assert!(!is_foreign_process_group(own));
+        assert!(is_foreign_process_group(own + 1));
+    }
+
+    /// Nothing to sweep must cost nothing. The grace exists to bound a
+    /// background child, not to be paid by every command, so a command that
+    /// leaves no one behind has to come back long before the grace would end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_returns_without_waiting_out_the_grace_when_nothing_survives() {
+        let (tool, _workspace) = background_sleeper_tool(true, Duration::from_secs(8));
+        let started = tokio::time::Instant::now();
+
+        let result = tool
+            .execute(json!({ "command": "echo quick" }))
+            .await
+            .expect("a plain command should produce a result");
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("quick"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a command with no background work waited {:?} of its 8s grace",
+            started.elapsed()
+        );
+    }
+
+    /// The sweep has to run before the drains, not after. A background child
+    /// inherits the tool's pipes, so draining first would spend the post-exit
+    /// drain budget waiting on a process the sweep is about to kill — and the
+    /// returned command would be held up by both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_sweeps_the_group_before_draining_a_descendant_held_pipe() {
+        let (tool, workspace) = background_sleeper_tool(true, Duration::from_secs(30));
+        let started = tokio::time::Instant::now();
+
+        let result = tool
+            .execute(json!({ "command": background_sleeper_command() }))
+            .await
+            .expect("a returning command should produce a result");
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            started.elapsed() < POST_EXIT_DRAIN,
+            "the call waited {:?} for a pipe the sweep should have ended first",
+            started.elapsed()
+        );
+        let pid = read_descendant_pid(&workspace.path().join("descendant.pid")).await;
+        assert!(
+            await_descendant_exit(pid, Duration::from_secs(5)).await,
+            "descendant {pid} outlived the command that returned"
+        );
     }
 
     #[cfg(unix)]
