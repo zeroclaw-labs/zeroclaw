@@ -9,7 +9,7 @@ import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
 import { PlannedCallsEditor } from '@/components/SopCalls';
 import SopStepList from '@/components/SopStepList';
-import { t } from '@/lib/i18n';
+import { t, optionalTranslation } from '@/lib/i18n';
 import { loadAgentPickerSummaries } from '@/lib/agents';
 import {
   listSops,
@@ -645,11 +645,9 @@ function blankTrigger(
   return base as unknown as SopTrigger;
 }
 
-/// i18n lookup with a fallback: `t()` returns the key itself when no
-/// translation exists, so detect that and fall back instead of leaking keys.
+// Registry-defined fields can have optional labels, hints and placeholders.
 function tOr(key: string, fallback: string | null): string | null {
-  const value = t(key);
-  return value === key ? fallback : value;
+  return optionalTranslation(key) ?? fallback;
 }
 
 function triggerFieldLabel(field: string): string {

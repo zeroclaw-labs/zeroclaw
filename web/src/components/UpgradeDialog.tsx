@@ -52,7 +52,7 @@ const PHASE_LABELS = [
   'upgrade.phase.verify',
   'upgrade.phase.swap',
   'upgrade.phase.cleanup',
-];
+] as const;
 
 const UPGRADE_POLL_MS = 800;
 const RESTART_POLL_MS = 2000;
