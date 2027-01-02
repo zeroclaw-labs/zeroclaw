@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use zeroclaw::{AgentsCommands, ChannelsCommands, ProvidersCommands};
 use zeroclaw_config::alias_refs::{
-    self, AliasKind, CascadeError, CascadePolicy, ProviderCategory, RenameError,
+    self, AliasKind, CascadeError, CascadePolicy, ProviderCategory, RenameError, section_path,
 };
 use zeroclaw_config::schema::Config;
 
@@ -39,36 +39,11 @@ fn mta(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
 }
 
 fn parse_provider_category(category: &str) -> Result<ProviderCategory> {
-    match category {
-        "models" => Ok(ProviderCategory::Models),
-        "tts" => Ok(ProviderCategory::Tts),
-        "transcription" => Ok(ProviderCategory::Transcription),
-        other => bail!(
-            "{}",
-            mta(
-                "cli-alias-unknown-provider-category",
-                &[("category", other)],
-                "unknown provider category `{$category}` (expected models | tts | transcription)"
-            )
-        ),
-    }
-}
-
-/// The map-key section path for a kind (e.g. `agents`, `providers.models.anthropic`,
-/// `channels.discord`).
-fn section_path(kind: &AliasKind) -> String {
-    match kind {
-        AliasKind::Agent => "agents".to_string(),
-        AliasKind::Provider { category, family } => {
-            let cat = match category {
-                ProviderCategory::Models => "models",
-                ProviderCategory::Tts => "tts",
-                ProviderCategory::Transcription => "transcription",
-            };
-            format!("providers.{cat}.{family}")
-        }
-        AliasKind::Channel { channel_type } => format!("channels.{channel_type}"),
-    }
+    ProviderCategory::parse(category).ok_or_else(|| anyhow::Error::msg(mta(
+        "cli-alias-unknown-provider-category",
+        &[("category", category)],
+        "unknown provider category `{$category}` (expected models | tts | transcription | image_gen)"
+    )))
 }
 
 fn list_section(config: &Config, section: &str) -> Result<()> {
@@ -204,7 +179,6 @@ fn delete_config(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let section = section_path(kind);
     if dry_run {
         print_impact(kind, alias, config);
         return Ok(());
@@ -909,38 +883,36 @@ fn warn_agent_owned_state() {
 
 // ── providers ─────────────────────────────────────────────────────────────────
 
+fn provider_aliases(config: &Config, filter: Option<ProviderCategory>) -> Vec<String> {
+    // Categories are typed structs. Only their family maps have alias keys.
+    let mut aliases = Vec::new();
+    for section in Config::map_key_sections() {
+        let Some(AliasKind::Provider { category, .. }) =
+            alias_refs::alias_kind_for_map_path(section.path)
+        else {
+            continue;
+        };
+        if filter.is_some_and(|selected| selected != category) {
+            continue;
+        }
+        if let Some(keys) = config.get_map_keys(section.path) {
+            let prefix = section.path.trim_start_matches("providers.");
+            aliases.extend(keys.into_iter().map(|key| format!("{prefix}.{key}")));
+        }
+    }
+    aliases.sort();
+    aliases
+}
+
 pub async fn handle_providers(cmd: ProvidersCommands, config: &mut Config) -> Result<()> {
     match cmd {
         ProvidersCommands::List { category } => {
-            let cats = match category {
-                Some(c) => vec![parse_provider_category(&c)?],
-                None => vec![
-                    ProviderCategory::Models,
-                    ProviderCategory::Tts,
-                    ProviderCategory::Transcription,
-                ],
-            };
-            for cat in cats {
-                let cat_name = match cat {
-                    ProviderCategory::Models => "models",
-                    ProviderCategory::Tts => "tts",
-                    ProviderCategory::Transcription => "transcription",
-                };
-                // Enumerate families under this category, then their aliases.
-                if let Some(families) = config.get_map_keys(&format!("providers.{cat_name}")) {
-                    let mut families = families;
-                    families.sort();
-                    for family in families {
-                        if let Some(mut aliases) =
-                            config.get_map_keys(&format!("providers.{cat_name}.{family}"))
-                        {
-                            aliases.sort();
-                            for a in aliases {
-                                println!("{cat_name}.{family}.{a}");
-                            }
-                        }
-                    }
-                }
+            let filter = category
+                .as_deref()
+                .map(parse_provider_category)
+                .transpose()?;
+            for alias in provider_aliases(config, filter) {
+                println!("{alias}");
             }
             Ok(())
         }
@@ -1066,6 +1038,52 @@ mod tests {
             ProviderCategory::Transcription
         );
         assert!(parse_provider_category("bogus").is_err());
+    }
+
+    #[test]
+    fn image_provider_aliases_are_listed_and_filtered_by_category() {
+        let mut config = Config::default();
+        let category = parse_provider_category("image_gen").unwrap();
+        let path = section_path(&AliasKind::Provider {
+            category,
+            family: "openai".into(),
+        });
+        assert_eq!(path, "providers.image_gen.openai");
+        for name in ["studio", "local"] {
+            assert!(config.create_map_key(&path, name).unwrap());
+        }
+        assert!(
+            config
+                .create_map_key("providers.models.openai", "chat")
+                .unwrap()
+        );
+        let images = ["image_gen.openai.local", "image_gen.openai.studio"];
+        assert_eq!(provider_aliases(&config, Some(category)), images);
+        let all = provider_aliases(&config, None);
+        assert!(
+            images
+                .iter()
+                .all(|image| all.iter().any(|alias| alias == image))
+        );
+        assert!(all.iter().any(|alias| alias == "models.openai.chat"));
+    }
+
+    #[test]
+    fn image_provider_cli_rename_and_delete_preserve_selection() {
+        let mut config = Config::default();
+        let kind = AliasKind::Provider {
+            category: parse_provider_category("image_gen").unwrap(),
+            family: "openai".into(),
+        };
+        create_entry(&mut config, &section_path(&kind), "local").unwrap();
+        config.image_gen.provider = Some("openai.local".into());
+        rename_config(&mut config, &kind, "local", "studio").unwrap();
+        assert_eq!(config.image_gen.provider.as_deref(), Some("openai.studio"));
+        assert!(delete_config(&mut config, &kind, "studio", false, true).is_err());
+        assert!(config.providers.image_gen.openai.contains_key("studio"));
+        config.image_gen.provider = None;
+        delete_config(&mut config, &kind, "studio", false, true).unwrap();
+        assert!(config.providers.image_gen.openai.is_empty());
     }
 
     #[test]
