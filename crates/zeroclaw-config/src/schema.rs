@@ -1,3 +1,4 @@
+pub use crate::simplex::SimplexConfig;
 // Historical schema typed lenses for migration. Each module is frozen after
 // its corresponding version ships; only their `migrate(self) -> ...` methods
 // are referenced at runtime by `crate::migration`.
@@ -13937,10 +13938,11 @@ pub const CHANNEL_REQUIRED_CREDENTIALS: &[(&str, &[&str])] = &[
 ];
 
 /// Fields Quickstart may collect that are not individually required:
-/// regional selection and alternative authentication modes. Matrix requires
+/// transport settings, regional selection and alternative auth modes. Matrix requires
 /// at least one auth mode, which `apply_channels` enforces as a disjunction.
 pub const CHANNEL_OPTIONAL_CREDENTIALS: &[(&str, &[&str])] = &[
     ("lark", &["use_feishu"]),
+    ("simplex", &["websocket_url", "managed_cli"]),
     ("matrix", &["access_token", "user_id", "password"]),
 ];
 
@@ -19406,6 +19408,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub signal: HashMap<String, SignalConfig>,
+    /// SimpleX CLI instances (`[channels.simplex.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub simplex: HashMap<String, SimplexConfig>,
     /// WhatsApp channel instances (`[channels.whatsapp.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -19707,6 +19713,13 @@ impl ChannelsConfig {
                 configured: !self.matrix.is_empty(),
             },
             ChannelInfo {
+                kind: "simplex",
+                config_key: "simplex",
+                name: <SimplexConfig as crate::traits::ChannelConfig>::name(),
+                desc: <SimplexConfig as crate::traits::ChannelConfig>::desc(),
+                configured: !self.simplex.is_empty(),
+            },
+            ChannelInfo {
                 kind: "signal",
                 config_key: "signal",
                 name: "Signal",
@@ -19972,6 +19985,7 @@ impl ChannelsConfig {
             "matrix" => excluded!(matrix),
             "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
+            "simplex" => excluded!(simplex),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
             "sendblue" => excluded!(sendblue),
@@ -20020,6 +20034,7 @@ impl ChannelsConfig {
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
             || self.signal.values().any(|c| c.enabled)
+            || self.simplex.values().any(|c| c.enabled)
             || self.whatsapp.values().any(|c| c.enabled)
             || self.linq.values().any(|c| c.enabled)
             || self.sendblue.values().any(|c| c.enabled)
@@ -20057,7 +20072,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 38] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 39] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -20069,6 +20084,7 @@ impl ChannelsConfig {
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
             ("signal", !self.signal.is_empty(), true),
+            ("simplex", !self.simplex.is_empty(), true),
             ("whatsapp", !self.whatsapp.is_empty(), true),
             ("linq", !self.linq.is_empty(), true),
             ("sendblue", !self.sendblue.is_empty(), true),
@@ -20170,6 +20186,7 @@ impl Default for ChannelsConfig {
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
             sendblue: HashMap::new(),
@@ -30229,6 +30246,9 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
+        for (alias, channel) in &self.channels.simplex {
+            channel.validate(alias)?;
+        }
         for (alias, xmpp) in &self.channels.xmpp {
             if !xmpp.enabled {
                 continue;
@@ -44182,6 +44202,7 @@ auto_save = true
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
                 signal: HashMap::new(),
+                simplex: HashMap::new(),
                 whatsapp: HashMap::new(),
                 linq: HashMap::new(),
                 sendblue: HashMap::new(),
@@ -47344,6 +47365,7 @@ access_token = "tok"
                 },
             )]),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
             sendblue: HashMap::new(),
@@ -48008,6 +48030,7 @@ allowed_numbers = ["+1", "+2"]
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::from([(
                 "default".to_string(),
                 WhatsAppConfig {

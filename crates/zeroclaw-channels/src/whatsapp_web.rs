@@ -2995,6 +2995,7 @@ impl WhatsAppWebChannel {
                 references: Vec::new(),
                 merged_message_ids: Vec::new(),
                 voice_origin: false,
+                control: None,
             })
             .await
         {
@@ -6263,6 +6264,7 @@ fn vote_message(
         merged_message_ids: Vec::new(),
         // A vote is not spoken input.
         voice_origin: false,
+        control: None,
     }
 }
 
