@@ -98,6 +98,9 @@ export function Select({
       if (!open) return setOpen(true);
       const opt = options[active];
       if (opt) choose(opt.value);
+    } else if (e.key === "Tab") {
+      // Close without consuming Tab; the browser moves to the next control.
+      setOpen(false);
     } else if (e.key === "Escape") {
       if (open) {
         e.preventDefault();
@@ -107,7 +110,13 @@ export function Select({
   };
 
   return (
-    <div ref={rootRef} className={`relative ${className}`}>
+    <div
+      ref={rootRef}
+      className={`relative ${className}`}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         ref={btnRef}
         id={id}
@@ -116,6 +125,7 @@ export function Select({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-activedescendant={open && options[active] ? `${listboxId}-${active}` : undefined}
         aria-label={ariaLabel}
         onClick={() => setOpen((o) => !o)}
         onKeyDown={onKeyDown}
@@ -131,6 +141,11 @@ export function Select({
           ref={listRef}
           id={listboxId}
           role="listbox"
+          tabIndex={-1}
+          // Keep focus on the trigger while selecting or scrolling the popup.
+          onMouseDown={(e) => {
+            if (e.button === 0) e.preventDefault();
+          }}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {options.map((o, i) => {
@@ -141,6 +156,8 @@ export function Select({
                 <button
                   type="button"
                   role="option"
+                  id={`${listboxId}-${i}`}
+                  tabIndex={-1}
                   aria-selected={sel}
                   data-idx={i}
                   onMouseMove={() => setActive(i)}
