@@ -7702,8 +7702,25 @@ mod tests {
         assert!(!written.contains("anthropic.default"));
     }
 
-    #[tokio::test]
-    async fn image_provider_gateway_rename_and_delete_preserve_selected_profile() {
+    #[test]
+    fn image_provider_gateway_rename_and_delete_preserve_selected_profile() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        image_provider_gateway_rename_and_delete_preserve_selected_profile_body(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn image_provider_gateway_rename_and_delete_preserve_selected_profile_body() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
         config.image_gen.enabled = true;

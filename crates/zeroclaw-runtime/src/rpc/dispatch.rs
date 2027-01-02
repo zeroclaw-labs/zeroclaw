@@ -49658,8 +49658,26 @@ mod tests {
     /// `config/set`, `config/set-many` and a raw `config/set` frame, for one
     /// secret of each kind. Each write is refused as a placeholder and the
     /// stored value is unchanged.
-    #[tokio::test]
-    async fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret() {
+    #[test]
+    fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret_body(
+                        ),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret_body() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut cfg = make_secret_test_config(&tmp);
         cfg.create_map_key("channels.gmail_push", "review").unwrap();
