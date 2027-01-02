@@ -19,7 +19,7 @@ import {
   isValidCronExpression,
 } from '@/lib/cron';
 import { t } from '@/lib/i18n';
-import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import { Badge, BoolSwitch, Button, Card, PageHeader } from '@/components/ui';
 import CronFieldsInput from '@/components/CronFieldsInput';
 import ToolPicker from '@/components/ToolPicker';
 import type { CronJob, CronRun } from '@/types/api';
@@ -335,12 +335,12 @@ export default function Cron() {
     });
   };
 
-  const toggleCatchUp = async () => {
-    if (!settings) return;
+  const toggleCatchUp = async (next: boolean) => {
+    if (!settings || togglingCatchUp) return;
     setTogglingCatchUp(true);
     try {
       const updated = await patchCronSettings({
-        catch_up_on_startup: !settings.catch_up_on_startup,
+        catch_up_on_startup: next,
       });
       setSettings(updated);
     } catch (err: unknown) {
@@ -619,8 +619,8 @@ export default function Cron() {
       />
 
       {settings && (
-        <Card className="px-4 py-3 flex items-center justify-between">
-          <div>
+        <Card className="px-4 py-3 flex items-center justify-between gap-3">
+          <div className="min-w-0 break-words">
             <span className="text-sm font-medium text-pc-text">
               {t('cron.catch_up_title')}
             </span>
@@ -628,24 +628,12 @@ export default function Cron() {
               {t('cron.catch_up_description')}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={toggleCatchUp}
+          <BoolSwitch
+            label={t('cron.catch_up_title')}
+            value={settings.catch_up_on_startup}
             disabled={togglingCatchUp}
-            aria-pressed={settings.catch_up_on_startup}
-            className="relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base disabled:opacity-40 cursor-pointer"
-            style={settings.catch_up_on_startup
-              ? { background: 'var(--pc-accent)' }
-              : { background: 'var(--pc-text-muted)' }
-            }
-          >
-            <span
-              className={`inline-block h-4 w-4 rounded-full bg-white transition-transform duration-200 ${settings.catch_up_on_startup
-                  ? 'translate-x-6'
-                  : 'translate-x-1'
-                }`}
-            />
-          </button>
+            onChange={toggleCatchUp}
+          />
         </Card>
       )}
 
