@@ -4,6 +4,8 @@
 //! dispatch is the other SubAgent spawn site; both funnel through
 
 use crate::agent::loop_::AgentRunOverrides;
+use crate::control_plane::task_registry::OwnedTask;
+use crate::control_plane::{TaskKind, TaskRecord, TaskStatus};
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::security::SecurityPolicy;
 use crate::security::policy::ToolOperation;
@@ -568,14 +570,15 @@ impl Tool for SpawnSubagentTool {
         let parent_alias = subagent_ctx.parent_alias.clone();
 
         let cp_task_id = run_id.clone();
-        if let Some(cp) = crate::control_plane::control_plane() {
-            let _ = cp
+        let mut settlement = None;
+        if let Some(cp) = crate::control_plane::control_plane()
+            && cp
                 .store
-                .create(crate::control_plane::TaskRecord {
+                .create(TaskRecord {
                     id: cp_task_id.clone(),
-                    kind: crate::control_plane::TaskKind::Subagent,
+                    kind: TaskKind::Subagent,
                     agent: self.parent_alias.clone(),
-                    status: crate::control_plane::TaskStatus::Running,
+                    status: TaskStatus::Running,
                     owner_pid: std::process::id(),
                     owner_boot_id: cp.boot_id.clone(),
                     heartbeat_at: None,
@@ -591,7 +594,31 @@ impl Tool for SpawnSubagentTool {
                     started_at: chrono::Utc::now().to_rfc3339(),
                     finished_at: None,
                 })
-                .await;
+                .await
+                .is_ok()
+        {
+            // Only the status writer is detached. Dropping the inline child
+            // (e.g. when a peer turn is cancelled) closes the sender, so the
+            // registered row can settle even when execute never resumes.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (attempted, ready) = tokio::sync::oneshot::channel();
+            let task = OwnedTask {
+                id: cp_task_id.clone(),
+                owner_pid: std::process::id(),
+                owner_boot_id: cp.boot_id.clone(),
+            };
+            zeroclaw_spawn::spawn!(async move {
+                let (status, output, error) = rx.await.unwrap_or_else(|_| {
+                    (
+                        TaskStatus::Cancelled,
+                        None,
+                        Some("subagent wait dropped".into()),
+                    )
+                });
+                task.settle(cp.store.as_ref(), status, output, error, Some(attempted))
+                    .await;
+            });
+            settlement = Some((tx, ready));
         }
 
         // A bound parent passes its capabilities and principal to the child,
@@ -650,27 +677,27 @@ impl Tool for SpawnSubagentTool {
         let scoped_turn =
             zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, subagent_turn);
         let scoped_turn = zeroclaw_api::TOOL_LOOP_INGRESS.scope(parent_ingress, scoped_turn);
+        let scoped_turn = async {
+            if settlement.is_some() {
+                zeroclaw_spawn::scope_durable_task_id(Some(cp_task_id.clone()), scoped_turn).await
+            } else {
+                scoped_turn.await
+            }
+        };
         let run_result =
             run_with_subagent_timeout(scoped_turn, &self.parent_alias, timeout_secs).await;
 
-        // Supervision: mirror the subagent's terminal state into the control-plane.
-        if let Some(cp) = crate::control_plane::control_plane() {
-            let (status, output, error) = match &run_result {
-                Ok(resp) => (
-                    crate::control_plane::TaskStatus::Completed,
-                    Some(resp.clone()),
-                    None,
-                ),
+        if let Some((tx, ready)) = settlement {
+            let terminal = match &run_result {
+                Ok(resp) => (TaskStatus::Completed, Some(resp.clone()), None),
                 Err(e) => (
-                    crate::control_plane::TaskStatus::Failed,
+                    TaskStatus::Failed,
                     None,
                     Some(format!("subagent run failed: {e}")),
                 ),
             };
-            let _ = cp
-                .store
-                .update_status(&cp_task_id, status, output, error)
-                .await;
+            let _ = tx.send(terminal);
+            ready.await?;
         }
 
         match run_result {
