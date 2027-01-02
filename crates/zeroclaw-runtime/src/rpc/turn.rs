@@ -181,6 +181,7 @@ where
 /// task. Task-local state established by the caller would not cross
 /// `zeroclaw_spawn::spawn!`; this handle does. The caller retains another clone
 /// and reads [`TurnEvidenceCapture::snapshot`] after the returned outcome.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_turn_prepared_with_evidence<F, Fut, P, Prep>(
     agent: Arc<Mutex<Agent>>,
     prompt: String,

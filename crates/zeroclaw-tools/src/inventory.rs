@@ -719,6 +719,10 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "opencode_cli" => config.opencode_cli.enabled,
             "linkedin" => config.linkedin.enabled,
             "image_gen" => config.image_gen.enabled,
+            // The factory registers reflection only when the constructed
+            // memory reports the Hindsight role, which requires the
+            // exclusive Hindsight backend; reserve the name alongside it.
+            "hindsight_reflect" => config.memory.backend.trim() == "hindsight",
             "file_upload" => config
                 .file_upload
                 .url

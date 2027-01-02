@@ -2699,10 +2699,17 @@ mod tests {
     #[test]
     fn memory_kind_keys_exclude_mariadb() {
         let kinds = memory_kind_keys();
-        let expected: Vec<String> = ["sqlite", "markdown", "postgres", "qdrant", "none"]
-            .iter()
-            .map(|kind| (*kind).to_string())
-            .collect();
+        let expected: Vec<String> = [
+            "sqlite",
+            "markdown",
+            "postgres",
+            "qdrant",
+            "hindsight",
+            "none",
+        ]
+        .iter()
+        .map(|kind| (*kind).to_string())
+        .collect();
         assert_eq!(kinds, expected);
         assert!(
             !kinds.iter().any(|kind| kind == "mariadb"),
