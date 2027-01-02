@@ -689,6 +689,8 @@ impl RunOverlay {
             SopRunStatus::Completed | SopRunStatus::Failed | SopRunStatus::Cancelled
         );
         let waiting = run.status == SopRunStatus::WaitingApproval;
+        // Existing clients use this flag to offer checkpoint decisions.
+        // The status field alone identifies an operator pause.
         let paused = run.status == SopRunStatus::PausedCheckpoint;
 
         let nodes = graph
@@ -1077,6 +1079,17 @@ mod tests {
             started_at: "2026-01-01T00:00:00Z".into(),
             completed_at: None,
             tool_calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn operator_pause_overlay_keeps_the_reason_and_claim_phase_distinct() {
+        let graph = SopGraph::from_sop(&sop(vec![step(1, "a")]));
+        for status in [SopRunStatus::PauseRequested, SopRunStatus::PausedByOperator] {
+            let overlay = RunOverlay::project(&graph, &run(status, 1, vec![]));
+            assert_eq!(overlay.status, status);
+            assert!(!overlay.paused);
+            assert!(!overlay.waiting);
         }
     }
 
