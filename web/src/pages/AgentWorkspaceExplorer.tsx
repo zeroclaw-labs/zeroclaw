@@ -22,7 +22,9 @@ import {
   type BrowseEntry,
 } from '@/lib/api';
 import { Button, Card, ConfirmDialog } from '@/components/ui';
+import { rasterSource } from './workspaceRaster';
 import { t } from '@/lib/i18n';
+import { workspaceBytes } from './workspaceBytes';
 
 /**
  * Minimal in-app prompt modal — a token-themed, focus-trapped replacement for
@@ -152,6 +154,35 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
 }
 
+function FilePreview({ file, bytes, path }: {
+  file: AgentWorkspaceFileRead;
+  bytes: Uint8Array;
+  path: string;
+}) {
+  const image = useMemo(() => rasterSource(file, bytes), [file, bytes]);
+  const [failed, setFailed] = useState<AgentWorkspaceFileRead>();
+  if (image && failed !== file) {
+    return (
+      <img
+        className="mx-auto block h-auto max-w-full"
+        src={image}
+        decoding="async"
+        alt={path}
+        onError={() => setFailed(file)}
+      />
+    );
+  }
+  if (file.is_text) {
+    return <pre className="text-xs font-mono whitespace-pre-wrap break-words text-pc-text">{file.content}</pre>;
+  }
+  return (
+    <p className="text-sm text-pc-text-muted">
+      {t('workspace.binary_file_prefix')} ({formatBytes(file.size)}).{' '}
+      {t('workspace.binary_file_suffix')}
+    </p>
+  );
+}
+
 function describeError(e: unknown): string {
   if (e instanceof ApiError) {
     return `[${e.envelope.code}] ${e.envelope.message}`;
@@ -168,6 +199,7 @@ export default function AgentWorkspaceExplorer() {
   const [reloadTick, setReloadTick] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [viewer, setViewer] = useState<AgentWorkspaceFileRead | null>(null);
+  const bytes = useMemo(() => viewer && workspaceBytes(viewer), [viewer]);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const previewRequest = useRef(0);
@@ -200,6 +232,16 @@ export default function AgentWorkspaceExplorer() {
     };
   }, [alias, cwd, reloadTick]);
 
+  // Reset only if the deletion actually cleared the selection. A later
+  // click while the delete was pending may already own a different read.
+  useEffect(() => {
+    if (selected !== null) return;
+    previewRequest.current++;
+    setViewer(null);
+    setViewerLoading(false);
+    setViewerError(null);
+  }, [selected]);
+
   const parent = useMemo(() => {
     if (!cwd) return null;
     const idx = cwd.lastIndexOf('/');
@@ -215,7 +257,9 @@ export default function AgentWorkspaceExplorer() {
     setViewerError(null);
     try {
       const r = await readAgentWorkspaceFile(alias, full);
-      if (request === previewRequest.current) setViewer(r);
+      if (request !== previewRequest.current) return;
+      if (r?.path !== full) setViewerError(t('workspace.invalid_file'));
+      else setViewer(r);
     } catch (e) {
       if (request === previewRequest.current) setViewerError(describeError(e));
     } finally {
@@ -230,7 +274,7 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await deleteAgentWorkspacePath(alias, full);
-      setSelected((current) => (current === full ? null : current));
+      setSelected((current) => (current === full || current?.startsWith(`${full}/`) ? null : current));
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
@@ -281,7 +325,10 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await moveAgentWorkspacePath(alias, from, to);
-      setSelected((current) => (current === from ? to : current));
+      setSelected((current) => {
+        if (current === from) return to;
+        return current?.startsWith(`${from}/`) ? to + current.slice(from.length) : current;
+      });
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
@@ -436,7 +483,7 @@ export default function AgentWorkspaceExplorer() {
                 <code className="flex-1 min-w-0 truncate font-mono text-pc-text">
                   {selected}
                 </code>
-                {viewer && (
+                {viewer && bytes && (
                   <span className="text-pc-text-faint">
                     {formatBytes(viewer.size)} · {viewer.encoding}
                   </span>
@@ -445,21 +492,12 @@ export default function AgentWorkspaceExplorer() {
               <div className="flex-1 overflow-auto p-4">
                 {viewerLoading ? (
                   <div className="h-5 w-5 border-2 rounded-full animate-spin border-pc-border border-t-pc-accent" />
-                ) : viewerError ? (
-                  <p className="text-sm text-status-error">
-                    {viewerError}
+                ) : viewerError || (viewer && !bytes) ? (
+                  <p role="alert" className="text-sm text-status-error">
+                    {viewerError || t('workspace.invalid_file')}
                   </p>
-                ) : viewer ? (
-                  viewer.is_text ? (
-                    <pre className="text-xs font-mono whitespace-pre-wrap break-words text-pc-text">
-                      {viewer.content}
-                    </pre>
-                  ) : (
-                    <p className="text-sm text-pc-text-muted">
-                      {t('workspace.binary_file_prefix')} ({formatBytes(viewer.size)}).{' '}
-                      {t('workspace.binary_file_suffix')}
-                    </p>
-                  )
+                ) : viewer && bytes ? (
+                  <FilePreview file={viewer} bytes={bytes} path={selected} />
                 ) : null}
               </div>
             </>

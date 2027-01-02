@@ -1189,6 +1189,7 @@ const translations = {
     'workspace.delete_title': "Delete?",
     'workspace.delete_title_prefix': "Delete",
     'workspace.empty': "(empty)",
+    'workspace.invalid_file': "Could not verify the file contents. Select the file again.",
     'workspace.error_folder_name_dotdot': "Folder name cannot contain '..'",
     'workspace.error_rename_dotdot': "Rename target cannot contain '..'",
     'workspace.folder_name_placeholder': "folder-name",
