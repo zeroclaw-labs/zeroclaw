@@ -932,6 +932,36 @@ impl SessionBackend for SessionStore {
         self.append(session_key, message)
     }
 
+    /// One buffer under one guard, cut back to the previous length if the
+    /// write fails: taking rows back one by one could remove a row another
+    /// writer appended in between.
+    fn append_exchange(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+        let mut lines = Vec::new();
+        for message in messages {
+            serde_json::to_writer(&mut lines, message)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            lines.push(b'\n');
+        }
+        let _guard = self.mutation_guard()?;
+        let path = self.session_path(session_key);
+        validate_jsonl_session_file_path(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let previous = file.metadata()?.len();
+        if let Err(error) = file.write_all(&lines) {
+            drop(file);
+            // An append-mode handle may not truncate on every platform.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(previous)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn append_authorized(
         &self,
         session_key: &str,
@@ -1657,13 +1687,86 @@ mod tests {
         assert_eq!(messages[1].content, "hi there");
     }
 
-    /// One line per message with no transaction around them: a failure part
-    /// way can leave part of an exchange behind, so the store promises nothing.
+    /// The rows go out in one write, but a crash part way through it, or a
+    /// rollback that itself fails, can leave part of an exchange behind, so the
+    /// store promises nothing.
     #[test]
     fn append_exchange_is_not_declared_atomic() {
         let tmp = TempDir::new().unwrap();
         let store = SessionStore::new(tmp.path()).unwrap();
         assert!(!store.append_exchange_is_atomic());
+    }
+
+    #[test]
+    fn append_exchange_adds_every_row_after_what_is_already_stored() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let key = "exchange_rows";
+        store.append(key, &ChatMessage::user("earlier")).unwrap();
+
+        store
+            .append_exchange(
+                key,
+                &[
+                    ChatMessage::user("question\nwith a second line"),
+                    ChatMessage::assistant("answer"),
+                ],
+            )
+            .unwrap();
+
+        let loaded = store.try_load(key).unwrap();
+        let texts: Vec<&str> = loaded.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, ["earlier", "question\nwith a second line", "answer"]);
+        let raw = std::fs::read_to_string(store.session_path(key)).unwrap();
+        assert_eq!(raw.lines().count(), 3, "one line per message");
+    }
+
+    #[test]
+    fn append_exchange_creates_the_session_when_there_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append_exchange(
+                "fresh",
+                &[ChatMessage::user("q"), ChatMessage::assistant("a")],
+            )
+            .unwrap();
+        assert_eq!(store.try_load("fresh").unwrap().len(), 2);
+    }
+
+    /// The exchange is appended, never a rewrite of the file: a row another
+    /// handle wrote after this one last read stays where it is.
+    #[test]
+    fn append_exchange_keeps_a_row_another_store_handle_wrote() {
+        let tmp = TempDir::new().unwrap();
+        let key = "two_handles";
+        let ours = SessionStore::new(tmp.path()).unwrap();
+        let theirs = SessionStore::new(tmp.path()).unwrap();
+        ours.append(key, &ChatMessage::user("first")).unwrap();
+        let _stale_read = ours.try_load(key).unwrap();
+        theirs
+            .append(key, &ChatMessage::user("written by another handle"))
+            .unwrap();
+
+        ours.append_exchange(
+            key,
+            &[
+                ChatMessage::user("question"),
+                ChatMessage::assistant("answer"),
+            ],
+        )
+        .unwrap();
+
+        let texts: Vec<String> = ours
+            .try_load(key)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(
+            texts,
+            ["first", "written by another handle", "question", "answer"]
+        );
     }
 
     #[test]

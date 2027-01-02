@@ -86,7 +86,7 @@ impl A2aExecutor for GatewayA2aExecutor {
             Some(&session_id),
             Some(&self.alias),
             None,
-            Vec::new(),
+            zeroclaw_runtime::agent::loop_::PriorHistory::default(),
         )
         .await?;
 
