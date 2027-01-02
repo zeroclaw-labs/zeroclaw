@@ -76,6 +76,7 @@ class MeterSocket implements SessionSocket {
   disconnect(): void { this.connected = false; }
   sendMessage(): void { this.sentMessages += 1; }
   sendApprovalResponse(): void {}
+  sendAskResponse(): void {}
 }
 
 async function mountMeter(options: { conversationPerSocket?: boolean } = {}) {

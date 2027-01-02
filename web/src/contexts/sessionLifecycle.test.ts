@@ -194,6 +194,7 @@ class FakeSocket implements SessionSocket {
   disconnectCalls = 0;
   sent: string[] = [];
   approvalResponses: Array<{ requestId: string; decision: ApprovalDecision }> = [];
+  askResponses: Array<{ requestId: string; reply: { answer: string } | { dismissed: true } }> = [];
   private open = false;
 
   constructor(
@@ -211,6 +212,9 @@ class FakeSocket implements SessionSocket {
   }
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void {
     this.approvalResponses.push({ requestId, decision });
+  }
+  sendAskResponse(requestId: string, reply: { answer: string } | { dismissed: true }): void {
+    this.askResponses.push({ requestId, reply });
   }
   emitOpen(): void { this.open = true; this.onOpen?.(); }
   /** The close frame arrived, but its event hasn't been delivered yet. */
@@ -330,6 +334,7 @@ async function mountChat(
   runtime: FakeSessionRuntime,
   includeChat = false,
   reservedSessionIds?: readonly string[],
+  strictMode = false,
 ): Promise<MountedChat> {
   let currentContext: AgentContextValue | null = null;
   const drafts = new Map<string, string>();
@@ -346,8 +351,9 @@ async function mountChat(
 
   let renderer!: ReactTestRenderer;
   await act(async () => {
+    const wrap = (tree: React.ReactElement) => strictMode ? createElement(React.StrictMode, null, tree) : tree;
     renderer = create(
-      createElement(
+      wrap(createElement(
         MemoryRouter,
         null,
         createElement(
@@ -370,7 +376,7 @@ async function mountChat(
             ),
           },
         ),
-      ),
+      )),
       {
         createNodeMock: (element) => element.type === 'textarea'
           ? {
@@ -1198,6 +1204,210 @@ test('a late close from the previous session socket cannot clear the active appr
   // request when the socket that carried it goes away.
   await act(async () => { runtime.sockets[1]!.emitClose(1006); });
   assert.equal(mounted.context().pendingApproval, null);
+  await unmount(mounted.renderer);
+});
+
+test('an ask_request parks until the operator answers or dismisses it', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-1',
+      question: 'Deploy now?',
+      choices: ['Yes', 'No'],
+      timeout_secs: 30,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-1');
+  assert.deepEqual(mounted.context().pendingAsk?.choices, ['Yes', 'No']);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'No' }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses, [
+    { requestId: 'ask-1', reply: { answer: 'No' } },
+  ]);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-2',
+      question: 'What should I call this?',
+      choices: [],
+      timeout_secs: 60,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.choices.length, 0);
+  await act(async () => { mounted.context().respondToAsk({ dismissed: true }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses[1], {
+    requestId: 'ask-2',
+    reply: { dismissed: true },
+  });
+  await unmount(mounted.renderer);
+});
+
+test('a later ask_request waits behind the earlier unanswered question', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-1',
+      question: 'Deploy now?',
+      choices: ['Yes', 'No'],
+      timeout_secs: 30,
+    });
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-2',
+      question: 'What should I call this?',
+      choices: [],
+      timeout_secs: 60,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-1');
+  assert.deepEqual(mounted.context().pendingAsk?.choices, ['Yes', 'No']);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Yes' }); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-2');
+  assert.equal(mounted.context().pendingAsk?.choices.length, 0);
+  assert.deepEqual(runtime.sockets[0]!.askResponses, [
+    { requestId: 'ask-1', reply: { answer: 'Yes' } },
+  ]);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'notes' }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses[1], {
+    requestId: 'ask-2',
+    reply: { answer: 'notes' },
+  });
+  await unmount(mounted.renderer);
+});
+
+test('an expired banner cannot answer its successor and StrictMode sends one reply', async (t) => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true, undefined, true);
+  t.after(() => unmount(mounted.renderer));
+  const activeSocket = runtime.sockets.length - 1;
+  await openSocket(runtime, activeSocket);
+  await settle();
+  const socket = runtime.sockets[activeSocket]!;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  await act(async () => {
+    for (const id of ['A', 'B']) {
+      socket.emitMessage({
+        type: 'ask_request', request_id: id, question: id, choices: ['Yes', 'No'],
+        timeout_secs: id === 'A' ? 1 : 30,
+      });
+    }
+  });
+  const yesButton = () => mounted.renderer.root.findAllByType('button')
+    .find((button) => nodeText(button) === 'Yes')!;
+  const lateClick = yesButton().props.onClick;
+  await act(async () => { t.mock.timers.tick(1_500); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'B');
+  await act(async () => { lateClick(); });
+  assert.deepEqual(socket.askResponses, []);
+  assert.equal(mounted.context().pendingAsk?.requestId, 'B');
+  const click = yesButton().props.onClick;
+  await act(async () => {
+    click();
+    click();
+  });
+  assert.deepEqual(socket.askResponses, [{ requestId: 'B', reply: { answer: 'Yes' } }]);
+  assert.equal(mounted.context().pendingAsk, null);
+});
+
+test('a channel_message escalation is shown in the transcript', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'channel_message',
+      content: 'Agent Escalation\nSummary: Disk almost full',
+    });
+  });
+  const messages = mounted.context().messages;
+  const last = messages[messages.length - 1];
+  assert.equal(last?.content, 'Agent Escalation\nSummary: Disk almost full');
+  assert.equal(last?.notice, true);
+  await unmount(mounted.renderer);
+});
+
+test('a late close from the previous session socket cannot clear the active question', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  runtime.queueMessages('B', () => Promise.resolve(messagesResponse('B', true)));
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request', request_id: 'ask-A', question: 'Continue A?', timeout_secs: 120,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-A');
+  assert.equal(await goToSession(mounted, 'B'), true);
+  await settle();
+  assert.equal(mounted.context().pendingAsk, null);
+
+  await openSocket(runtime, 1);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'ask_request', request_id: 'ask-B', question: 'Continue B?', timeout_secs: 120,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-B');
+
+  await act(async () => { runtime.sockets[0]!.emitClose(1000); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-B');
+
+  await act(async () => { runtime.sockets[1]!.emitClose(1006); });
+  assert.equal(mounted.context().pendingAsk, null);
+  await unmount(mounted.renderer);
+});
+
+test('a refused submission reopens only the named question for retry', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+  const socket = runtime.sockets[0]!;
+  await act(async () => {
+    for (const id of ['A', 'B', 'C']) {
+      socket.emitMessage({
+        type: 'ask_request', request_id: id, question: id, choices: ['Yes', 'No'], timeout_secs: 30,
+      });
+    }
+  });
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Maybe' }); });
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Yes' }); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'C');
+  await act(async () => {
+    socket.emitMessage({
+      type: 'error', code: 'INVALID_ASK_RESPONSE', request_id: 'A',
+      message: 'ask_response requires a valid answer',
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'A');
+  await act(async () => { mounted.context().respondToAsk({ answer: 'No' }); });
+  assert.deepEqual(socket.askResponses, [
+    { requestId: 'A', reply: { answer: 'Maybe' } },
+    { requestId: 'B', reply: { answer: 'Yes' } },
+    { requestId: 'A', reply: { answer: 'No' } },
+  ]);
+  assert.equal(mounted.context().pendingAsk?.requestId, 'C');
   await unmount(mounted.renderer);
 });
 

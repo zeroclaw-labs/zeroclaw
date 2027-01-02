@@ -280,8 +280,10 @@ The client replies with either an answer or a dismissal:
 A response carries exactly one of `answer` or `dismissed: true`. An `answer`
 must be a non-empty string, and for a question with choices it must equal one of
 them. An invalid response gets an `error` frame with the code
-`INVALID_ASK_RESPONSE` and the question stays pending. A response for an unknown
-or expired `request_id` is ignored.
+`INVALID_ASK_RESPONSE` and the question stays pending. The error includes the
+question's `request_id` when available, so the client can offer a retry even
+if other questions are waiting. A response for an unknown or expired
+`request_id` is ignored.
 
 A message that needs no reply, such as an escalation sent without waiting,
 arrives as `channel_message`:

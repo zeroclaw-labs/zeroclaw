@@ -130,12 +130,13 @@ class ChatSocket implements SessionSocket {
   disconnect(): void { this.connected = false; }
   sendMessage(content: string): void { this.sent.push(content); }
   sendApprovalResponse(): void {}
+  sendAskResponse(): void {}
 }
 
 /** Exercise the real browser socket client while recording every session it opens. */
 class RoutedChatSocket {
   static readonly OPEN = 1;
-  readonly sent: Array<{ type: string; content: string }> = [];
+  readonly sent: Array<{ type: string; content?: string; capabilities?: string[] }> = [];
   readyState = 0;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
@@ -574,7 +575,10 @@ test('a fresh link reuses the mounted pane and puts q in the fresh draft once it
     assert.equal(chat.box().value, 'hello');
     assert.equal(chat.box().disabled, true);
     assert.deepEqual(chat.writes, [], 'the old turn is not aborted and no history is mutated');
-    assert.deepEqual(chat.sockets.flatMap((socket) => socket.sent), []);
+    assert.ok(
+      chat.sockets.every((socket) => socket.sent.every((frame) => frame.type === 'connect')),
+      'the old turn is not aborted and no chat message is sent',
+    );
 
     finishHydration();
     await settle();
@@ -614,12 +618,15 @@ test('a direct fresh link waits for storage capability and holds q through dicta
     assert.equal(new Set(chat.sockets.map((entry) => entry.session)).size, 2);
     chat.assertAddress('/agent/ops');
     assert.equal(chat.box().value, 'hello');
-    assert.deepEqual(socket.sent, []);
+    assert.deepEqual(socket.sent, [{ type: 'connect', capabilities: ['ask_user'] }]);
     await dictateThenPause(context, chat.activePane(), 'and my words');
     assert.equal(chat.box().value, 'hello and my words');
-    assert.deepEqual(socket.sent, []);
+    assert.deepEqual(socket.sent, [{ type: 'connect', capabilities: ['ask_user'] }]);
     await pressEnter(chat.box());
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words' }]);
+    assert.deepEqual(socket.sent, [
+      { type: 'connect', capabilities: ['ask_user'] },
+      { type: 'message', content: 'hello and my words' },
+    ]);
   } finally { await chat.unmount(); }
 });
 
@@ -632,7 +639,7 @@ test('a direct link without q opens one empty conversation', async () => {
     chat.assertAddress('/agent/ops?keep=1#notes');
     assert.equal(chat.box().value, '');
     assert.doesNotMatch(chat.activePane().textContent ?? '', /Earlier answer/);
-    assert.deepEqual(socket.sent, []);
+    assert.deepEqual(socket.sent, [{ type: 'connect', capabilities: ['ask_user'] }]);
   } finally { await chat.unmount(); }
 });
 
@@ -670,7 +677,7 @@ test('a gateway without stored conversations keeps the socket and prepends q to 
     chat.assertAddress('/agent/ops?keep=1#notes');
     assert.equal(chat.socket(), socket);
     assert.equal(chat.box().value, 'hello\nEarlier draft');
-    assert.deepEqual(socket.sent, []);
+    assert.deepEqual(socket.sent, [{ type: 'connect', capabilities: ['ask_user'] }]);
   } finally { await chat.unmount(); }
 });
 
@@ -687,7 +694,10 @@ test('a scoped per-socket conversation survives a fresh link with q', async () =
     await chat.go('/agent/ops/new?q=hello');
     chat.assertAddress('/agent/ops');
     assert.equal(chat.socket(), socket);
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft' }]);
+    assert.deepEqual(socket.sent, [
+      { type: 'connect', capabilities: ['ask_user'] },
+      { type: 'message', content: 'Earlier draft' },
+    ]);
     assert.match(chat.activePane().textContent ?? '', /Response on this socket/);
     assert.equal(chat.box().value, 'hello');
   } finally { await chat.unmount(); }
@@ -699,7 +709,7 @@ test('ordinary q opens the current conversation and fills its draft', async () =
     const socket = chat.socket();
     assert.equal(socket.session, previousOps);
     assert.equal(chat.box().value, 'hello\nEarlier draft');
-    assert.deepEqual(socket.sent, []);
+    assert.deepEqual(socket.sent, [{ type: 'connect', capabilities: ['ask_user'] }]);
     assert.equal(dom.location.pathname + dom.location.search + dom.location.hash, `${prefix}/agent/ops?keep=1#notes`);
   } finally { await chat.unmount(); }
 });

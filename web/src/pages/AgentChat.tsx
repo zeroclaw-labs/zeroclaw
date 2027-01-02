@@ -26,6 +26,7 @@ import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
+import AskBanner from '@/components/AskBanner';
 import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
@@ -247,6 +248,8 @@ export function AgentChatInner({
     abortSession,
     pendingApproval,
     respondToApproval,
+    pendingAsk,
+    respondToAsk,
     contextMaxTokens,
     contextModelWindow,
     contextInputTokens,
@@ -1145,6 +1148,10 @@ export function AgentChatInner({
       {/* Tool approval banner — supervised-mode consent prompt. */}
       {pendingApproval && (
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
+      )}
+
+      {pendingAsk && (
+        <AskBanner key={pendingAsk.requestId} pending={pendingAsk} onRespond={respondToAsk} />
       )}
 
       <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
