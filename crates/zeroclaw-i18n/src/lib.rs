@@ -2317,6 +2317,7 @@ mod tests {
             for key in [
                 "session-prompt-approval-description",
                 "session-prompt-approval-domain",
+                "session-prompt-approval-acp-domain",
                 "session-prompt-approval-binding-failed",
                 "session-prompt-approval-manager-unavailable",
                 "session-prompt-approval-channel-unavailable",

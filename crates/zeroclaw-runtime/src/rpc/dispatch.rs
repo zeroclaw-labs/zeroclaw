@@ -3500,10 +3500,12 @@ impl RpcDispatcher {
         }
         let store = Arc::clone(store);
         let session_id = session_id.to_string();
-        let retained = snapshot.retained_messages.clone();
+        let mut retained = snapshot.retained_messages.clone();
+        let prompts_enabled = self.ctx.config.read().acp.session_prompts_enabled;
         let breadcrumb = snapshot.breadcrumb;
         let current = self.spawn_handle();
         tokio::task::spawn_blocking(move || {
+            crate::agent::prompt::redact_acp_session_prompts(&mut retained, prompts_enabled);
             store.persist_retained_context_seed_authorized(
                 &session_id,
                 &retained,
@@ -8334,55 +8336,97 @@ impl RpcDispatcher {
         };
         // Run-once uses Chat persistence, but is not a durable primary turn:
         // sharing this helper must not grant the one-shot attachment capability.
-        let session_prompts_enabled = invocation == PromptInvocation::Primary
-            && matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
-            && self.ctx.config.read().channels.session_prompts_enabled;
-        // Take one configuration snapshot for the entire turn. Reading the
-        // live setting again below would let a reload produce an overlay/tool
-        // policy mismatch within one request.
-        let session_prompt_backend = if session_prompts_enabled {
-            self.ctx.session_backend.clone()
-        } else {
-            None
+        use crate::rpc::turn::SessionPromptAdmission;
+        use crate::rpc::types::ChatMode;
+        let session_prompts_enabled = invocation == PromptInvocation::Primary && {
+            let config = self.ctx.config.read();
+            match chat_mode {
+                ChatMode::Chat => config.channels.session_prompts_enabled,
+                ChatMode::Acp => config.acp.session_prompts_enabled,
+            }
         };
         let mut session_prompt_admission = None;
         let attachments = if session_prompts_enabled {
-            let snapshot = match session_prompt_backend.as_ref() {
-                Some(backend) => backend
-                    .admit_session_prompt_owner_authorized(&tool_loop_session_key, &|actual| {
-                        self.durable_effect_lease(
-                            Method::SessionPrompt,
-                            authorized
-                                .as_ref()
-                                .and_then(|record| record.owner.as_deref()),
-                            actual,
-                        )
-                        .map(|lease| {
-                            Box::new(lease)
-                                as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+            let snapshot = match chat_mode {
+                ChatMode::Acp => {
+                    let current = self.spawn_handle();
+                    let sid = sid.to_owned();
+                    let alias = agent_alias.clone();
+                    let expected_owner =
+                        authorized.as_ref().and_then(|record| record.owner.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let store = current.ctx.acp_session_store.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("ACP session store is not available")
+                        })?;
+                        store.admit_prompt_snapshot(&sid, &alias, |actual| {
+                            current.durable_effect_lease(
+                                Method::SessionPrompt,
+                                expected_owner.as_deref(),
+                                actual,
+                            )
                         })
-                        .map_err(session_effect_io_error)
                     })
-                    .and_then(|owner| {
-                        zeroclaw_infra::session_prompts::load_session_prompt_snapshot(
-                            backend.as_ref(),
-                            &owner,
-                        )
-                    })
+                    .await
+                    .map_err(anyhow::Error::new)
+                    .and_then(|result| result)
                     .map_err(|error| {
-                        session_effect_error(
-                            anyhow::Error::new(error),
-                            "Failed to load persistent session prompts",
-                        )
+                        session_effect_error(error, "Failed to load persistent ACP session prompts")
                     })
-                    .map(|snapshot| (Arc::clone(backend), snapshot)),
-                None => Err(rpc_err(
-                    INTERNAL_ERROR,
-                    "Persistent session prompts are enabled but the chat session backend is unavailable.",
-                )),
+                    .map(|snapshot| {
+                        snapshot.map(|(binding, rendered)| {
+                            (SessionPromptAdmission::Acp(binding), rendered)
+                        })
+                    })
+                }
+                ChatMode::Chat => match self.ctx.session_backend.as_ref() {
+                    Some(backend) => backend
+                        .admit_session_prompt_owner_authorized(&tool_loop_session_key, &|actual| {
+                            self.durable_effect_lease(
+                                Method::SessionPrompt,
+                                authorized
+                                    .as_ref()
+                                    .and_then(|record| record.owner.as_deref()),
+                                actual,
+                            )
+                            .map(|lease| {
+                                Box::new(lease)
+                                    as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                            })
+                            .map_err(session_effect_io_error)
+                        })
+                        .and_then(|owner| {
+                            zeroclaw_infra::session_prompts::load_session_prompt_snapshot(
+                                backend.as_ref(),
+                                &owner,
+                            )
+                        })
+                        .map_err(|error| {
+                            session_effect_error(
+                                anyhow::Error::new(error),
+                                "Failed to load persistent session prompts",
+                            )
+                        })
+                        .map(|snapshot| {
+                            Some((
+                                SessionPromptAdmission::Chat {
+                                    backend: Arc::clone(backend),
+                                    owner: snapshot.owner,
+                                },
+                                snapshot.rendered,
+                            ))
+                        }),
+                    None => Err(rpc_err(
+                        INTERNAL_ERROR,
+                        "Persistent session prompts are enabled but the chat session backend is unavailable.",
+                    )),
+                },
             };
-            let (backend, snapshot) = match snapshot {
-                Ok(snapshot) => snapshot,
+            match snapshot {
+                Ok(Some((binding, rendered))) => {
+                    session_prompt_admission = Some(binding);
+                    rendered
+                }
+                Ok(None) => String::new(),
                 Err(error) => {
                     // Attachment loading precedes execution-task preparation;
                     // no running-state write has committed on this refusal.
@@ -8397,27 +8441,22 @@ impl RpcDispatcher {
                     .await;
                     return Err(error);
                 }
-            };
-            session_prompt_admission = Some(crate::rpc::turn::SessionPromptAdmission {
-                backend,
-                owner: snapshot.owner,
-            });
-            snapshot.rendered
+            }
         } else {
             String::new()
         };
         // The agent is long-lived across RPC turns. Always refresh the
         // overlay, including after a live feature disable, so stale prompts
         // cannot survive a configuration transition.
-        if matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
-            && let Some(agent) = self.ctx.sessions.get_agent(sid).await
-        {
-            agent
-                .lock()
-                .await
-                .set_session_prompt_attachments(attachments);
-        }
+        agent
+            .lock()
+            .await
+            .set_session_prompt_attachments(attachments);
 
+        let acp_prompts_enabled = matches!(
+            session_prompt_admission,
+            Some(SessionPromptAdmission::Acp(_))
+        );
         let checkpoint_error = Arc::new(tokio::sync::Mutex::new(None::<String>));
         let checkpoint_turn_id = (!persist_session_state).then(|| uuid::Uuid::new_v4().to_string());
         let preparation_error = Arc::new(std::sync::Mutex::new(None::<JsonRpcError>));
@@ -8618,6 +8657,7 @@ impl RpcDispatcher {
                     if let Err(error) = persist_checkpoint_event_before_notification(
                         acp_token_store.as_ref(),
                         checkpoint_turn_id.as_deref(),
+                        acp_prompts_enabled,
                         &sid,
                         &event,
                         &rpc,
@@ -8701,6 +8741,10 @@ impl RpcDispatcher {
                         &mut snapshot.retained_messages,
                     );
                 }
+                crate::agent::prompt::redact_acp_session_prompts(
+                    &mut snapshot.retained_messages,
+                    acp_prompts_enabled,
+                );
                 (snapshot.retained_messages, snapshot.breadcrumb)
             };
             let checkpoint_result = if let Some(error) = checkpoint_write_error.clone() {
@@ -8716,6 +8760,7 @@ impl RpcDispatcher {
                     &outcome,
                     retained_context.0.clone(),
                     retained_context.1,
+                    acp_prompts_enabled,
                     authorized.as_ref().and_then(|record| record.owner.clone()),
                 )
                 .await
@@ -12479,7 +12524,8 @@ impl RpcDispatcher {
             .await
             .map_err(config_commit_admission_error)?;
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
-        let old_config = self.ctx.config.read().clone();
+        // Box both snapshots so the future does not carry a full Config across awaits.
+        let old_config = Box::new(self.ctx.config.read().clone());
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
             let target = req.value.as_str().ok_or_else(|| {
                 rpc_err(
@@ -12514,10 +12560,7 @@ impl RpcDispatcher {
         // alias-creation ownership inside `zeroclaw-config` and commit
         // orchestration inside the runtime, rather than mirroring config
         // transaction semantics through a tracked tuple.
-        // `Config` is a large aggregate; box the working clone so it lives on
-        // the heap rather than inflating this async fn's stack frame across the
-        // awaits below.
-        let mut config = Box::new(old_config.clone());
+        let mut config = old_config.clone();
         let validation_warning =
             Self::stage_config_set_validated(&mut config, &req.prop, &req.value, true)?;
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
@@ -12526,8 +12569,7 @@ impl RpcDispatcher {
         let effects = RpcConfigCommitEffects {
             config_reservations: _agent_config_reservation.into_iter().collect(),
             memory_provider_refs: refresh_model_provider_ref.into_iter().collect(),
-            channel_handle_refresh: refresh_channel_agent
-                .map(|alias| (Box::new(old_config), vec![alias])),
+            channel_handle_refresh: refresh_channel_agent.map(|alias| (old_config, vec![alias])),
             channel_generation: channel_generation_revocation,
             comments: req
                 .comment
@@ -16995,9 +17037,13 @@ async fn finish_acp_checkpoint_with_context(
     outcome: &Result<TurnOutcome, crate::rpc::turn::TurnError>,
     retained_messages: Vec<ConversationMessage>,
     breadcrumb: bool,
+    prompts_enabled: bool,
     expected_owner: Option<String>,
 ) -> Result<AcpCheckpointFinish, String> {
-    let messages = acp_checkpoint_transcript_messages(outcome);
+    let mut messages = acp_checkpoint_transcript_messages(outcome);
+    if let Some(messages) = &mut messages {
+        crate::agent::prompt::redact_acp_session_prompts(messages, prompts_enabled);
+    }
     if messages.is_none() && matches!(outcome, Ok(TurnOutcome::Cancelled { .. }) | Err(_)) {
         return Ok(AcpCheckpointFinish::RecoveryRequired);
     }
@@ -17113,6 +17159,7 @@ fn project_acp_transcript_messages(
 async fn persist_checkpoint_event_before_notification(
     acp_store: Option<&Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
     turn_id: Option<&str>,
+    prompts_enabled: bool,
     session_id: &str,
     event: &TurnEvent,
     rpc: &Arc<RpcOutbound>,
@@ -17150,7 +17197,7 @@ async fn persist_checkpoint_event_before_notification(
             let store = Arc::clone(store);
             let sid_for_store = session_id.to_string();
             let turn_id = turn_id.to_string();
-            let retained_messages = snapshot.retained_messages.clone();
+            let mut retained_messages = snapshot.retained_messages.clone();
             let breadcrumb = snapshot.breadcrumb;
             let observed_frontier = if let Some(frontier) = observed_frontier {
                 frontier
@@ -17169,6 +17216,12 @@ async fn persist_checkpoint_event_before_notification(
                 }
             };
             let persisted = tokio::task::spawn_blocking(move || {
+                // Both agent and tool-loop trims reach this boundary. A crash or
+                // cancellation may leave this as the last durable snapshot.
+                crate::agent::prompt::redact_acp_session_prompts(
+                    &mut retained_messages,
+                    prompts_enabled,
+                );
                 store.persist_retained_context_at_frontier(
                     &sid_for_store,
                     &turn_id,
@@ -36681,7 +36734,7 @@ mod tests {
             *context_token_budget = Some(max_ctx);
             *model_context_window = Some(model_ctx);
         }
-        persist_checkpoint_event_before_notification(None, None, "s1", &event, &rpc)
+        persist_checkpoint_event_before_notification(None, None, false, "s1", &event, &rpc)
             .await
             .unwrap();
         let json = rx.try_recv().expect("usage must reach the RPC writer");
@@ -42149,6 +42202,7 @@ mod tests {
             persist_checkpoint_event_before_notification(
                 Some(&store),
                 Some(turn_id),
+                false,
                 session_id,
                 event,
                 &rpc,
@@ -42267,6 +42321,7 @@ mod tests {
         let error = persist_checkpoint_event_before_notification(
             Some(&store),
             Some("stale-turn"),
+            false,
             session_id,
             &TurnEvent::Chunk {
                 delta: "must-not-emit".into(),
@@ -42318,16 +42373,33 @@ mod tests {
         let rpc = Arc::new(RpcOutbound::new(tx));
         for latest in ["second", "third"] {
             let event = agent
-                .seed_history_with_event(&[
-                    ChatMessage::user("dropped"),
-                    ChatMessage::assistant("dropped answer"),
-                    ChatMessage::user(latest),
-                    ChatMessage::assistant("retained answer"),
+                .seed_conversation_history_with_event(vec![
+                    ConversationMessage::Chat(ChatMessage::user("dropped")),
+                    ConversationMessage::Chat(ChatMessage::assistant("dropped answer")),
+                    ConversationMessage::Chat(ChatMessage::user(latest)),
+                    ConversationMessage::AssistantToolCalls {
+                        text: None,
+                        tool_calls: vec![ToolCall {
+                            id: "set".into(),
+                            name: "session_prompt_set".into(),
+                            arguments: r#"{"id":"task","content":"private trim marker"}"#.into(),
+                            extra_content: None,
+                        }],
+                        reasoning_content: None,
+                    },
+                    ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        tool_call_id: "set".into(),
+                        tool_name: "session_prompt_set".into(),
+                        content: "private trim result".into(),
+                        session_prompt_tool_result: true,
+                    }]),
+                    ConversationMessage::Chat(ChatMessage::assistant("retained answer")),
                 ])
                 .expect("turn-cap producer must trim");
             let error = persist_checkpoint_event_before_notification(
                 Some(&store),
                 Some("stale"),
+                true,
                 sid,
                 &event,
                 &rpc,
@@ -42342,6 +42414,7 @@ mod tests {
             persist_checkpoint_event_before_notification(
                 Some(&store),
                 Some("current"),
+                true,
                 sid,
                 &event,
                 &rpc,
@@ -42353,15 +42426,20 @@ mod tests {
                 "notice follows successful persistence"
             );
             let persisted = store.load_session(sid).unwrap().unwrap();
+            let retained = serde_json::to_string(&persisted.retained_context).unwrap();
+            assert!(retained.contains(latest));
+            assert!(retained.contains("retained answer"));
+            assert!(!retained.contains("private trim"));
             assert!(
-                serde_json::to_string(&persisted.retained_context)
+                serde_json::to_string(agent.history())
                     .unwrap()
-                    .contains(latest)
+                    .contains("private trim marker")
             );
         }
         persist_checkpoint_event_before_notification(
             Some(&store),
             Some("current"),
+            true,
             sid,
             &TurnEvent::Chunk {
                 delta: "later progress".into(),
@@ -42376,6 +42454,7 @@ mod tests {
         let recovered = store.load_session(sid).unwrap().unwrap();
         let retained = serde_json::to_string(&recovered.retained_context).unwrap();
         assert!(retained.contains("third"));
+        assert!(!retained.contains("private trim"));
         assert!(!retained.contains("second"));
         assert!(!retained.contains("archived"));
         assert_eq!(retained.matches("later progress").count(), 1);
@@ -56325,11 +56404,17 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_tool_registration_follows_mode_not_memory_exclusion() {
-        for mode in ["chat", "acp"] {
+        for (mode, enable_acp) in [
+            ("chat", false),
+            ("acp", false),
+            ("chat", true),
+            ("acp", true),
+        ] {
             for exclude_memory in [false, true] {
                 let tmp = tempfile::TempDir::new().unwrap();
                 let mut config = make_acp_test_config(&tmp);
-                config.channels.session_prompts_enabled = true;
+                config.channels.session_prompts_enabled = !enable_acp;
+                config.acp.session_prompts_enabled = enable_acp;
                 config.channels.session_persistence = true;
                 config.tools.optional.extend(
                     zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
@@ -56372,7 +56457,7 @@ mod tests {
                 for name in zeroclaw_api::SESSION_PROMPT_TOOL_NAMES {
                     assert_eq!(
                         names.contains(&name),
-                        mode == "chat",
+                        (mode == "acp") == enable_acp,
                         "{mode}, exclude_memory={exclude_memory}: {name}"
                     );
                 }
@@ -56390,15 +56475,21 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_chat_session_prompt_mutation_is_persisted_and_injected_on_next_turn() {
-        assert_rpc_chat_prompt_mutation_and_next_turn(false).await;
+        assert_rpc_prompt_mutation_and_next_turn(false, false).await;
     }
 
     #[tokio::test]
     async fn rpc_memory_free_chat_prompt_mutation_is_persisted_and_injected_on_next_turn() {
-        assert_rpc_chat_prompt_mutation_and_next_turn(true).await;
+        assert_rpc_prompt_mutation_and_next_turn(true, false).await;
     }
 
-    async fn assert_rpc_chat_prompt_mutation_and_next_turn(exclude_memory: bool) {
+    #[tokio::test]
+    async fn rpc_code_session_prompt_is_private_and_applies_only_on_next_turn() {
+        assert_rpc_prompt_mutation_and_next_turn(true, true).await;
+    }
+
+    async fn assert_rpc_prompt_mutation_and_next_turn(exclude_memory: bool, acp: bool) {
+        use crate::rpc::types::ChatMode;
         let tmp = tempfile::TempDir::new().unwrap();
         let backend = Arc::new(
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
@@ -56469,7 +56560,7 @@ mod tests {
                     agent,
                     "test-agent",
                     tmp.path().to_str().unwrap(),
-                    crate::rpc::types::ChatMode::Chat,
+                    if acp { ChatMode::Acp } else { ChatMode::Chat },
                 ),
             )
             .await
@@ -56479,13 +56570,32 @@ mod tests {
             .set_session_agent_alias(&session_key, "test-agent")
             .unwrap();
 
+        let acp_store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        if acp {
+            acp_store
+                .create_session_with_interaction_surface(
+                    sid,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    Some("zerocode_code"),
+                    None,
+                )
+                .unwrap();
+            for key in [sid, &session_key] {
+                backend
+                    .set_session_prompt(key, "task", "chat only")
+                    .unwrap();
+            }
+        }
         let mut config = zeroclaw_config::schema::Config::default();
-        config.channels.session_prompts_enabled = true;
+        config.channels.session_prompts_enabled = !acp;
+        config.acp.session_prompts_enabled = acp;
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
             Some(backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
-            None,
+            Some(acp_store.clone()),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc-prompt:pid=1".into());
@@ -56494,24 +56604,38 @@ mod tests {
             .handle_session_prompt(&json!({"session_id": sid, "prompt": "first turn"}))
             .await
             .expect("the dispatcher must complete the mutation turn");
-        let prompts = backend.list_session_prompts(&session_key).unwrap();
+        let prompts = if acp {
+            for key in [sid, &session_key] {
+                assert_eq!(
+                    backend.list_session_prompts(key).unwrap()[0].content,
+                    "chat only"
+                );
+            }
+            acp_store
+                .admit_prompt_snapshot(sid, "test-agent", |_| Ok(()))
+                .unwrap()
+                .unwrap()
+                .0
+                .list()
+                .await
+                .unwrap()
+        } else {
+            backend.list_session_prompts(&session_key).unwrap()
+        };
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].id, "task");
         assert_eq!(prompts[0].content, "persisted RPC marker");
 
-        let durable = backend.load(&session_key);
-        assert!(
-            durable
-                .iter()
-                .all(|message| !message.content.contains("persisted RPC marker")),
-            "RPC durable history must not retain opaque session-prompt bodies"
-        );
-        assert!(
-            durable.iter().any(|message| {
-                message.content == "[Session-prompt tool exchange omitted from export]"
-            }),
-            "RPC durable history must retain an explicit redaction marker"
-        );
+        let durable = if acp {
+            let saved = acp_store.load_session(sid).unwrap().unwrap();
+            let retained = serde_json::to_string(&saved.retained_context).unwrap();
+            assert!(!retained.contains("persisted RPC marker"));
+            serde_json::to_string(&saved.messages).unwrap()
+        } else {
+            serde_json::to_string(&backend.load(&session_key)).unwrap()
+        };
+        assert!(!durable.contains("persisted RPC marker"));
+        assert!(durable.contains("[Session-prompt tool exchange omitted from export]"));
 
         dispatcher
             .handle_session_prompt(&json!({"session_id": sid, "prompt": "second turn"}))
@@ -56523,12 +56647,25 @@ mod tests {
             3,
             "two calls for the tool turn, one for the follow-up"
         );
+        for request in &requests[..2] {
+            assert!(
+                !request
+                    .iter()
+                    .any(|m| m.role == "system" && m.content.contains("persisted RPC marker"))
+            );
+        }
+        assert!(
+            !requests
+                .iter()
+                .flatten()
+                .any(|m| m.content.contains("chat only"))
+        );
         assert!(
             requests[2]
                 .iter()
                 .filter(|message| message.role == "system")
                 .any(|message| message.content.contains("persisted RPC marker")),
-            "the next top-level RPC Chat turn must inject the attachment into provider context"
+            "the next top-level RPC turn must inject the attachment into provider context"
         );
     }
 
@@ -60941,7 +61078,7 @@ mod tests {
             assert_eq!(
                 output["output"],
                 json!(
-                    "Error: No active chat-session context. This tool is unavailable to auxiliary calls."
+                    "Error: No active session context. This tool is unavailable to auxiliary calls."
                 ),
                 "{output}"
             );

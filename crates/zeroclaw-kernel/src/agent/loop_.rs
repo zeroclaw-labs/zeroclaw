@@ -25343,11 +25343,11 @@ This is an example, not an invocation."#;
         let before = backend.list_session_prompts("parent").unwrap();
         let result = SessionPromptTurn::scope(
             true,
-            Some(SessionPromptTurn {
-                backend: backend.clone(),
-                owner: Some(owner),
-                budget: Some(SessionPromptBudget::new(100, 100_000)),
-            }),
+            Some(SessionPromptTurn::chat(
+                backend.clone(),
+                Some(owner),
+                Some(SessionPromptBudget::new(100, 100_000)),
+            )),
             zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some("parent".into()), async {
                 // This is the same inline run entry used by cron_run's scheduler.
                 let result = Box::pin(super::run(

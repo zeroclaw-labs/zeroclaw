@@ -19115,6 +19115,9 @@ fn default_max_run_history() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "acp"]
 pub struct AcpConfig {
+    /// Enable persistent prompt attachments for native SQLite ACP and Code sessions.
+    #[serde(default)]
+    pub session_prompts_enabled: bool,
     /// Agent alias to use when `session/new` omits `agentAlias` and more than
     /// one agent is configured. When exactly one agent exists it is
     /// auto-selected regardless of this field.
@@ -19141,6 +19144,7 @@ impl Default for AcpConfig {
     fn default() -> Self {
         Self {
             default_agent: None,
+            session_prompts_enabled: false,
             max_sessions: default_acp_max_sessions(),
             session_timeout_secs: default_acp_session_timeout_secs(),
         }

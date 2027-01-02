@@ -1517,13 +1517,14 @@ cli-plugin-interrupted-command-unavailable = {$name} を更新できませんで
 
 session-prompt-approval-description = この永続セッション指示の変更を一度だけ承認してください。この承認は記憶できません。
 session-prompt-approval-domain = SQLite のチャットセッション指示
+session-prompt-approval-acp-domain = SQLite の ACP セッション指示
 session-prompt-approval-denied = セッション指示の変更は実行されませんでした: { $reason }
 session-prompt-approval-binding-failed = セッションの正確な確認内容を関連付けることができませんでした
 session-prompt-approval-manager-unavailable = 承認マネージャーを利用できません
 session-prompt-approval-channel-unavailable = 承認に対応したチャネルを利用できません
 session-prompt-approval-runtime-denial = 操作担当者の判断が得られなかったため、システムがポリシーに基づいて拒否しました。ユーザーによる判断ではありません。
 session-prompt-approval-not-granted = 一度限りの承認が得られませんでした
-session-prompt-context-unavailable = Error: アクティブなチャットセッションコンテキストがありません。このツールは補助呼び出しでは利用できません。
+session-prompt-context-unavailable = Error: アクティブなセッションコンテキストがありません。このツールは補助呼び出しでは利用できません。
 # Generated with the official Fluent fill workflow for channel turn progress.
 channel-runtime-task-deadline = ⚠️ タスクが処理期限に達しました。一部のアクションは完了している可能性があります。再試行する前にそれらの状態を確認してください。
 channel-runtime-still-working = リクエストを処理中です（{ $seconds } 秒経過）。まだ最終結果はありません。

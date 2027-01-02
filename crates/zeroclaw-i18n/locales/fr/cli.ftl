@@ -1522,13 +1522,14 @@ cli-plugin-interrupted-command-unavailable = Impossible de mettre à jour {$name
 
 session-prompt-approval-description = Approuvez cette modification des instructions persistantes de session une seule fois. Cette approbation ne peut pas être mémorisée.
 session-prompt-approval-domain = instructions de session de discussion dans SQLite
+session-prompt-approval-acp-domain = instructions de session ACP dans SQLite
 session-prompt-approval-denied = Modification des instructions de session non exécutée : { $reason }
 session-prompt-approval-binding-failed = le système n’a pas pu lier une confirmation exacte à la session
 session-prompt-approval-manager-unavailable = aucun gestionnaire d’approbation n’est disponible
 session-prompt-approval-channel-unavailable = aucun canal permettant l’approbation n’est disponible
 session-prompt-approval-runtime-denial = aucune décision de l’opérateur n’était disponible ; le système a donc refusé selon la politique. Ce n’était pas une décision de l’utilisateur.
 session-prompt-approval-not-granted = aucune approbation ponctuelle n’a été accordée
-session-prompt-context-unavailable = Error: Aucun contexte de session de discussion actif. Cet outil n’est pas disponible pour les appels auxiliaires.
+session-prompt-context-unavailable = Error: Aucun contexte de session actif. Cet outil n’est pas disponible pour les appels auxiliaires.
 # Generated with the official Fluent fill workflow for channel turn progress.
 channel-runtime-task-deadline = ⚠️ La tâche a atteint son délai de traitement. Certaines actions ont peut-être été effectuées ; vérifiez leur état avant de réessayer.
 channel-runtime-still-working = Traitement de votre demande toujours en cours ({ $seconds } secondes écoulées). Aucun résultat final pour l'instant.

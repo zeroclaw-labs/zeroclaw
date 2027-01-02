@@ -188,7 +188,9 @@ key; text reconstruction restores the private-result carrier marker. Provider
 content remains intact while non-provider exports mask the result. Ordinary
 Rust struct literals set the flag to `false`; absent serialized fields default
 to `false` and ordinary serialized results omit it. Chat replay conversions
-preserve the flag. This adds no ACP prompt-tool capability.
+preserve the flag. ACP masks sensitive tool exchanges in both the structured
+transcript and retained context. Its [persistent session prompts](../agents/session-prompts.md)
+belong to the durable ACP row and do not enable long-term memory.
 
 Reviewers should check:
 

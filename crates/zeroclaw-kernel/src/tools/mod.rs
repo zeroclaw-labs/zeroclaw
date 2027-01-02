@@ -3361,6 +3361,7 @@ fn all_tools_with_runtime_on_thread(
         && config.channels.session_prompts_enabled
         && config.channels.session_persistence
         && config.channels.session_backend == "sqlite";
+    let mut chat_available = false;
     if (session_tools_selected || (prompt_tools_selected && prompt_tools_available))
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
@@ -3422,22 +3423,22 @@ fn all_tools_with_runtime_on_thread(
                 Arc::new(SessionsSendTool::new(backend, security.clone()))
             );
         }
-        // Prompt-only selection shares backend validation, not ordinary-tool
-        // selection. ACP still lacks the Chat-owned attachment capability.
-        if prompt_tools_available {
-            register_tool!(
-                "session_prompt_list",
-                Arc::new(SessionPromptListTool::new(security.clone()))
-            );
-            register_tool!(
-                "session_prompt_set",
-                Arc::new(SessionPromptSetTool::new(security.clone()))
-            );
-            register_tool!(
-                "session_prompt_delete",
-                Arc::new(SessionPromptDeleteTool::new(security.clone()))
-            );
-        }
+        chat_available = prompt_tools_available;
+    }
+    // An ACP-only selection must not open Chat storage for prompt tools.
+    if chat_available || (acp_sessions.is_some() && config.acp.session_prompts_enabled) {
+        register_tool!(
+            "session_prompt_list",
+            Arc::new(SessionPromptListTool::new(security.clone()))
+        );
+        register_tool!(
+            "session_prompt_set",
+            Arc::new(SessionPromptSetTool::new(security.clone()))
+        );
+        register_tool!(
+            "session_prompt_delete",
+            Arc::new(SessionPromptDeleteTool::new(security.clone()))
+        );
     }
 
     // LinkedIn integration (config-gated)

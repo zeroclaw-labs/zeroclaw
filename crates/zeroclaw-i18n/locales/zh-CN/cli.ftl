@@ -1521,13 +1521,14 @@ cli-plugin-interrupted-command-unavailable = 无法更新 {$name}：{$error}。�
 
 session-prompt-approval-description = 请仅批准这一次持久会话提示修改。此批准不能被记住。
 session-prompt-approval-domain = SQLite 聊天会话提示
+session-prompt-approval-acp-domain = SQLite ACP 会话提示
 session-prompt-approval-denied = 会话提示修改未执行：{ $reason }
 session-prompt-approval-binding-failed = 系统无法绑定准确的会话确认内容
 session-prompt-approval-manager-unavailable = 没有可用的批准管理器
 session-prompt-approval-channel-unavailable = 没有支持批准的可用渠道
 session-prompt-approval-runtime-denial = 未获得操作人员的决定，因此系统根据策略拒绝了操作。这不是用户的决定。
 session-prompt-approval-not-granted = 未获得一次性批准
-session-prompt-context-unavailable = Error: 没有活动的聊天会话上下文。此工具不适用于辅助调用。
+session-prompt-context-unavailable = Error: 没有活动的会话上下文。此工具不适用于辅助调用。
 # Generated with the official Fluent fill workflow for channel turn progress.
 channel-runtime-task-deadline = ⚠️ 任务已达到处理时限。部分操作可能已完成；重试前请先核实其状态。
 channel-runtime-still-working = 仍在处理你的请求（已耗时 { $seconds } 秒）。尚无最终结果。

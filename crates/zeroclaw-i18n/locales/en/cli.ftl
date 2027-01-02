@@ -2081,7 +2081,7 @@ channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
 channel-approval-title = Approve { $tool }?
 session-prompt-approval-heading = Approve persistent session-prompt mutation
-session-prompt-context-unavailable = Error: No active chat-session context. This tool is unavailable to auxiliary calls.
+session-prompt-context-unavailable = Error: No active session context. This tool is unavailable to auxiliary calls.
 session-prompt-approval-unavailable = the approval surface cannot present the exact session confirmation safely
 session-prompt-approval-delivery-failed = the runtime could not deliver the session confirmation
 channel-approval-opt-allow-once = Allow once
@@ -2166,6 +2166,8 @@ session-prompt-request-context-changed = Required session prompts are missing or
 
 session-prompt-approval-description = Approve this one persistent session-prompt mutation. This approval cannot be remembered.
 session-prompt-approval-domain = sqlite chat session prompts
+session-prompt-approval-acp-domain = sqlite ACP session prompts
+session-prompt-acp-unavailable = Could not prepare persistent ACP session prompts. Check the session store and prompt budget.
 session-prompt-approval-denied = Session prompt mutation not executed: { $reason }
 session-prompt-approval-binding-failed = the runtime could not bind an exact session confirmation
 session-prompt-approval-manager-unavailable = no approval manager is available
