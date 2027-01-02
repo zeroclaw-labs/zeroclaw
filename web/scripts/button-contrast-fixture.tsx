@@ -69,9 +69,13 @@ async function run() {
   document.querySelector<HTMLButtonElement>('#submit')!.click();
   const explicitSubmissions = submissions;
   document.querySelector<HTMLButtonElement>('#disabled')!.click();
-  // The real pairing form owns its submit and pending state. The fixture gateway
-  // supplies a synthetic code; onPair observes calls without contacting a gateway.
+  // Exercise the public pairing flow: the gateway does not disclose the code.
+  // Enter a synthetic value in the real field and observe onPair locally.
   const pairButton = document.querySelector<HTMLButtonElement>('form button[type="submit"]:not(#submit):not(#disabled)')!;
+  const pairingInitiallyDisabled = pairButton.disabled;
+  const pairInput = pairButton.form!.querySelector<HTMLInputElement>('input')!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(pairInput, 'synthetic-code');
+  pairInput.dispatchEvent(new Event('input', { bubbles: true }));
   const deadline = performance.now() + 3000;
   while (pairButton.disabled && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -79,12 +83,17 @@ async function run() {
   pairButton.click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   const pairingPending = pairButton.disabled;
+  const spinner = pairButton.querySelector('.animate-spin');
+  const spinnerMatchesText = spinner !== null && getComputedStyle(spinner).borderTopColor === getComputedStyle(pairButton).color;
   pairButton.click();
   finishPair();
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  const finishDeadline = performance.now() + 3000;
+  while (pairButton.disabled && performance.now() < finishDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   await fetch('/__button-contrast-result', {
     method: 'POST',
-    body: JSON.stringify({ results, ordinarySubmissions, explicitSubmissions, afterDisabled: submissions, pairs, pairingPending, pairingFinished: !pairButton.disabled }),
+    body: JSON.stringify({ results, ordinarySubmissions, explicitSubmissions, afterDisabled: submissions, pairs, pairingInitiallyDisabled, pairingPending, spinnerMatchesText, pairingFinished: !pairButton.disabled }),
   });
 }
 

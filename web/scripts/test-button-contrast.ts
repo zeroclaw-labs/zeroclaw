@@ -35,7 +35,7 @@ test('primary action contrast and native form submission across the available th
             res.end(await vite.transformIndexHtml(req.url, '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/button-contrast-fixture.tsx"></script></body></html>'));
           } else if (req.url === '/pair/code') {
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ pairing_code: 'synthetic-code', pairing_required: true }));
+            res.end(JSON.stringify({ pairing_code: null, pairing_required: true }));
           } else if (req.url === '/__button-contrast-result' && req.method === 'POST') {
             let body = '';
             for await (const chunk of req) body += String(chunk);
@@ -81,8 +81,10 @@ test('primary action contrast and native form submission across the available th
     assert.equal(observed.ordinarySubmissions, 0);
     assert.equal(observed.explicitSubmissions, 1);
     assert.equal(observed.afterDisabled, 1);
+    assert.equal(observed.pairingInitiallyDisabled, true);
     assert.deepEqual(observed.pairs, ['synthetic-code']);
     assert.equal(observed.pairingPending, true);
+    assert.equal(observed.spinnerMatchesText, true);
     assert.equal(observed.pairingFinished, true);
     console.log(`Verified ${observed.results.length} theme/accent combinations; minimum contrast ${Math.min(...observed.results.map((entry: { contrast: number }) => entry.contrast)).toFixed(3)}:1`);
   } finally {
