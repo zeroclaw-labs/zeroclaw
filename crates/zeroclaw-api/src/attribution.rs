@@ -118,6 +118,7 @@ pub enum ChannelKind {
     Reddit,
     Sendblue,
     Signal,
+    Simplex,
     Slack,
     Telegram,
     /// Retained after the built-in Twitch channel moved to the `twitch`

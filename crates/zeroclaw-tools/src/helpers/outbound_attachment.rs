@@ -5,7 +5,7 @@ use super::filesystem_boundary::{
     FilesystemBoundaryError, open_absolute_dir_nofollow, open_file_nofollow,
 };
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -25,6 +25,16 @@ pub(crate) fn read_workspace_attachment(
     path: &str,
     max_bytes: u64,
 ) -> Result<MediaAttachment, String> {
+    read_workspace_attachment_with_path(security, path, max_bytes).map(|(_, file)| file)
+}
+
+/// Return the same canonical path used for policy checks and the file open.
+/// Batch callers can identify aliases without resolving the input a second time.
+pub(crate) fn read_workspace_attachment_with_path(
+    security: &SecurityPolicy,
+    path: &str,
+    max_bytes: u64,
+) -> Result<(PathBuf, MediaAttachment), String> {
     if path.trim().is_empty() {
         return Err(tool_text("tool-outbound-attachment-error-empty-path"));
     }
@@ -107,12 +117,15 @@ pub(crate) fn read_workspace_attachment(
 
     let file_name = name.to_string_lossy().into_owned();
     let mime_type = crate::file_upload::FileUploadTool::detect_mime(&data, &file_name);
-    Ok(MediaAttachment {
-        file_name,
-        data,
-        mime_type: Some(mime_type.to_string()),
-        marker: None,
-    })
+    Ok((
+        resolved,
+        MediaAttachment {
+            file_name,
+            data,
+            mime_type: Some(mime_type.to_string()),
+            marker: None,
+        },
+    ))
 }
 
 fn too_large(path: &str, len: u64, max_bytes: u64) -> String {

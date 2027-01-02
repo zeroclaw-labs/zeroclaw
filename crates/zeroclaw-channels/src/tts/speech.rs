@@ -1,6 +1,11 @@
 //! Draft-owned speculative synthesis and private audio assembly.
-use super::{FFMPEG_TRANSCODE_TIMEOUT, TtsManager, transcode_to_opus};
-use anyhow::{Context, Result, bail};
+use super::TtsManager;
+#[cfg(any(feature = "channel-telegram", test))]
+use super::{FFMPEG_TRANSCODE_TIMEOUT, transcode_to_opus};
+#[cfg(any(feature = "channel-telegram", test))]
+use anyhow::bail;
+use anyhow::{Context, Result};
+#[cfg(any(feature = "channel-telegram", test))]
 use std::io::Write as _;
 
 #[derive(Clone, Default)]
@@ -24,7 +29,15 @@ impl Drop for SpeechJob {
 }
 
 impl SpeechJob {
+    #[cfg(any(feature = "channel-telegram", test))]
     pub(crate) fn start(manager: std::sync::Arc<TtsManager>) -> Self {
+        Self::start_guarded(manager, || Ok(()))
+    }
+
+    pub(crate) fn start_guarded(
+        manager: std::sync::Arc<TtsManager>,
+        check_policy: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Self {
         let (updates, mut rx) = tokio::sync::watch::channel(SpeechSnapshot::default());
         let worker = zeroclaw_spawn::spawn!(async move {
             let cfg = crate::speech_segment::SpeechSegmentConfig::default()
@@ -42,7 +55,9 @@ impl SpeechJob {
                     audio.clear();
                 }
                 if let Some(segment) = segments.get(completed.len()) {
+                    check_policy()?;
                     let part = manager.synthesize(segment).await?;
+                    check_policy()?;
                     let latest = rx.borrow().clone();
                     let current =
                         crate::speech_segment::ready_segments(&latest.text, &cfg, latest.finished);
@@ -56,6 +71,7 @@ impl SpeechJob {
                     continue;
                 }
                 if snapshot.finished {
+                    check_policy()?;
                     return Ok(audio);
                 }
                 if rx.changed().await.is_err() {
@@ -86,6 +102,7 @@ impl SpeechJob {
 
 /// File extension for a provider output format, used when staging parts for
 /// the concat demuxer (ffmpeg probes by extension for some containers).
+#[cfg(any(feature = "channel-telegram", test))]
 fn audio_extension(format: &str) -> &'static str {
     match format.to_ascii_lowercase().as_str() {
         "wav" | "pcm" => "wav",
@@ -102,10 +119,12 @@ fn audio_extension(format: &str) -> &'static str {
 /// Each part is a complete provider container. The concat demuxer reads its
 /// headers and ffmpeg encodes the joined samples into one OGG/Opus container.
 /// All parts come from the same provider format; raw headers are never appended.
+#[cfg(any(feature = "channel-telegram", test))]
 pub(crate) async fn concat_parts_to_opus(parts: &[Vec<u8>], format: &str) -> Result<Vec<u8>> {
     concat_parts_with_command(parts, format, tokio::process::Command::new("ffmpeg")).await
 }
 
+#[cfg(any(feature = "channel-telegram", test))]
 async fn concat_parts_with_command(
     parts: &[Vec<u8>],
     format: &str,
@@ -143,6 +162,7 @@ async fn concat_parts_with_command(
 }
 
 /// Keep private staged files alive until the owned ffmpeg operation completes.
+#[cfg(any(feature = "channel-telegram", test))]
 async fn stage_and_concat(
     dir: &std::path::Path,
     parts: &[&Vec<u8>],
@@ -203,7 +223,7 @@ async fn stage_and_concat(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffmpeg concat to opus failed: {stderr}");
+        bail!("ffmpeg audio concat failed: {stderr}");
     }
     anyhow::ensure!(
         !output.stdout.is_empty(),
