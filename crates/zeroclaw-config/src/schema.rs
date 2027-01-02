@@ -27177,7 +27177,12 @@ fn is_local_ollama_endpoint(api_url: Option<&str>) -> bool {
     reqwest::Url::parse(raw)
         .ok()
         .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
-        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"))
+        .is_some_and(|host| {
+            matches!(
+                host.as_str(),
+                "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0"
+            )
+        })
 }
 
 fn is_official_ollama_cloud_endpoint(api_url: Option<&str>) -> bool {
@@ -49207,6 +49212,29 @@ azure_openai_deployment = "example-deployment"
                 base: ModelProviderConfig {
                     model: Some("glm-5:cloud".to_string()),
                     uri: None,
+                    api_key: Some("ollama-key".to_string()),
+                    ..Default::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+
+        let error = config.validate().expect_err("expected validation to fail");
+        assert!(error.to_string().contains(
+            "providers.models.ollama.default.model uses ':cloud', but uri is local or unset"
+        ));
+    }
+
+    #[test]
+    async fn validate_ollama_cloud_model_rejects_ipv6_loopback_uri() {
+        let _env_guard = env_override_lock().await;
+        let mut config = Config::default();
+        config.providers.models.ollama.insert(
+            "default".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("glm-5:cloud".to_string()),
+                    uri: Some("http://[::1]:11434".to_string()),
                     api_key: Some("ollama-key".to_string()),
                     ..Default::default()
                 },
