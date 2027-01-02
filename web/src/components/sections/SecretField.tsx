@@ -1,3 +1,4 @@
+import { Button } from "../ui/Button";
 import { useState } from "react";
 import { Eye, EyeOff, X } from "lucide-react";
 import { t } from "../../lib/i18n";
@@ -37,16 +38,16 @@ export function SecretField({
     return (
       <div className="flex items-center gap-2">
         <span aria-hidden="true" className="font-mono text-sm">********</span>
-        <button
+        <Button
           type="button"
           onClick={() => {
             setChanging(true);
             setRevealed(false);
           }}
-          className="btn-secondary text-sm px-3 py-1.5 inline-flex items-center gap-1"
+          variant="ghost"
         >
           {t("fieldform.secret_change")}
-        </button>
+        </Button>
       </div>
     );
   }

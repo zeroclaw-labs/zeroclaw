@@ -6,6 +6,7 @@
 // Lazy-load pattern mirrors PersonalityEditor — list endpoint hydrates
 // the picker, individual SKILL.md content is fetched on selection.
 
+import { Button } from '@/components/ui/Button';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '@/lib/i18n';
 import { markdown } from '@codemirror/lang-markdown';
@@ -333,15 +334,14 @@ export default function SkillsBundleEditor({ bundle }: Props) {
             />
           </div>
           <div className="flex gap-2">
-            <button
+            <Button
               type="button"
               disabled={busy}
               onClick={() => void onCreate()}
-              className="btn-primary text-sm"
             >
               {t('skills_bundle.create_skill')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               onClick={() => {
                 setCreating(false);
@@ -349,10 +349,10 @@ export default function SkillsBundleEditor({ bundle }: Props) {
                 setNewDescription('');
                 setError(null);
               }}
-              className="btn-secondary text-sm"
+              variant="ghost"
             >
               {t('common.cancel')}
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -393,15 +393,14 @@ export default function SkillsBundleEditor({ bundle }: Props) {
             />
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <Button
               type="button"
               disabled={!dirty || busy}
               onClick={() => void onSave()}
-              className="btn-primary text-sm"
             >
               {busy ? t('skills_bundle.saving') : t('common.save')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               disabled={!dirty || busy}
               onClick={() =>
@@ -409,42 +408,40 @@ export default function SkillsBundleEditor({ bundle }: Props) {
                   prev ? { ...prev, draft: structuredClone(prev.loaded) } : prev,
                 )
               }
-              className="btn-secondary text-sm"
+              variant="ghost"
             >
               {t('skills_bundle.discard')}
-            </button>
+            </Button>
             <div className="flex-1" />
             {!confirmDelete ? (
-              <button
+              <Button
                 type="button"
                 onClick={() => setConfirmDelete(true)}
-                className="btn-secondary text-sm"
-                style={{ color: '#f87171' }}
+                variant="danger"
               >
                 {t('skills_bundle.archive_skill')}
-              </button>
+              </Button>
             ) : (
               <>
                 <span className="text-xs" style={{ color: 'var(--pc-text-muted)' }}>
                   {t('skills_bundle.move_to_prefix')}{' '}
                   <code>shared/skills/_deleted/</code>{t('skills_bundle.move_to_suffix')}
                 </span>
-                <button
+                <Button
                   type="button"
                   disabled={busy}
                   onClick={() => void onDelete()}
-                  className="btn-primary text-sm"
-                  style={{ background: '#dc2626' }}
+                  variant="danger"
                 >
                   {t('skills_bundle.confirm_archive')}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   onClick={() => setConfirmDelete(false)}
-                  className="btn-secondary text-sm"
+                  variant="ghost"
                 >
                   {t('common.cancel')}
-                </button>
+                </Button>
               </>
             )}
           </div>
@@ -710,14 +707,15 @@ function SlashOptionsEditor({ options, onChange }: SlashOptionsEditorProps) {
             skill runs with a single free-text argument.
           </span>
         </div>
-        <button
+        <Button
           type="button"
           onClick={add}
           disabled={kinds.length === 0}
-          className="btn-secondary text-xs whitespace-nowrap disabled:opacity-40"
+          variant="ghost"
+          size="sm"
         >
           + Add option
-        </button>
+        </Button>
       </div>
 
       {options.length === 0 ? (

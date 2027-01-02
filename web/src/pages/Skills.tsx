@@ -1,3 +1,4 @@
+import { Button } from '@/components/ui/Button';
 import { SkillCard } from '@/components/SkillCard';
 import { getAgentOptions, listAgentSkills, readSkill } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -161,16 +162,15 @@ export default function Skills() {
           </div>
         </div>
 
-        <button
+        <Button
           onClick={() => void loadSkills(selectedAlias, 'reload')}
           disabled={reloading}
-          className="btn-electric flex items-center gap-2 px-4 py-2 text-sm"
           style={{ opacity: reloading ? 0.6 : 1 }}
           title={t('skills.reload')}
         >
           <RefreshCw className={`h-4 w-4 ${reloading ? 'animate-spin' : ''}`} />
           {t('skills.reload')}
-        </button>
+        </Button>
       </div>
 
       <div className="flex items-center gap-2">

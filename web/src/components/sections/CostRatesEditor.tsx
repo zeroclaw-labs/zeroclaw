@@ -16,6 +16,7 @@
 // `<type>.<resource>` in headings, error text, and the PATCH path used by
 // FieldForm — never the bare resource.
 
+import { Button } from '@/components/ui/Button';
 import { useEffect, useState } from 'react';
 import { ChevronRight, Plus, Trash2 } from 'lucide-react';
 import { t } from '@/lib/i18n';
@@ -178,15 +179,15 @@ function SingleResourceEditor({
           {' '}{t('cost_rates.no_entry_fallback_prefix')} <code>cost.usd_per_1k_input</code>.
         </p>
         {error && <ErrorBanner msg={error} />}
-        <button
+        <Button
           type="button"
           onClick={addRates}
           disabled={busy}
-          className="btn-electric flex items-center gap-2 text-sm px-3 py-2 self-start"
+          className="self-start"
         >
           <Plus className="h-4 w-4" />
           {busy ? t('cost_rates.adding') : t('cost_rates.add_rates')}
-        </button>
+        </Button>
       </div>
     );
   }
@@ -353,15 +354,14 @@ function ResourceListEditor({
                   <option key={s} value={s} />
                 ))}
             </datalist>
-            <button
+            <Button
               type="button"
               onClick={() => void addResource()}
               disabled={adding || !newResource.trim()}
-              className="btn-electric text-sm px-3 py-1.5 flex items-center gap-1"
             >
               <Plus className="h-4 w-4" />
               {adding ? t('cost_rates.adding') : t('cost_rates.add')}
-            </button>
+            </Button>
           </div>
           {suggestions.filter((s) => !resources.includes(s)).length > 0 && (
             <div className="flex items-center gap-1.5 flex-wrap">

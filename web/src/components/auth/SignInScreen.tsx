@@ -1,3 +1,4 @@
+import { Button } from "../ui/Button";
 import { useEffect, useState, type ReactNode } from "react";
 import { getAdminPairCode } from "../../lib/api";
 import type { OidcMethod } from "../../lib/authSession";
@@ -147,20 +148,20 @@ export function PairingDialog({
             {error}
           </p>
         )}
-        <button
+        <Button
           type="submit"
           disabled={loading || code.length < 6}
-          className="btn-electric w-full py-3.5 text-sm font-semibold tracking-wide"
+          className="w-full h-auto min-h-11 py-3.5 font-semibold tracking-wide whitespace-normal!"
         >
           {loading ? (
             <span className="flex items-center justify-center gap-2">
-              <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              <span className="h-4 w-4 border-2 border-current/30 border-t-current rounded-full animate-spin" />
               Pairing...
             </span>
           ) : (
             "Pair"
           )}
-        </button>
+        </Button>
       </form>
     </SignInFrame>
   );
@@ -236,14 +237,14 @@ export function SignInScreen({
         {viaRelay && <RelayNotice />}
         {notice && <SignOutNoticeMessage notice={notice} />}
         {methods === "failed" && (
-          <button
+          <Button
             type="button"
             data-methods-retry=""
             onClick={onRetryMethods}
-            className="btn-electric w-full py-3.5 text-sm font-semibold tracking-wide"
+            className="w-full h-auto min-h-11 py-3.5 font-semibold tracking-wide whitespace-normal!"
           >
             {t("auth.methods.retry")}
-          </button>
+          </Button>
         )}
       </SignInFrame>
     );
@@ -319,7 +320,7 @@ function ProviderButtons({
     <div className="mb-6" data-signin-providers="">
       <div className="space-y-2">
         {providers.map((provider) => (
-          <button
+          <Button
             key={provider.alias}
             type="button"
             data-signin-provider={provider.alias}
@@ -328,17 +329,17 @@ function ProviderButtons({
               setStarting(provider.alias);
               onSignIn(provider.alias);
             }}
-            className="btn-electric w-full py-3 text-sm font-semibold tracking-wide"
+            className="w-full h-auto min-h-11 py-3 font-semibold tracking-wide whitespace-normal!"
           >
             {starting === provider.alias ? (
               <span className="flex items-center justify-center gap-2">
-                <span className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="h-4 w-4 border-2 border-current/30 border-t-current rounded-full animate-spin" />
                 {t("auth.signin.redirecting")}
               </span>
             ) : (
               t("auth.signin.with").replace("{provider}", provider.alias)
             )}
-          </button>
+          </Button>
         ))}
       </div>
       {orPair && (

@@ -178,7 +178,7 @@ import EntityEnabledToggle from "@/components/EntityEnabledToggle";
 import { useSSE } from "@/hooks/useSSE";
 import { usePolling } from "@/hooks/usePolling";
 import { t, type TranslationKey } from "@/lib/i18n";
-import { StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
+import { Button, StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
 
 type TabId =
   | "overview"
@@ -2485,7 +2485,7 @@ function MemoriesTab() {
               : ""}
           </span>
         )}
-        <button
+        <Button
           type="button"
           onClick={() => {
             setShowAddForm(true);
@@ -2497,12 +2497,13 @@ function MemoriesTab() {
             // landing on the install-wide backend.
             setFormAgent(agentFilter);
           }}
-          className="btn-electric text-xs ml-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg"
+          size="sm"
+          className="ml-2"
           title={t("dashboard.mem.add_title")}
         >
           <Plus className="h-3 w-3" />
           {t("dashboard.add_memory")}
-        </button>
+        </Button>
 
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           <div className="relative">
@@ -2798,21 +2799,20 @@ function MemoriesTab() {
               </div>
             </div>
             <div className="flex justify-end gap-3 mt-6">
-              <button
+              <Button
                 type="button"
                 onClick={() => setShowAddForm(false)}
-                className="btn-secondary px-4 py-2 text-sm font-medium"
+                variant="ghost"
               >
                 {t("dashboard.mem.cancel")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 onClick={handleAdd}
                 disabled={submitting}
-                className="btn-electric px-4 py-2 text-sm font-medium disabled:opacity-50"
               >
                 {submitting ? t("dashboard.mem.saving") : t("dashboard.mem.save")}
-              </button>
+              </Button>
             </div>
           </div>
         </div>

@@ -1819,15 +1819,15 @@ function SecretMapBlock({
           className="input-electric flex-1 min-w-[10rem] px-3 py-1.5 text-sm"
           autoComplete="new-password"
         />
-        <button
+        <Button
           type="button"
           onClick={() => void submit()}
           disabled={busy}
-          className="btn-secondary text-sm px-3 py-1.5 inline-flex items-center gap-1"
+          variant="ghost"
         >
           <Plus className="h-3.5 w-3.5" />
           {t("fieldform.secret_map_add")}
-        </button>
+        </Button>
       </div>
       {error && (
         <p className="mt-1 text-xs text-status-error" role="alert">
@@ -2118,13 +2118,15 @@ function FieldRow({
           </p>
         </div>
         {onUndoTombstone && (
-          <button
+          <Button
             type="button"
             onClick={onUndoTombstone}
-            className="btn-secondary text-xs px-2 py-1 flex-shrink-0"
+            variant="ghost"
+            size="sm"
+            className="flex-shrink-0"
           >
             {t("fieldform.undo")}
-          </button>
+          </Button>
         )}
       </div>
     );
@@ -2414,17 +2416,18 @@ function FieldRow({
                     : t("fieldform.dir_shared_placeholder")
                 }
               />
-              <button
+              <Button
                 type="button"
                 data-dirpicker-trigger
                 onClick={() => setPickerOpen((open) => !open)}
-                className="btn-secondary inline-flex items-center gap-1.5 text-sm px-3 py-2 flex-shrink-0"
+                variant="ghost"
+                className="flex-shrink-0"
                 title={t("fieldform.browse_shared_title")}
                 aria-expanded={pickerOpen}
               >
                 <FolderOpen className="h-4 w-4" />
                 {t("fieldform.browse")}
-              </button>
+              </Button>
             </div>
             {pickerOpen && (
               <div className="absolute z-20 right-0 mt-2 w-[min(28rem,calc(100vw-3rem))]">
@@ -2655,13 +2658,14 @@ function ArrayFieldEditor({
               ))}
             </ul>
           )}
-          <button
+          <Button
             type="button"
             onClick={addRow}
-            className="btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1"
+            variant="ghost"
+            size="sm"
           >
             <Plus className="h-3 w-3" /> {t("fieldform.add")}
-          </button>
+          </Button>
         </>
       ) : (
         <textarea
@@ -2764,13 +2768,14 @@ function ObjectArrayEditor({
           {rows.length}{" "}
           {rows.length === 1 ? t("fieldform.entry") : t("fieldform.entries")}
         </span>
-        <button
+        <Button
           type="button"
           onClick={addRow}
-          className="btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1"
+          variant="ghost"
+          size="sm"
         >
           <Plus className="h-3 w-3" /> {t("fieldform.add")}
-        </button>
+        </Button>
       </div>
       {rows.length === 0 ? (
         <p
@@ -3120,13 +3125,14 @@ function KeyValueChipEditor({
               ))}
             </ul>
           )}
-          <button
+          <Button
             type="button"
             onClick={() => onChange([...pairs, ["", ""]])}
-            className="btn-secondary text-xs px-2.5 py-1 inline-flex items-center gap-1"
+            variant="ghost"
+            size="sm"
           >
             <Plus className="h-3 w-3" /> {t("fieldform.add")}
-          </button>
+          </Button>
         </>
       )}
     </div>
