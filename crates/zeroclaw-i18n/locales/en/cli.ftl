@@ -1642,7 +1642,7 @@ turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
 # Returned to the model for a later tool call in the same reply as a question
 # that waits for a user response, so nothing runs before the answer is known.
-turn-tool-skipped-after-question = Skipped because an earlier tool call in this reply waits for the user's answer. Review that result and re-issue this call if it is still needed.
+turn-tool-skipped-after-question = Skipped because an earlier question in this reply can wait for the user's answer. Review the question's result and re-issue this call if it is still needed.
 turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.

@@ -115,6 +115,8 @@ Preparation happens before the executor runs a tool:
 6. Duplicate-call guards remove repeated identical calls unless the tool is
    exempt.
 
+An `ask_user` or an `escalate_to_human` with `wait_for_response = true` ends its model reply's tool batch only if it survives approval and is admitted for dispatch. Denied, replaced, or unavailable questions do not prevent later calls from going through their own approval gates. Once admitted, the question still ends the batch if the user dismisses it. Later calls receive skip results without running hooks, requesting approval, or executing. Where tool events are allowed, skipped calls emit a correlated call/result pair with empty arguments instead of a draft status line. Skip records omit unresolved arguments.
+
 Direct `session_prompt_list`, `session_prompt_set`, and `session_prompt_delete`
 calls bypass `before_tool_call` hooks: their opaque content and exact approval
 binding must not be exposed or rewritten through that extension point. Ordinary
@@ -159,7 +161,8 @@ Parallel execution is allowed only when:
 - the runtime knob enables parallel tools;
 - the batch has more than one executable call;
 - no call in the batch requires approval;
-- the batch does not contain `tool_search`; and
+- the batch does not contain `tool_search`;
+- no call in the batch waits for a user response; and
 - the batch does not combine `file_edit` with another `file_edit` or `file_write`.
 
 Otherwise calls run sequentially. Sequential dispatch checks cancellation

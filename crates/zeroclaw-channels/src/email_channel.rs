@@ -3361,8 +3361,8 @@ mod tests {
     }
 
     /// Dispatches `raw` with the given allowlist and returns whether a
-    /// message reached the agent plus the first log record whose message
-    /// contains `log_needle`.
+    /// message reached the agent plus the first log record for the fixture's
+    /// sender whose message contains `log_needle`.
     async fn dispatch_and_capture(
         raw: &'static [u8],
         peers: Vec<String>,
@@ -3381,6 +3381,7 @@ mod tests {
         );
         let parsed = parse_test_email(raw);
         let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+        let sender = email.sender.clone();
         let (tx, mut msg_rx) = mpsc::channel(1);
         assert!(channel.dispatch_email(email, &tx).await.unwrap());
         let delivered = msg_rx.try_recv().is_ok();
@@ -3389,10 +3390,10 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
                 Ok(Ok(value))
-                    if value
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|m| m.contains(log_needle)) =>
+                    if value["attributes"]["sender"].as_str() == Some(sender.as_str())
+                        && value["message"]
+                            .as_str()
+                            .is_some_and(|m| m.contains(log_needle)) =>
                 {
                     return (delivered, Some(value));
                 }
@@ -3406,7 +3407,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_email_drops_automatic_mail_from_an_allowed_sender() {
         let (delivered, record) = dispatch_and_capture(
-            b"From: Sender <sender@example.invalid>\r\n\
+            b"From: Sender <automatic-mail-test@example.invalid>\r\n\
               Auto-Submitted: auto-replied\r\n\
               Subject: Out of office\r\n\
               \r\n\
@@ -3422,7 +3423,10 @@ mod tests {
         assert_eq!(record["attributes"]["reason"], "auto_submitted");
         assert_eq!(record["attributes"]["channel"], "email");
         assert_eq!(record["attributes"]["alias"], "email_test_alias");
-        assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
+        assert_eq!(
+            record["attributes"]["sender"],
+            "automatic-mail-test@example.invalid"
+        );
         assert!(record["attributes"].get("subject").is_none());
         assert!(!record.to_string().contains("Out of office"));
     }
@@ -3430,7 +3434,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_email_delivers_mail_a_person_sent() {
         let (delivered, record) = dispatch_and_capture(
-            b"From: Sender <sender@example.invalid>\r\n\
+            b"From: Sender <person-mail-test@example.invalid>\r\n\
               Auto-Submitted: no\r\n\
               Subject: Question\r\n\
               \r\n\
@@ -3447,7 +3451,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_email_rejects_blocked_sender_with_structured_attrs() {
         let (delivered, record) = dispatch_and_capture(
-            b"From: Sender <sender@example.invalid>\r\n\
+            b"From: Sender <blocked-mail-test@example.invalid>\r\n\
               Subject: Hello\r\n\
               \r\n\
               hi",
@@ -3462,7 +3466,10 @@ mod tests {
         assert_eq!(record["attributes"]["reason"], "not_allowlisted");
         assert_eq!(record["attributes"]["channel"], "email");
         assert_eq!(record["attributes"]["alias"], "email_test_alias");
-        assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
+        assert_eq!(
+            record["attributes"]["sender"],
+            "blocked-mail-test@example.invalid"
+        );
         assert!(record["attributes"].get("subject").is_none());
         assert!(!record.to_string().contains("Hello"));
     }
