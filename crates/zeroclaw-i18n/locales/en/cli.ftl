@@ -1635,16 +1635,14 @@ history-compaction-summary-header = [Earlier conversation summarized to fit the 
 # meet or exceed the context budget, so no amount of conversation trimming can
 # fit the request (#5808).
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
-# Refusal returned to the user when the non-droppable system floor alone meets
-# or exceeds the context token budget, so the request is not sent to the model
-# at all (incident #11908: warning-only let a 563K-char system prompt reach
-# the provider against a 40K-token budget).
-turn-system-floor-exceeds-budget-error = This request was not sent: the system prompt and tool definitions alone ({$floor} tokens) exceed this agent's context budget ({$budget} tokens). Raise [runtime_profiles.<name>] max_context_tokens or shrink the system prompt (workspace bootstrap files, enabled tools, skills).
 # Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
 # turn before it reaches the model. Unreachable under the default `Loop` policy
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+# Returned to the model for a later tool call in the same reply as a question
+# that waits for a user response, so nothing runs before the answer is known.
+turn-tool-skipped-after-question = Skipped because an earlier tool call in this reply waits for the user's answer. Review that result and re-issue this call if it is still needed.
 turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
@@ -1854,6 +1852,13 @@ cli-daemon-started-pairing = Pairing:    enabled (see gateway output above for c
 cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
 cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
 cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
+
+# ── local IPC endpoint ownership conflict ──
+# Reported when a second ZeroClaw process cannot take the endpoint lock because
+# a live daemon already owns the local IPC socket. The recorded pid clause is
+# empty when the lock file carries no readable pid.
+cli-local-endpoint-in-use = another ZeroClaw daemon is already running and owns the local IPC endpoint at {$path}.{$recorded_pid} A held lock means a live process still owns this endpoint; this is not a stale socket, so do not delete it. If ZeroCode is running, it supervises its daemon and restarts it when killed; quit ZeroCode to stop that daemon. Stop a standalone daemon with SIGTERM, or `zeroclaw service stop` if it runs as a managed service.
+cli-local-endpoint-in-use-recorded-pid = { " " }The lock file records pid {$pid} as the last owner.
 
 # ── gateway port change in a running daemon ──
 # Returned over RPC and HTTP when a config edit asks the gateway to move to a

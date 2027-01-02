@@ -92,8 +92,12 @@ pub enum MemoryBackendKind {
     /// PostgreSQL with optional pgvector
     /// (`crates/zeroclaw-memory/src/postgres.rs`, feature `memory-postgres`).
     Postgres,
-    /// MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature
-    /// `memory-mariadb`). Keyword recall only; no embeddings or vector search.
+    /// MariaDB (`crates/zeroclaw-memory/src/mariadb.rs`, feature
+    /// `memory-mariadb`). `mysql` remains a serde alias only for legacy
+    /// per-agent values; canonical MySQL selection uses
+    /// `memory.backend = "mysql.<alias>"` with `[storage.mysql.<alias>]` and
+    /// feature `memory-mysql`. Keyword recall only; no embeddings or vector
+    /// search.
     #[serde(alias = "mysql")]
     Mariadb,
     /// Qdrant vector store (`crates/zeroclaw-memory/src/qdrant.rs`).

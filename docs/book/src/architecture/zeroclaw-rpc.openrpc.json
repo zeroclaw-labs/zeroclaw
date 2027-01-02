@@ -2106,7 +2106,7 @@
           },
           {
             "const": "mariadb",
-            "description": "MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature\n`memory-mariadb`). Keyword recall only; no embeddings or vector search.",
+            "description": "MariaDB (`crates/zeroclaw-memory/src/mariadb.rs`, feature\n`memory-mariadb`). `mysql` remains a serde alias only for legacy\nper-agent values; canonical MySQL selection uses\n`memory.backend = \"mysql.<alias>\"` with `[storage.mysql.<alias>]` and\nfeature `memory-mysql`. Keyword recall only; no embeddings or vector\nsearch.",
             "type": "string"
           },
           {

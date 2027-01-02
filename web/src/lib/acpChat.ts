@@ -28,6 +28,7 @@ import {
   type WebSocketClientOptions,
 } from '@/lib/ws';
 
+const ACP_INVALID_PARAMS = -32602;
 const ACP_SESSION_NOT_FOUND = -32000;
 const ACP_PROTOCOL_VERSION = 1;
 const ACP_SESSION_LIMIT_REACHED = -32001;
@@ -596,6 +597,15 @@ export class AcpChatSocket {
         return;
       }
       const data = error instanceof AcpError ? record(error.data) : null;
+      if (error instanceof AcpError && error.code === ACP_INVALID_PARAMS
+        && data?.code === 'SESSION_ALREADY_ACTIVE') {
+        // Close this generation before showing Retry. A late close from this
+        // socket must not schedule another attempt or report a network error.
+        this.disconnect();
+        this.onClose?.({ code: 1000 } as CloseEvent);
+        this.onMessage?.({ type: 'session_busy' });
+        return;
+      }
       this.onMessage?.({
         type: 'error',
         code: stringValue(data?.code) ?? 'AGENT_INIT_FAILED',

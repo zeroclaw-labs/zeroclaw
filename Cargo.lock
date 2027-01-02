@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "fill-translations"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -9169,7 +9169,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-composition-consumer"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14346,7 +14346,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -14371,6 +14371,7 @@ dependencies = [
  "zeroclaw-providers",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-tools",
  "zerocode",
 ]
 
@@ -14428,9 +14429,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.16.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee682d202a77e4a9f3b2c2bdf48a7b28af5c08c34ddf66f98c93e5e39464285"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -14463,14 +14464,14 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.16.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adf1bd45a81a103745b1757754762a26e8cd01e4532e4d6c8ec431624b80d1d6"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.10",
  "zbus_names",
  "zvariant",
  "zvariant_utils",
@@ -14478,9 +14479,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_names"
-version = "4.3.2"
+version = "4.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7074f3e50b894eac91750142016d30d0a89be8e67dbfd9704fb875825760e52d"
+checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
 dependencies = [
  "serde",
  "winnow 1.0.3",
@@ -14488,8 +14489,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zcheapstr"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "zeroclaw"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14565,7 +14575,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-a2a"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14587,7 +14597,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-api"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14610,7 +14620,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-buildinfo"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "zeroclaw-channel-egress-plugin-fixture"
@@ -14646,7 +14656,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-channels"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -14753,7 +14763,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-commands"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "zeroclaw-api",
@@ -14761,7 +14771,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-config"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14813,7 +14823,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-desktop"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -14834,7 +14844,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-desktop-proto"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -14843,7 +14853,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-dist"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "zeroclaw-egress-plugin-fixture"
@@ -14855,7 +14865,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-eval"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14872,7 +14882,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-gateway"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14938,7 +14948,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-gemini-live"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "async-http-proxy",
  "base64 0.22.1",
@@ -14953,7 +14963,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-goal"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14968,7 +14978,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-hardware"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14992,7 +15002,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-i18n"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "directories",
  "fluent",
@@ -15006,7 +15016,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-infra"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "chardetng",
@@ -15038,7 +15048,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-kernel"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15101,7 +15111,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
@@ -15126,7 +15136,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-consumer"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "zeroclaw-log",
  "zeroclaw-log-attribution-macro-support",
@@ -15134,14 +15144,14 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-support"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "zeroclaw-api",
 ]
 
 [[package]]
 name = "zeroclaw-macros"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -15150,7 +15160,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-memory"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15187,7 +15197,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-observability"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15219,7 +15229,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-plugins"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15262,7 +15272,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-providers"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15310,7 +15320,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-relay-proto"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -15318,7 +15328,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-client"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -15329,7 +15339,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-proto"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -15341,7 +15351,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-runtime"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15426,7 +15436,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-security"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15466,7 +15476,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-service"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -15486,7 +15496,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-skills"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15524,7 +15534,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-sop"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15565,7 +15575,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-sop-graph"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -15576,7 +15586,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-spawn"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde_json",
  "tokio",
@@ -15587,7 +15597,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tls"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.11.0",
@@ -15609,7 +15619,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tool-call-parser"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "regex",
  "serde",
@@ -15679,7 +15689,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tools"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -15698,6 +15708,7 @@ dependencies = [
  "glob",
  "hex",
  "hpke",
+ "html5ever 0.40.1",
  "image",
  "infer 0.19.0",
  "libc",
@@ -15750,7 +15761,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tunnel"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15765,7 +15776,7 @@ dependencies = [
 
 [[package]]
 name = "zerocode"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -15870,7 +15881,7 @@ dependencies = [
 
 [[package]]
 name = "zerorelay"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -15976,40 +15987,41 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.12.0"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a192a0bde63360d77a7523c833d4b4ce6070a927e2c53246e4c540b1a3e27be0"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
  "serde",
  "winnow 1.0.3",
+ "zcheapstr",
  "zvariant_derive",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_derive"
-version = "5.12.0"
+version = "5.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90bc6cde9c01c511074be97f7ccb6c19d0da89e3f8662e812e999dcfd4638737"
+checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.10",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_utils"
-version = "3.4.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e8535915cfa75547e559d8c68e8139909a4aeee076831e4ef7fc59d8172c4d6"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 2.0.117",
+ "syn 3.0.10",
  "winnow 1.0.3",
 ]

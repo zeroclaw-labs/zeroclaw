@@ -62,10 +62,10 @@ impl CurrentUser {
         // SAFETY: this is the documented size query, without an output buffer.
         let probe =
             win32(unsafe { GetTokenInformation(token_handle, TokenUser, None, 0, &mut bytes) });
-        if let Err(error) = probe {
-            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32) {
-                return Err(error);
-            }
+        if let Err(error) = probe
+            && error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32)
+        {
+            return Err(error);
         }
         if (bytes as usize) < size_of::<TOKEN_USER>() {
             return Err(io::Error::other(
