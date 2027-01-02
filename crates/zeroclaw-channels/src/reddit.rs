@@ -230,6 +230,23 @@ impl RedditChannel {
         Ok(())
     }
 
+    /// Split one unread inbox listing into the messages to dispatch and the
+    /// fullnames to mark read. Reddit lists the inbox newest first; the
+    /// messages come back oldest first, so a follow-up never reaches the
+    /// agent ahead of what it follows.
+    fn process_inbox(&self, items: &[RedditChild]) -> (Vec<ChannelMessage>, Vec<String>) {
+        let read_ids = items
+            .iter()
+            .filter_map(|child| child.data.name.clone())
+            .collect();
+        let messages = items
+            .iter()
+            .rev()
+            .filter_map(|child| self.parse_item(&child.data))
+            .collect();
+        (messages, read_ids)
+    }
+
     /// Parse a Reddit inbox item into a ChannelMessage.
     fn parse_item(&self, item: &RedditItemData) -> Option<ChannelMessage> {
         let author = item.author.as_deref().unwrap_or("");
@@ -419,14 +436,9 @@ impl Channel for RedditChannel {
                 }
             };
 
-            let mut read_ids = Vec::new();
-            for child in &items {
-                if let Some(ref name) = child.data.name {
-                    read_ids.push(name.clone());
-                }
-                if let Some(msg) = self.parse_item(&child.data)
-                    && tx.send(msg).await.is_err()
-                {
+            let (messages, read_ids) = self.process_inbox(&items);
+            for msg in messages {
+                if tx.send(msg).await.is_err() {
                     return Ok(());
                 }
             }
@@ -502,6 +514,42 @@ mod tests {
             message_type: None,
             context: None,
         }
+    }
+
+    #[test]
+    fn inbox_messages_are_dispatched_oldest_first() {
+        // /message/unread is newest first. Dispatching it as listed put a
+        // follow-up ahead of the comment it follows.
+        let ch = make_channel_with(vec![], vec!["*".to_string()]);
+        let item = |name: &str, body: &str, created: f64| {
+            serde_json::json!({
+                "kind": "t1",
+                "data": {
+                    "name": name,
+                    "author": "user1",
+                    "body": body,
+                    "subreddit": "rust",
+                    "created_utc": created,
+                    "type": "comment_reply",
+                }
+            })
+        };
+        let listing: RedditListing = serde_json::from_value(serde_json::json!({
+            "data": {
+                "children": [
+                    item("t1_c", "third", 1_700_000_300.0),
+                    item("t1_b", "second", 1_700_000_200.0),
+                    item("t1_a", "first", 1_700_000_100.0),
+                ]
+            }
+        }))
+        .unwrap();
+
+        let (messages, read_ids) = ch.process_inbox(&listing.data.children);
+
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["first", "second", "third"]);
+        assert_eq!(read_ids.len(), 3, "every listed item is marked read");
     }
 
     #[test]

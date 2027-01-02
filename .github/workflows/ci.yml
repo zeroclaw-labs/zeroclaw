@@ -1748,6 +1748,8 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-wechat --lib wechat::"
           - name: Lark
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
+          - name: Reddit
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-reddit --lib reddit::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
           - name: WhatsApp gateway
