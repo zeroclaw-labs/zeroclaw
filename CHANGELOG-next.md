@@ -1,6 +1,6 @@
 # ZeroClaw v0.9.2
 
-ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **626 commits** from **133 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
+ZeroClaw v0.9.2 brings model changes without a restart, browser sign-in for hosted MCP servers, new chat channels and 19 new model providers across **634 commits** from **133 contributors**. It also enforces several safety settings that earlier releases accepted but did not apply. Before upgrading, read [Breaking Changes](#breaking-changes), or start with the short list in [Before you upgrade](#before-you-upgrade).
 
 ## In brief
 
@@ -295,7 +295,10 @@ The config file format has not changed, but these setups need a change or a chec
 | Dashboard | Dictation doesn't send a draft you're editing (#12634, closes #12632) |
 | Dashboard | A generated title doesn't land on a reset chat (#13281, closes #13246), and empty chats stay out of the list (#13666, closes #13663) |
 | Dashboard | The Sessions list updates when a chat turn ends (#13793), and new SOP steps get their own number (#13723, closes #13722) |
-| Dashboard | Open menus in settings forms no longer hide behind the Save bar (#13916) |
+| Dashboard | Settings menus stay above the Save bar in WebKit browsers too (#13916, #13925) |
+| Dashboard | Choosing a model or provider alias closes the menu and keeps focus in the field (#13949) |
+| Dashboard | Tab closes the suggestions. Enter keeps what you typed unless you chose a suggestion with the arrow keys. Save applies the change (#13963) |
+| Dashboard | Alias renaming, deletion previews and the SOP trigger tooltip now show readable text (#13951) |
 | Dashboard | The reload banner names a command that exists when you're connected from another machine (#13936, closes #13898) |
 | Dashboard | A suggested alias is always free (#13770) |
 | Dashboard | Plugin settings open (#13003), and speech providers can be deleted (#13459) |
@@ -325,6 +328,7 @@ The config file format has not changed, but these setups need a change or a chec
 | SOP | A rolled-back start is forgotten (#12343, closes #11944), and a full manifest needs no separate description (#13444) |
 | MCP | A failed remote connection is replaced (#12061, closes #10807), and notifications before a reply are skipped (#13450, closes #13426). A login that couldn't be removed is reported (#13783) |
 | Plugins | A plugin channel keeps its running instance when a typing update is interrupted, instead of being configured again (#13939) |
+| Plugins | If the plugin manager refuses a removal and cleanup fails, the error names the recovery entry left on disk (#13945) |
 | Plugins | WebSocket connections try at most eight addresses in total (#13808, closes #11953) |
 | Hardware | The Arduino sketch refuses invalid pin writes (#13773) and overlong commands (#13765). Reflash the board to get this |
 | Skills | The built-in guide reads your settings first (#13260) |
