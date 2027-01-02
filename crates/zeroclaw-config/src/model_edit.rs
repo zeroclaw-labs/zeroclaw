@@ -12,6 +12,8 @@ use crate::secrets::SecretStore;
 pub enum ModelEditError {
     #[error("cannot change a model selection owned by the environment")]
     EnvironmentOwned,
+    #[error("cannot change a provider setting owned by the environment")]
+    ProfileEnvironmentOwned,
     #[error("cannot verify current model settings on disk")]
     VerifyDisk,
     #[error("cannot parse model settings on disk")]
@@ -45,6 +47,7 @@ impl ModelEditError {
     pub const fn fluent_key(self) -> &'static str {
         match self {
             Self::EnvironmentOwned => "rpc-model-edit-environment-owned",
+            Self::ProfileEnvironmentOwned => "rpc-model-edit-profile-environment-owned",
             Self::VerifyDisk => "rpc-model-edit-verify-disk",
             Self::ParseDisk => "rpc-model-edit-parse-disk",
             Self::AgentSelectionDrift => "rpc-model-edit-agent-selection-drift",
@@ -73,6 +76,26 @@ impl Config {
         if self.prop_is_env_overridden(&format!("agents.{alias}.model_provider")) {
             return Err(ModelEditError::EnvironmentOwned);
         }
+        self.check_model_inputs(Some(alias), target).await
+    }
+
+    /// Verify the selected shared profile without comparing an unrelated agent.
+    pub async fn check_profile_edit_base(
+        &self,
+        path: &str,
+        target: &str,
+    ) -> Result<(), ModelEditError> {
+        if self.prop_is_env_overridden(path) {
+            return Err(ModelEditError::ProfileEnvironmentOwned);
+        }
+        self.check_model_inputs(None, target).await
+    }
+
+    async fn check_model_inputs(
+        &self,
+        alias: Option<&str>,
+        target: &str,
+    ) -> Result<(), ModelEditError> {
         let raw = match tokio::fs::read_to_string(&self.config_path).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.loaded_from.is_none() => {
@@ -81,14 +104,15 @@ impl Config {
             Err(_) => return Err(ModelEditError::VerifyDisk),
         };
         let mut source = Box::new(self.clone());
-        let (alias, target) = (alias.to_owned(), target.to_owned());
+        let (alias, target) = (alias.map(str::to_owned), target.to_owned());
         tokio::task::spawn_blocking(move || {
             // Parse errors can quote the offending TOML line. The guard's
             // errors are returned to the caller through config/set.
             let mut disk = Box::new(
                 crate::migration::migrate_to_current(&raw).map_err(|_| ModelEditError::ParseDisk)?,
             );
-            if disk.agent(&alias).map(|a| &a.model_provider)
+            if let Some(alias) = alias
+                && disk.agent(&alias).map(|a| &a.model_provider)
                 != source.agent(&alias).map(|a| &a.model_provider)
             {
                 return Err(ModelEditError::AgentSelectionDrift);
