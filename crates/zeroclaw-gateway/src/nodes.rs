@@ -98,6 +98,20 @@ impl NodeRegistry {
         self.nodes.write().remove(node_id);
     }
 
+    /// Remove `node_id` only while it is still registered to the connection
+    /// that owns `invoke_tx`. A node that reconnected under the same id has
+    /// replaced that entry, and the old connection closing must not remove
+    /// the new one.
+    pub fn unregister_connection(&self, node_id: &str, invoke_tx: &mpsc::Sender<NodeInvocation>) {
+        let mut nodes = self.nodes.write();
+        if nodes
+            .get(node_id)
+            .is_some_and(|info| info.invoke_tx.same_channel(invoke_tx))
+        {
+            nodes.remove(node_id);
+        }
+    }
+
     /// List all registered node IDs.
     pub fn node_ids(&self) -> Vec<String> {
         self.nodes.read().keys().cloned().collect()
@@ -405,9 +419,9 @@ async fn handle_node_socket(socket: WebSocket, registry: Arc<NodeRegistry>) {
         }
     }
 
-    // Cleanup: unregister node on disconnect
+    // Cleanup: unregister node on disconnect, unless it has reconnected
     if let Some(node_id) = registered_node_id {
-        registry.unregister(&node_id);
+        registry.unregister_connection(&node_id, &invoke_tx);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -837,5 +851,78 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A node that reconnects while its previous socket is still open (a
+    /// restart after a crash or sleep leaves that socket half-open until the
+    /// gateway notices) registers the same `node_id` on the new socket. When
+    /// the old socket finally closes, the node must stay registered.
+    #[tokio::test]
+    async fn closing_a_replaced_socket_keeps_the_reconnected_node() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.nodes.enabled = true;
+        config.nodes.auth_token = Some("node-secret".into());
+        let state = crate::api::tests::test_state(config);
+        let registry = Arc::clone(&state.node_registry);
+        let app = axum::Router::new()
+            .route("/ws/nodes", axum::routing::get(handle_ws_nodes))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let url = format!("ws://{addr}/ws/nodes?token=node-secret"); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+
+        let register = |capability: &str| {
+            WsMessage::Text(
+                serde_json::json!({
+                    "type": "register",
+                    "node_id": "laptop",
+                    "capabilities": [{ "name": capability, "description": "d" }],
+                })
+                .to_string()
+                .into(),
+            )
+        };
+        let wait_for_capability = |capability: &'static str| {
+            let registry = Arc::clone(&registry);
+            async move {
+                for _ in 0..200 {
+                    if registry
+                        .all_capabilities()
+                        .iter()
+                        .any(|(node, _, cap)| node == "laptop" && cap.name == capability)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("node never registered {capability}");
+            }
+        };
+
+        let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        old.send(register("before")).await.unwrap();
+        wait_for_capability("before").await;
+
+        let (mut new, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        new.send(register("after")).await.unwrap();
+        wait_for_capability("after").await;
+
+        old.close(None).await.unwrap();
+        while old.next().await.is_some() {}
+        // Give the gateway time to run the old socket's cleanup.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert!(
+            registry.contains("laptop"),
+            "the old socket's close dropped the node's live registration"
+        );
+        assert_eq!(registry.all_capabilities()[0].2.name, "after");
+
+        drop(new);
+        server.abort();
     }
 }
