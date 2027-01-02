@@ -306,6 +306,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
 ) -> String {
     use std::fmt::Write;
     let mut prompt = String::with_capacity(8192);
+    let mut layout = PromptLayout::default();
     let has_tools = !tools.is_empty() || native_tool_specs_present;
     let read_skill_available = is_tool_available("read_skill");
     let skills_prompt_mode = crate::ports::skills::skills_prompt_mode_with_loader_fallback(
@@ -316,6 +317,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // ── 0. Anti-narration (top priority) ───────────────────────
     // When show_tool_calls is true, the model is allowed to describe
     // its tool usage so channel users see what tools are being called.
+    let section_start = prompt.len();
     if has_tools && !show_tool_calls {
         prompt.push_str(
             "## CRITICAL: No Tool Narration\n\n\
@@ -327,6 +329,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
              you are about to use or just used, DELETE it and give the answer directly.\n\n",
         );
     }
+    record_prompt_section(&mut layout, "anti_narration", section_start, prompt.len());
 
     // ── 0a. Project Context (identity) ──────────────────────────
     // Render the workspace identity files near the top, before
@@ -335,6 +338,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // silently dropped on the direct (cron/CLI/headless) path. This
     // mirrors the channel `SystemPromptBuilder`, which renders
     // `IdentitySection` second. Emitted in both compact and full modes.
+    let identity_start = prompt.len();
     append_project_context(
         &mut prompt,
         workspace_dir,
@@ -342,8 +346,10 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         bootstrap_max_chars,
         inject_memory,
     );
+    layout.identity_zone = Some((identity_start, prompt.len()));
 
     // ── 0b. Tool Honesty ───────────────────────────────────────
+    let section_start = prompt.len();
     if has_tools {
         prompt.push_str(
             "## CRITICAL: Tool Honesty\n\n\
@@ -352,8 +358,10 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
              - When unsure whether a tool call succeeded, ask the user rather than guessing.\n\n",
         );
     }
+    record_prompt_section(&mut layout, "tool_honesty", section_start, prompt.len());
 
     // ── 1. Tooling ──────────────────────────────────────────────
+    let section_start = prompt.len();
     if !tools.is_empty() && !native_tool_specs_present {
         prompt.push_str("## Tools\n\n");
         if compact_context {
@@ -370,6 +378,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
             prompt.push('\n');
         }
     }
+    record_prompt_section(&mut layout, "tools", section_start, prompt.len());
 
     // ── 1b. Hardware (when gpio/arduino tools present) ───────────
     let has_hardware = tools.iter().any(|(name, _)| {
@@ -381,6 +390,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
             || *name == "hardware_memory_read"
             || *name == "hardware_capabilities"
     });
+    let section_start = prompt.len();
     if has_hardware {
         prompt.push_str(
             "## Hardware Access\n\n\
@@ -391,6 +401,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
              Use gpio_write for simple on/off; use arduino_upload when they want patterns (heart, blink) or custom behavior.\n\n",
         );
     }
+    record_prompt_section(&mut layout, "hardware", section_start, prompt.len());
 
     // ── 1d. Tool Authorization (Full autonomy) ──────────────────────
     // At Full autonomy the user has explicitly opted into letting the model
@@ -403,6 +414,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // policy): command policy, forbidden_commands, forbidden_paths, and OS
     // sandboxing may still reject a real call, so the model must not
     // self-refuse merely because the request uses these tools.
+    let section_start = prompt.len();
     if has_tools && autonomy_config.map(|cfg| cfg.level) == Some(AutonomyLevel::Full) {
         let power_tools: Vec<&str> = ["shell", "file_write", "file_edit"]
             .into_iter()
@@ -426,8 +438,15 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
             );
         }
     }
+    record_prompt_section(
+        &mut layout,
+        "tool_authorization",
+        section_start,
+        prompt.len(),
+    );
 
     // ── 1c. Action instruction (avoid meta-summary) ───────────────
+    let section_start = prompt.len();
     if !has_tools {
         prompt.push_str(
             "## Your Task\n\n\
@@ -458,8 +477,10 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
              Instead: emit actual <tool_call> tags when you need to act. Just do what they ask.\n\n",
         );
     }
+    record_prompt_section(&mut layout, "task", section_start, prompt.len());
 
     // ── 2. Safety ───────────────────────────────────────────────
+    let section_start = prompt.len();
     prompt.push_str("## Safety\n\n");
     prompt.push_str("- Do not exfiltrate private data.\n");
     if autonomy_config.map(|cfg| cfg.level) != Some(crate::security::AutonomyLevel::Full) {
@@ -505,12 +526,14 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         }
     }
     prompt.push('\n');
+    record_prompt_section(&mut layout, "safety", section_start, prompt.len());
 
     // ── 2b. Shell dialect ───────────────────────────────────────
     // Only when a registered tool takes a model-authored command: the syntax
     // list is dead weight otherwise. Skipped in compact_context for the same
     // reason the tool catalog is trimmed there. The `## Runtime` line still
     // names the shell in both cases.
+    let section_start = prompt.len();
     if !compact_context
         && zeroclaw_api::runtime_traits::needs_shell_dialect_guidance(
             tools.iter().map(|(name, _)| *name),
@@ -520,8 +543,10 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         prompt.push_str(&profile.prompt_section());
         prompt.push('\n');
     }
+    record_prompt_section(&mut layout, "shell", section_start, prompt.len());
 
     // ── 3. Skills (full or compact, based on config) ─────────────
+    let section_start = prompt.len();
     if !skills.is_empty() {
         prompt.push_str(&crate::ports::skills::skill_port().render_skills_prompt(
             skills,
@@ -531,19 +556,23 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         ));
         prompt.push_str("\n\n");
     }
+    record_prompt_section(&mut layout, "skills", section_start, prompt.len());
 
     // ── 4. Workspace ────────────────────────────────────────────
+    let section_start = prompt.len();
     let _ = writeln!(
         prompt,
         "## Workspace\n\nWorking directory: `{}`\n",
         workspace_dir.display()
     );
+    record_prompt_section(&mut layout, "workspace", section_start, prompt.len());
 
     // Date is NOT injected here: wall-clock values bust
     // the prompt cache across midnight. The interactive agent::run loop
     // already prefixes each user message with [YYYY-MM-DD HH:MM:SS TZ].
 
     // ── 5. Runtime ──────────────────────────────────────────────
+    let section_start = prompt.len();
     let host =
         hostname::get().map_or_else(|_| "unknown".into(), |h| h.to_string_lossy().to_string());
     // The shell is reported next to the OS because the OS alone does not
@@ -567,9 +596,11 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
             );
         }
     }
+    record_prompt_section(&mut layout, "runtime", section_start, prompt.len());
 
     // ── 6. Channel Capabilities (full copy skipped in compact_context
     //       mode; the timestamp orientation below emits in both modes) ──
+    let section_start = prompt.len();
     if !compact_context {
         prompt.push_str("## Channel Capabilities\n\n");
         prompt.push_str("- You are running as a messaging bot. Your response is automatically sent back to the user's channel.\n");
@@ -597,6 +628,12 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         }
         prompt.push_str("- Calibration note: agents in this system currently err on the side of silence when a response would be appropriate, which users find frustrating. Skew toward replying. Memory is supplementary context that informs how you respond, not a gate on whether you respond.\n\n");
     } // end if !compact_context (full Channel Capabilities copy)
+    record_prompt_section(
+        &mut layout,
+        "channel_capabilities",
+        section_start,
+        prompt.len(),
+    );
 
     // Emitted unconditionally: small local models mistake the enrichment
     // prefix for log/API data without this orientation. The prefix format
@@ -610,7 +647,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // truncation rather than left in the truncatable tail.
     append_timestamp_orientation(&mut prompt);
 
-    prompt = finalize_system_prompt(prompt, max_system_prompt_chars);
+    prompt = finalize_system_prompt_with_layout(prompt, max_system_prompt_chars, Some(&layout));
 
     if prompt.is_empty() {
         "You are ZeroClaw, a fast and efficient AI assistant built in Rust. Be helpful, concise, and direct."
@@ -621,29 +658,80 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
 }
 
 /// Apply the final model-visible prompt budget in Unicode scalar values.
-pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
+pub fn finalize_system_prompt(prompt: String, max_chars: usize) -> String {
+    finalize_system_prompt_with_layout(prompt, max_chars, None)
+}
+
+fn finalize_system_prompt_with_layout(
+    mut prompt: String,
+    max_chars: usize,
+    layout: Option<&PromptLayout>,
+) -> String {
     if max_chars > 0 && prompt.chars().count() > max_chars {
-        let identity_zone = project_context_zone(&prompt);
+        let identity_zone = match layout {
+            Some(layout) => layout.identity_zone,
+            None => project_context_zone(&prompt),
+        };
         let total_zone_chars = identity_zone
             .and_then(|(zone_start, zone_end)| prompt.get(zone_start..zone_end))
             .map(|zone| zone.chars().count());
-        let dropped_sections = identity_zone.map_or_else(Vec::new, |(_, zone_end)| {
-            section_headers_after(&prompt, zone_end)
-        });
         let assembled_chars = prompt.chars().count();
         // The orientation is runtime-critical, so it must land inside the
         // budget. Reserve room at the head-retained portion, then re-append it
         // so it always survives even when the assembled prompt overflows.
         let orientation_chars = TIMESTAMP_ORIENTATION.chars().count();
         let retain_content = max_chars >= orientation_chars;
-        if retain_content {
-            // Keep the top portion (identity + safety) minus the required tail.
+        let retained_bytes = if retain_content {
             let end = max_chars - orientation_chars;
-            let byte_end = prompt
+            prompt
                 .char_indices()
                 .nth(end)
-                .map_or(prompt.len(), |(index, _)| index);
-            prompt.truncate(byte_end);
+                .map_or(prompt.len(), |(index, _)| index)
+        } else {
+            0
+        };
+        let loss = match layout {
+            Some(layout) => classify_layout_loss(&prompt, layout, retained_bytes),
+            None => identity_zone.map_or_else(SectionLoss::default, |(_, zone_end)| {
+                classify_unknown_loss(&prompt, zone_end, retained_bytes)
+            }),
+        };
+        let retained_zone_chars = identity_zone.map_or(0, |(zone_start, zone_end)| {
+            let retained_end = retained_bytes.min(zone_end);
+            if retained_end > zone_start {
+                prompt
+                    .get(zone_start..retained_end)
+                    .map_or(0, |zone| zone.chars().count())
+            } else {
+                0
+            }
+        });
+        let zone_present = identity_zone.is_some_and(|(zone_start, _)| {
+            retained_bytes > zone_start
+                && prompt
+                    .get(zone_start..retained_bytes)
+                    .is_some_and(|retained| retained.starts_with("## Project Context"))
+        });
+        // Measure the identity zone on the retained content alone, before the
+        // orientation is re-appended, so the reported retained count covers
+        // only retained prompt text and the full-retained early return stays
+        // exact.
+        note_identity_zone_truncation(
+            zone_present,
+            retained_zone_chars,
+            total_zone_chars,
+            &loss,
+            assembled_chars,
+            max_chars,
+            if retain_content {
+                max_chars - orientation_chars
+            } else {
+                max_chars.min(orientation_chars)
+            },
+        );
+        if retain_content {
+            prompt.truncate(retained_bytes);
+            append_timestamp_orientation(&mut prompt);
         } else {
             // When the budget cannot hold both retained content and the
             // critical tail, prioritize as much of the orientation as fits.
@@ -652,20 +740,6 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
             let end = max_chars.min(TIMESTAMP_ORIENTATION.chars().count());
             prompt.clear();
             prompt.extend(TIMESTAMP_ORIENTATION.chars().take(end));
-        }
-        // Measure the identity zone on the retained content alone, before the
-        // orientation is re-appended, so `retained_chars` counts only prompt
-        // text and the full-retained early return stays exact.
-        note_identity_zone_truncation(
-            &prompt,
-            identity_zone,
-            total_zone_chars,
-            &dropped_sections,
-            assembled_chars,
-            max_chars,
-        );
-        if retain_content {
-            append_timestamp_orientation(&mut prompt);
         }
     }
     prompt
@@ -710,16 +784,119 @@ fn project_context_zone(prompt: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// Section headers (`## ` lines) at or after the byte offset, in order.
-fn section_headers_after(prompt: &str, offset: usize) -> Vec<String> {
-    prompt
-        .get(offset.min(prompt.len())..)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.strip_prefix("## "))
-        .map(str::trim_end)
-        .map(str::to_string)
-        .collect()
+/// A builder-owned prompt section. Names come from the builder, never from
+/// prompt text (skills can embed arbitrary Markdown headings).
+#[derive(Debug, Clone, Copy)]
+struct PromptSectionSpan {
+    name: &'static str,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PromptLayout {
+    identity_zone: Option<(usize, usize)>,
+    sections: Vec<PromptSectionSpan>,
+}
+
+fn record_prompt_section(layout: &mut PromptLayout, name: &'static str, start: usize, end: usize) {
+    if end > start {
+        layout.sections.push(PromptSectionSpan { name, start, end });
+    }
+}
+
+#[derive(Debug, Default)]
+struct SectionLoss {
+    named_dropped: Vec<&'static str>,
+    named_cut: Vec<&'static str>,
+    unknown_dropped: usize,
+    unknown_cut: usize,
+}
+
+impl SectionLoss {
+    fn is_empty(&self) -> bool {
+        self.named_dropped.is_empty()
+            && self.named_cut.is_empty()
+            && self.unknown_dropped == 0
+            && self.unknown_cut == 0
+    }
+
+    fn descriptions(&self) -> Vec<String> {
+        let mut lost: Vec<String> = self
+            .named_dropped
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        if self.unknown_dropped > 0 {
+            lost.push(format!("{} unidentified section(s)", self.unknown_dropped));
+        }
+        lost.extend(
+            self.named_cut
+                .iter()
+                .map(|name| format!("{name} (cut short)")),
+        );
+        if self.unknown_cut > 0 {
+            lost.push(format!(
+                "{} unidentified section(s) (cut short)",
+                self.unknown_cut
+            ));
+        }
+        lost
+    }
+}
+
+fn section_header_and_content_end(prompt: &str, start: usize, end: usize) -> (usize, usize) {
+    let Some(section) = prompt.get(start..end) else {
+        return (start, start);
+    };
+    let header = section.split_inclusive('\n').next().unwrap_or(section);
+    let header_len = header.trim_end_matches(['\n', '\r']).len();
+    let content_len = section.trim_end().len();
+    (start + header_len, start + content_len)
+}
+
+fn classify_layout_loss(prompt: &str, layout: &PromptLayout, retained_bytes: usize) -> SectionLoss {
+    let mut loss = SectionLoss::default();
+    for span in &layout.sections {
+        let (header_end, content_end) =
+            section_header_and_content_end(prompt, span.start, span.end);
+        if retained_bytes < header_end {
+            loss.named_dropped.push(span.name);
+        } else if retained_bytes < content_end {
+            loss.named_cut.push(span.name);
+        }
+    }
+    loss
+}
+
+/// Fallback for prompts finalized without builder spans. Counts only: heading
+/// text in an arbitrary prompt can come from inline skill instructions, so its
+/// origin (and name) cannot be trusted in diagnostic output.
+fn classify_unknown_loss(prompt: &str, offset: usize, retained_bytes: usize) -> SectionLoss {
+    let base = offset.min(prompt.len());
+    let Some(rest) = prompt.get(base..) else {
+        return SectionLoss::default();
+    };
+    let mut headings = Vec::new();
+    let mut cursor = 0;
+    for line in rest.split_inclusive('\n') {
+        let text = line.trim_end_matches('\n').trim_end_matches('\r');
+        if text.strip_prefix("## ").is_some() {
+            headings.push(base + cursor);
+        }
+        cursor += line.len();
+    }
+    let mut loss = SectionLoss::default();
+    for (index, start) in headings.iter().copied().enumerate() {
+        let end = headings.get(index + 1).copied().unwrap_or(prompt.len());
+        let (header_end, content_end) = section_header_and_content_end(prompt, start, end);
+        if retained_bytes < header_end {
+            loss.unknown_dropped += 1;
+        } else if retained_bytes < content_end {
+            loss.unknown_cut += 1;
+        }
+    }
+    loss
 }
 
 /// Stop-crane for silent identity loss: when the whole-prompt budget cut into
@@ -729,26 +906,20 @@ fn section_headers_after(prompt: &str, offset: usize) -> Vec<String> {
 /// same unit as the budget) and the sections the cut dropped. Called only
 /// when truncation actually ran.
 fn note_identity_zone_truncation(
-    finalized: &str,
-    zone_before: Option<(usize, usize)>,
+    zone_present: bool,
+    retained_chars: usize,
     total_zone_chars: Option<usize>,
-    dropped_sections: &[String],
+    loss: &SectionLoss,
     assembled_chars: usize,
     max_chars: usize,
+    retained_note_chars: usize,
 ) {
-    let (Some((zone_start, _)), Some(total_chars)) = (zone_before, total_zone_chars) else {
+    let Some(total_chars) = total_zone_chars else {
+        note_dropped_section_truncation(loss, retained_note_chars, assembled_chars, max_chars);
         return;
     };
-    let (present, retained_chars) = match project_context_zone(finalized) {
-        Some((start, end)) if start == zone_start => (
-            true,
-            finalized
-                .get(start..end)
-                .map_or(0, |zone| zone.chars().count()),
-        ),
-        _ => (false, 0),
-    };
-    if present && retained_chars >= total_chars {
+    if zone_present && retained_chars >= total_chars {
+        note_dropped_section_truncation(loss, retained_note_chars, assembled_chars, max_chars);
         return;
     }
     ::zeroclaw_log::record!(
@@ -758,15 +929,52 @@ fn note_identity_zone_truncation(
             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(::serde_json::json!({
                 "error_key": "agent.system_prompt_identity_truncated",
-                "present": present,
+                "present": zone_present,
                 "retained_chars": retained_chars,
                 "total_chars": total_chars,
                 "assembled_chars": assembled_chars,
                 "max_chars": max_chars,
-                "dropped_sections": dropped_sections,
+                "dropped_sections": loss.named_dropped,
+                "dropped_sections_unknown": loss.unknown_dropped,
             })),
         &format!(
             "system prompt budget {max_chars} cut into the Project Context identity zone (retained {retained_chars} of {total_chars} chars); the agent runs with truncated or missing bootstrap identity"
+        )
+    );
+}
+
+/// Warn when the whole-prompt budget leaves the identity zone intact but
+/// cuts later sections the builders emitted (tools, skills, workspace,
+/// runtime). Without this, an over-budget prompt can silently lose all
+/// skills while no identity-loss stop-crane fires.
+fn note_dropped_section_truncation(
+    loss: &SectionLoss,
+    retained_chars: usize,
+    assembled_chars: usize,
+    max_chars: usize,
+) {
+    if loss.is_empty() {
+        return;
+    }
+    let lost = loss.descriptions();
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({
+                "error_key": "agent.system_prompt_sections_dropped",
+                "dropped_sections": loss.named_dropped,
+                "cut_sections": loss.named_cut,
+                "dropped_sections_unknown": loss.unknown_dropped,
+                "cut_sections_unknown": loss.unknown_cut,
+                "retained_chars": retained_chars,
+                "assembled_chars": assembled_chars,
+                "max_chars": max_chars,
+            })),
+        &format!(
+            "system prompt budget {max_chars} dropped or cut short sections the agent's system prompt was built to carry: {}; the agent runs without the dropped content (assembled {assembled_chars} chars, retained {retained_chars})",
+            lost.join(", ")
         )
     );
 }
@@ -2005,13 +2213,14 @@ mod tests {
         );
         assert_eq!(attrs["max_chars"].as_u64(), Some(900));
         assert_eq!(
-            attrs["dropped_sections"].as_array().map(|sections| {
-                sections
-                    .iter()
-                    .map(|section| section.as_str().unwrap_or_default().to_string())
-                    .collect::<Vec<_>>()
-            }),
-            Some(vec!["Tools".to_string(), "Safety".to_string()]),
+            attrs["dropped_sections"].as_array().map(Vec::len),
+            Some(0),
+            "prompts finalized without builder metadata must not guess section names"
+        );
+        assert_eq!(
+            attrs["dropped_sections_unknown"].as_u64(),
+            Some(2),
+            "the two raw headings after the identity zone are counted"
         );
 
         let full = full.expect("full identity-loss WARN frame reached the hook");
@@ -2055,7 +2264,7 @@ mod tests {
             .expect("project context header");
         let zone_end = assembled[zone_start..]
             .find("\n## ")
-            .map_or(assembled.len(), |offset| zone_start + offset);
+            .map_or(assembled.len(), |offset| zone_start + offset + 1);
         let expected_zone_chars = assembled[zone_start..zone_end].chars().count();
         assert!(
             assembled.contains("\n## Your Task"),
@@ -2098,6 +2307,296 @@ mod tests {
             "partial cut retains only a prefix of the zone: {retained}"
         );
         assert_eq!(attrs["max_chars"].as_u64(), Some(900));
+    }
+
+    #[test]
+    fn dropped_sections_warn_reaches_the_log_pipeline() {
+        let test_name = std::thread::current()
+            .name()
+            .expect("named lib test")
+            .to_owned();
+        const CHILD: &str = "ZEROCLAW_TEST_DROPPED_SECTIONS_CAPTURE_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok(test_name.as_str()) {
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("lib test executable"))
+                    .args(["--exact", &test_name, "--test-threads=1", "--nocapture"])
+                    .env(CHILD, &test_name)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("run isolated dropped-sections capture");
+            assert!(
+                output.status.success(),
+                "isolated capture failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+
+        let fits = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n";
+        let finalized = super::finalize_system_prompt(fits.to_string(), 10_000);
+        assert_eq!(finalized, fits, "under-budget prompt is returned as-is");
+
+        let head = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n";
+        let assembled = format!(
+            "{head}\n## Available Skills\n\n{}\n## Workspace\n\n{}\n",
+            "- **deploy**: ship it\n".repeat(50),
+            "working dir\n".repeat(50),
+        );
+        let max_chars = head.chars().count() + TIMESTAMP_ORIENTATION.chars().count() + 2;
+        let finalized = super::finalize_system_prompt(assembled.clone(), max_chars);
+        assert!(
+            finalized.contains("## Project Context"),
+            "identity survives the cut"
+        );
+        assert!(finalized.contains("## Tools"), "tools survive the cut");
+        assert!(
+            !finalized.contains("## Available Skills"),
+            "skills fall to the cut"
+        );
+        assert!(
+            !finalized.contains("## Workspace"),
+            "workspace falls to the cut"
+        );
+
+        zeroclaw_log::clear_broadcast_hook();
+        let mut dropped = None;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            assert_ne!(
+                frame["attributes"]["error_key"], "agent.system_prompt_identity_truncated",
+                "identity survived, so only the dropped-sections warning may fire"
+            );
+            if frame["attributes"]["error_key"] == "agent.system_prompt_sections_dropped" {
+                dropped = Some(frame);
+            }
+        }
+        let dropped = dropped.expect("dropped-sections WARN frame reached the hook");
+        assert_eq!(dropped["severity_text"], "WARN");
+        let attrs = &dropped["attributes"];
+        assert_eq!(
+            attrs["dropped_sections"].as_array().map(Vec::len),
+            Some(0),
+            "raw prompt headings must not become diagnostic section names"
+        );
+        assert_eq!(
+            attrs["dropped_sections_unknown"].as_u64(),
+            Some(2),
+            "the raw fallback reports how many sections were lost"
+        );
+        assert!(
+            !dropped["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Available Skills"),
+            "raw heading text must not enter the warning message"
+        );
+        assert_eq!(attrs["max_chars"].as_u64(), Some(max_chars as u64));
+        assert_eq!(
+            attrs["assembled_chars"].as_u64(),
+            Some(assembled.chars().count() as u64)
+        );
+        assert_eq!(
+            attrs["cut_sections"].as_array().map(Vec::len),
+            Some(0),
+            "a boundary cut drops sections whole instead of cutting one short"
+        );
+        let retained = attrs["retained_chars"].as_u64().expect("retained_chars");
+        assert!(retained > 0 && retained < assembled.chars().count() as u64);
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let identity_assembled = format!(
+            "## Project Context\n\n{}\n\n## Tools\n\n- **shell**: run\n",
+            "i".repeat(2_000)
+        );
+        let identity_finalized = super::finalize_system_prompt(identity_assembled, 900);
+        assert!(identity_finalized.contains("## Project Context"));
+        assert!(!identity_finalized.contains("## Tools"));
+        zeroclaw_log::clear_broadcast_hook();
+        let mut saw_identity = false;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            if frame["attributes"]["error_key"] == "agent.system_prompt_identity_truncated" {
+                saw_identity = true;
+            }
+            assert_ne!(
+                frame["attributes"]["error_key"], "agent.system_prompt_sections_dropped",
+                "identity loss is reported by its own warning, without double-firing"
+            );
+        }
+        assert!(
+            saw_identity,
+            "identity-cut warning must still reach the hook"
+        );
+
+        // Case 3: the cut lands inside a section body. Its header survives, so
+        // a header-only comparison would stay silent while the entries the
+        // section carried disappeared.
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let head = "## Project Context\n\nSHORT_IDENTITY\n\n## Tools\n\n- **shell**: run\n\n## Available Skills\n\n";
+        let assembled = format!("{head}{}", "- **deploy**: ship it\n".repeat(50));
+        let max_chars = head.chars().count() + TIMESTAMP_ORIENTATION.chars().count() + 5;
+        let finalized = super::finalize_system_prompt(assembled.clone(), max_chars);
+        assert!(
+            finalized.contains("## Available Skills"),
+            "the section header survives the cut"
+        );
+        assert!(
+            !finalized.contains("ship it"),
+            "the section body falls to the cut"
+        );
+        zeroclaw_log::clear_broadcast_hook();
+        let mut cut = None;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            if frame["attributes"]["error_key"] == "agent.system_prompt_sections_dropped" {
+                cut = Some(frame);
+            }
+        }
+        let cut = cut.expect("cut-body WARN frame reached the hook");
+        let attrs = &cut["attributes"];
+        assert_eq!(
+            attrs["dropped_sections"].as_array().map(Vec::len),
+            Some(0),
+            "no section was dropped whole"
+        );
+        assert_eq!(
+            attrs["cut_sections"].as_array().map(Vec::len),
+            Some(0),
+            "raw prompt headings must not become diagnostic section names"
+        );
+        assert_eq!(
+            attrs["cut_sections_unknown"].as_u64(),
+            Some(1),
+            "the cut body is reported as one unidentified section"
+        );
+
+        // Case 4: an inline skill instruction contains its own Markdown
+        // heading. The direct builder supplies section names and boundaries,
+        // so the warning reports the skills section without copying the
+        // nested heading into the message or attributes.
+        let nested_heading = "SECRET_SKILL_HEADING_XYZ";
+        let identity_section = "## Project Context\n\nSHORT_IDENTITY\n\n";
+        let tools_section = "## Tools\n\n- **shell**: run\n\n";
+        let skills_section = format!(
+            "## Available Skills\n\n<available_skills>\n  <skill>\n    <instructions>\n      <instruction>SKILL_PREAMBLE\n## {nested_heading}\n{}\n</instruction>\n    </instructions>\n  </skill>\n</available_skills>\n\n",
+            "SKILL_PADDING\n".repeat(40)
+        );
+        let workspace_section = "## Workspace\n\nWorking directory: `/home/agent/workspace`\n";
+        let assembled =
+            format!("{identity_section}{tools_section}{skills_section}{workspace_section}");
+        let tools_start = identity_section.len();
+        let skills_start = tools_start + tools_section.len();
+        let skills_end = skills_start + skills_section.len();
+        let layout = super::PromptLayout {
+            identity_zone: Some((0, identity_section.len())),
+            sections: vec![
+                super::PromptSectionSpan {
+                    name: "tools",
+                    start: tools_start,
+                    end: skills_start,
+                },
+                super::PromptSectionSpan {
+                    name: "skills",
+                    start: skills_start,
+                    end: skills_end,
+                },
+                super::PromptSectionSpan {
+                    name: "workspace",
+                    start: skills_end,
+                    end: assembled.len(),
+                },
+            ],
+        };
+        let nested_start = assembled
+            .find(&format!("\n## {nested_heading}"))
+            .map(|offset| offset + 1)
+            .expect("nested heading at a line start");
+        let budget =
+            assembled[..nested_start].chars().count() + TIMESTAMP_ORIENTATION.chars().count() + 4;
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let finalized = super::finalize_system_prompt_with_layout(assembled, budget, Some(&layout));
+        zeroclaw_log::clear_broadcast_hook();
+        assert!(
+            finalized.contains("## Available Skills"),
+            "the cut lands after the skills header"
+        );
+        let mut nested_cut = None;
+        loop {
+            let frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    tokio::sync::broadcast::error::TryRecvError::Empty
+                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                ) => break,
+            };
+            if frame["attributes"]["error_key"] == "agent.system_prompt_sections_dropped" {
+                nested_cut = Some(frame);
+            }
+        }
+        let nested_cut = nested_cut.expect("nested skill cut WARN frame reached the hook");
+        let attrs = &nested_cut["attributes"];
+        assert_eq!(
+            attrs["cut_sections"].as_array().map(|sections| sections
+                .iter()
+                .filter_map(|section| section.as_str())
+                .collect::<Vec<_>>()),
+            Some(vec!["skills"]),
+            "the builder identifies the skills section"
+        );
+        assert!(
+            attrs["dropped_sections"]
+                .as_array()
+                .is_some_and(|sections| sections.iter().any(|section| section == "workspace")),
+            "later builder sections are still named: {attrs}"
+        );
+        let message = nested_cut["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("skills (cut short)"),
+            "the warning identifies the cut section: {message}"
+        );
+        assert!(
+            !message.contains(nested_heading),
+            "prompt text must not enter the warning message: {message}"
+        );
+        let serialized_attrs = attrs.to_string();
+        assert!(
+            !serialized_attrs.contains(nested_heading),
+            "prompt text must not enter stored attributes: {serialized_attrs}"
+        );
     }
 
     #[test]
