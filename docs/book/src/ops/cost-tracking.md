@@ -324,9 +324,9 @@ request.
 **`zeroclaw status` says pricing is unavailable even though some rates are configured.**
 Pricing is resolved per token-bearing dimension. For example, an input rate
 does not price output tokens, and a cached-input rate does not price uncached
-input. If the runtime logs a `missing_pricing` warning, add the rate dimensions
-it names. Usage with an unidentified model or unknown chargeability produces
-no `missing_pricing` warning and stays unpriced even with rates configured.
+input. If the runtime logs `Cost tracking: pricing is incomplete`, add the rate
+dimensions it names. Usage with an unidentified model or unknown chargeability
+produces no missing-rate warning and stays unpriced even with rates configured.
 A configured `0.0` input or output rate is a valid free rate and does not
 trigger the status warning. A configured `0.0` cached-input rate falls back to
 the standard input rate.
@@ -338,10 +338,10 @@ v0.8.0+ it's a real bug: the dirty-path resolution lives in
 `crates/zeroclaw-config/src/schema.rs::apply_dirty_path`; file an
 issue with the daemon version and the path that drifted.
 
-**`missing_pricing` warns spam the log.** The runtime emits this once per
-`(provider_type, model)` pair when a token-bearing input, cached-input, or
-output dimension remains unpriced after `resolve_rates_opt` merges configured,
-live, and global-catalog rates. The warning names the incomplete dimensions; a
+**The log warns repeatedly about incomplete pricing.** The runtime emits this
+warning once per `(model_provider, model)` pair per process when a token-bearing
+input, cached-input, or output dimension remains unpriced after configured,
+live, and global-catalog rates are merged. The warning names the incomplete dimensions; a
 partially configured model can therefore warn even though another dimension is
 already priced. Add only the missing dimensions for the exact model id named by
 the warning. Some providers return versioned ids such as
