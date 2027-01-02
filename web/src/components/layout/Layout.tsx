@@ -67,11 +67,11 @@ export default function Layout() {
   }, [pathname]);
 
   return (
-    <div className="h-[100dvh] overflow-hidden bg-pc-base text-pc-text">
-      {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
+    <div className="relative h-full overflow-hidden bg-pc-base text-pc-text">
+      {/* Slim icon rail (desktop) + drawer (mobile), bounded by this shell. */}
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
-      {/* Main area — offset by the fixed 56px rail on desktop, full-width on
+      {/* Main area — offset by the 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. */}
       <MainColumn viaRelay={viaRelay}>
         <Header
