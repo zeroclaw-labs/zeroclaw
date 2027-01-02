@@ -12981,8 +12981,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     &month_by_model,
                                 );
                             if !unpriced.is_empty() {
-                                let uncosted_tokens: u64 =
-                                    unpriced.iter().map(|m| m.unpriced_tokens).sum();
+                                let uncosted_tokens: u64 = unpriced
+                                    .iter()
+                                    .map(|m| m.unpriced_tokens)
+                                    .fold(0, u64::saturating_add);
                                 let count = unpriced.len().to_string();
                                 let tokens = uncosted_tokens.to_string();
                                 let models = unpriced
@@ -12990,21 +12992,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     .map(|m| m.model.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                let warn_fallback = format!(
-                                    "  ⚠ Pricing unavailable for {count} model(s) ({tokens} tokens uncosted): {models}. \
-Recorded spend is understated and daily/monthly caps CANNOT be enforced for these. \
-Add pricing to the active provider profile or supply a catalog entry."
-                                );
                                 eprintln!(
                                     "{}",
-                                    ta(
+                                    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
                                         "cli-status-pricing-unavailable",
                                         &[
                                             ("count", &count),
                                             ("tokens", &tokens),
                                             ("models", &models),
                                         ],
-                                        &warn_fallback
                                     )
                                 );
                             }
