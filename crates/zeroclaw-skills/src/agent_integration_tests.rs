@@ -159,6 +159,7 @@ async fn native_memory_registry(
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(

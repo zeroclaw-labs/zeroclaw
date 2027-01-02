@@ -497,6 +497,9 @@ fn scrub_agent_refs(cfg: &mut Config, alias: &str) {
     }
     for agent in cfg.agents.values_mut() {
         agent.delegates.retain(|d| d.agent().trim() != alias); // trimmed (validate trims)
+        agent
+            .session_prompt_targets
+            .retain(|target| target != alias);
         agent.workspace.access.retain(|k, _| k.as_str() != alias); // raw
         agent
             .workspace
@@ -865,6 +868,12 @@ fn rewrite_agent_refs(cfg: &mut Config, old: &str, new: &str) -> Vec<String> {
         for d in agent.delegates.iter_mut() {
             if d.agent().trim() == old {
                 d.agent = new.to_string(); // trimmed (validate trims delegates)
+                touched = true;
+            }
+        }
+        for target in &mut agent.session_prompt_targets {
+            if target == old {
+                *target = new.to_string();
                 touched = true;
             }
         }
@@ -1455,6 +1464,15 @@ fn collect_agent_refs(cfg: &Config, alias: &str, sites: &mut Vec<RefSite>) {
                     format!("agents.{name}.delegates[{i}].agent"),
                     ScrubAction::DropFromVec { index: i },
                     d.agent(),
+                ));
+            }
+        }
+        for (i, target) in agent.session_prompt_targets.iter().enumerate() {
+            if target == alias {
+                sites.push(RefSite::soft(
+                    format!("agents.{name}.session_prompt_targets[{i}]"),
+                    ScrubAction::DropFromVec { index: i },
+                    target,
                 ));
             }
         }
@@ -2548,6 +2566,47 @@ mod tests {
         assert!(cfg.agents["lead"].workspace.read_memory_from.is_empty());
         assert!(cfg.peer_groups["crew"].agents.is_empty());
         assert!(find_all_references(&cfg, &AliasKind::Agent, "bot").is_empty());
+    }
+
+    #[test]
+    fn session_prompt_grants_follow_agent_rename_and_deletion() {
+        let mut cfg = empty_config();
+        cfg.agents.insert(
+            "bot".into(),
+            AliasedAgentConfig {
+                session_prompt_targets: vec!["bot".into()],
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            "lead".into(),
+            AliasedAgentConfig {
+                session_prompt_targets: vec!["lead".into(), "bot".into()],
+                ..Default::default()
+            },
+        );
+        let refs = find_all_references(&cfg, &AliasKind::Agent, "bot");
+        assert!(
+            refs.iter()
+                .any(|site| site.path == "agents.lead.session_prompt_targets[1]")
+        );
+        let report = rename_with_cascade(&mut cfg, &AliasKind::Agent, "bot", "bot2").unwrap();
+        assert!(report.dirty_paths.contains(&"agents.lead".to_string()));
+        assert!(cfg.grants_session_prompt("bot2", "bot2"));
+        assert!(cfg.grants_session_prompt("lead", "bot2"));
+        assert!(!cfg.grants_session_prompt("lead", "bot"));
+        let report = delete_with_cascade(
+            &mut cfg,
+            &AliasKind::Agent,
+            "bot2",
+            CascadePolicy::RefuseOnHard,
+        )
+        .unwrap();
+        assert!(report.dirty_paths().contains(&"agents.lead".to_string()));
+        assert_eq!(cfg.agents["lead"].session_prompt_targets, vec!["lead"]);
+        cfg.agents
+            .insert("bot2".into(), AliasedAgentConfig::default());
+        assert!(!cfg.grants_session_prompt("lead", "bot2"));
     }
 
     #[test]

@@ -658,7 +658,7 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// on. The data and config directories, the knowledge database, the security
 /// playbook and report directories, the project report directory, the SOP
 /// directory, and the plugin directory all point under `tmp`.
-fn maximal_config(tmp: &TempDir) -> Config {
+fn maximal_config(tmp: &TempDir, prompt_granted: bool) -> Config {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -668,7 +668,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     // Include the opt-in Chat attachment tools in inventory parity. This
-    // fixture does not execute them or admit a session-prompt capability.
+    // fixture does not execute the attachment tools.
     cfg.channels.session_persistence = true;
     cfg.channels.session_backend = "sqlite".into();
     cfg.channels.session_prompts_enabled = true;
@@ -767,6 +767,11 @@ fn maximal_config(tmp: &TempDir) -> Config {
             enabled: true,
             model_provider: "openai.inventory".into(),
             mcp_bundles: vec!["inventory".into()],
+            session_prompt_targets: if prompt_granted {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
     );
@@ -794,6 +799,16 @@ fn maximal_tools(
     security: &Arc<SecurityPolicy>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
 ) -> AllToolsResult {
+    maximal_tools_for(tmp, cfg, security, live_config, true)
+}
+
+fn maximal_tools_for(
+    tmp: &TempDir,
+    cfg: &Config,
+    security: &Arc<SecurityPolicy>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    session_prompts: bool,
+) -> AllToolsResult {
     let mem_cfg = MemoryConfig {
         backend: "markdown".into(),
         ..MemoryConfig::default()
@@ -819,7 +834,7 @@ fn maximal_tools(
     let sop_engine = Arc::new(Mutex::new(SopEngine::new(cfg.sop.clone())));
     let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)));
 
-    all_tools_with_runtime(
+    all_tools_with_runtime_context(
         Arc::new(cfg.clone()),
         security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
@@ -841,6 +856,9 @@ fn maximal_tools(
         Some(sop_engine.into()),
         Some(sop_audit.into()),
         live_config,
+        None,
+        None,
+        session_prompts,
     )
     .expect("tool registry builds")
 }
@@ -849,15 +867,46 @@ fn maximal_tools(
 /// workspace under `tmp` as well. The MCP registry is a test stub whose one
 /// server is never contacted.
 async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    maximal_registry_names_for(tmp, true, true).await
+}
+
+/// Both the RPC entry point and an explicit grant are necessary for offering the tool.
+#[tokio::test]
+async fn only_granted_rpc_session_registries_offer_sessions_prompt() {
+    let tmp = TempDir::new().unwrap();
+    assert!(
+        maximal_registry_names_for(&tmp, true, true)
+            .await
+            .contains("sessions_prompt")
+    );
+    let tmp = TempDir::new().unwrap();
+    let default_off = maximal_registry_names_for(&tmp, true, false).await;
+    assert!(!default_off.contains("sessions_prompt"), "{default_off:?}");
+    let tmp = TempDir::new().unwrap();
+    let other = maximal_registry_names_for(&tmp, false, true).await;
+    assert!(
+        other.contains("sessions_send"),
+        "positive control: {other:?}"
+    );
+    assert!(!other.contains("sessions_prompt"), "{other:?}");
+}
+
+/// The maximal registry for an RPC or non-RPC entry point, with or without
+/// an explicit per-agent session-prompt grant.
+async fn maximal_registry_names_for(
+    tmp: &TempDir,
+    session_prompts: bool,
+    prompt_granted: bool,
+) -> std::collections::BTreeSet<String> {
     crate::install_default_ports();
-    let cfg = maximal_config(tmp);
+    let cfg = maximal_config(tmp, prompt_granted);
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let security = Arc::new(SecurityPolicy {
         workspace_dir: workspace,
         ..SecurityPolicy::default()
     });
-    let built = maximal_tools(tmp, &cfg, &security, None);
+    let built = maximal_tools_for(tmp, &cfg, &security, None, session_prompts);
 
     // The scoped assembly mints `execute_pipeline` and the MCP capability
     // tools. `acp_delivery` keeps `deliver_file`, which only ACP turns admit.
@@ -895,7 +944,7 @@ async fn every_registered_builtin_rechecks_its_agent_before_running() {
     use zeroclaw_config::policy::dispatch::DispatchPolicyError;
 
     let tmp = TempDir::new().unwrap();
-    let mut cfg = maximal_config(&tmp);
+    let mut cfg = maximal_config(&tmp, true);
     cfg.risk_profiles.insert("bound".into(), Default::default());
     cfg.agents.get_mut("test-agent").unwrap().risk_profile = "bound".into();
     let security = Arc::new(SecurityPolicy::for_agent(&cfg, "test-agent").unwrap());
@@ -1154,7 +1203,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     );
 
     let maximal_tmp = TempDir::new().unwrap();
-    let maximal = maximal_config(&maximal_tmp);
+    let maximal = maximal_config(&maximal_tmp, true);
 
     let mut refused_under_some_config = std::collections::BTreeSet::new();
     for (label, tmp, config, agent_alias) in [
