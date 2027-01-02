@@ -339,6 +339,82 @@ pub enum StaleSettlement {
     Unsupported,
 }
 
+/// Where a reader's view of a transcript ended. Assigned by the store and
+/// meaningful only to the store that issued it, within this process. It holds
+/// while nothing the view saw has changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptCursor(pub(crate) CursorKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorKind {
+    /// SQLite: id of the last row seen (`0` for an empty transcript), how many
+    /// rows ended there and the digest of that last row. Ids are never reused,
+    /// so a removal lowers the count and an update changes the digest. `stamp`
+    /// only matters to an empty view: the session it was taken from, `None` if
+    /// there was none yet.
+    Row {
+        id: i64,
+        rows: i64,
+        digest: [u8; 32],
+        stamp: Option<u64>,
+    },
+    /// JSONL: length and digest of the bytes seen, and how often by then the
+    /// file was deleted, reset or changed other than by appending, which the
+    /// bytes alone cannot show.
+    Prefix {
+        bytes: usize,
+        digest: [u8; 32],
+        resets: u64,
+    },
+    /// Default implementation: number of rows seen.
+    Count(usize),
+}
+
+/// Whether two runs of rows hold the same roles and contents in the same order.
+pub(crate) fn same_rows(first: &[ChatMessage], second: &[ChatMessage]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.role == b.role && a.content == b.content)
+}
+
+/// Outcome of [`SessionBackend::remove_identified`].
+#[derive(Debug)]
+pub enum RowRemoval {
+    /// The row is gone. `cursor` ends the transcript that remains, and is set
+    /// only when no row followed the removed one and nothing before it had
+    /// changed since the row was written.
+    Removed { cursor: Option<TranscriptCursor> },
+    /// The row can no longer be told apart. Nothing was written.
+    Unidentified,
+}
+
+/// Rows, breadcrumb flag and cursor taken in one read. The JSONL backend reads
+/// the file several times under its process-local lock, so another process
+/// can write between those reads; SQLite takes them in one transaction.
+#[derive(Debug)]
+pub struct ConversationView {
+    pub messages: Vec<ChatMessage>,
+    pub breadcrumb_present: Option<bool>,
+    pub cursor: TranscriptCursor,
+}
+
+/// Outcome of [`SessionBackend::write_conversation_view`].
+#[derive(Debug)]
+pub enum ViewWrite {
+    /// `cursor` ends at the last row the writer supplied. `kept` are the rows
+    /// appended after its view, now stored behind them.
+    Written {
+        cursor: TranscriptCursor,
+        kept: Vec<ChatMessage>,
+    },
+    /// What the writer saw was reset or rewritten. Nothing was written.
+    Stale,
+    /// The session no longer exists. Nothing was written.
+    Missing,
+}
+
 /// What [`SessionBackend::reconcile_conversation_state`] should write, decided
 /// from the transcript and breadcrumb flag it was handed.
 #[derive(Debug)]
@@ -1061,17 +1137,124 @@ pub trait SessionBackend: Send + Sync {
         Ok(true)
     }
 
+    /// Append `message` and return the cursor that ends at it, taken in the
+    /// same step, which names that row to [`Self::remove_identified`].
+    /// `None` means the backend cannot name it.
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        self.append(session_key, message)?;
+        Ok(None)
+    }
+
+    /// [`Self::append_with_session_prompt_owner`], naming the row as
+    /// [`Self::append_identified`] does.
+    fn append_identified_with_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<(SessionPromptOwner, Option<TranscriptCursor>)> {
+        let owner = self.append_with_session_prompt_owner(session_key, message)?;
+        Ok((owner, None))
+    }
+
+    /// Delete the row `row` ends at, only while it can still be told apart and
+    /// holds `message`. Rows before and after it are untouched.
+    fn remove_identified(
+        &self,
+        _session_key: &str,
+        _row: &TranscriptCursor,
+        _message: &ChatMessage,
+    ) -> std::io::Result<RowRemoval> {
+        Ok(RowRemoval::Unidentified)
+    }
+
+    /// Read the rows, the flag and the cursor of one state.
+    ///
+    /// The default implementations of this and the three methods below count
+    /// rows across separate calls: they are NOT atomic and cannot tell that the
+    /// rows a view saw were rewritten or removed once the transcript is as long
+    /// again. Both built-in backends override them.
+    fn read_conversation(&self, session_key: &str) -> std::io::Result<ConversationView> {
+        let messages = self.try_load(session_key)?;
+        let cursor = TranscriptCursor(CursorKind::Count(messages.len()));
+        Ok(ConversationView {
+            breadcrumb_present: self.get_session_trim_breadcrumb(session_key)?,
+            messages,
+            cursor,
+        })
+    }
+
+    /// Replace the rows up to `seen` with `messages` and keep the rows that
+    /// follow them. A writer that rebuilds a transcript from its own memory
+    /// must use this: a plain replacement drops what others appended.
+    fn write_conversation_view(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<ViewWrite> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(ViewWrite::Stale);
+        };
+        let stored = self.try_load(session_key)?;
+        if stored.len() < count {
+            return Ok(ViewWrite::Stale);
+        }
+        let kept = stored[count..].to_vec();
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        if stored.is_empty() {
+            if !self.replace_conversation_state_if_exists(
+                session_key,
+                &merged,
+                breadcrumb_present,
+            )? {
+                return Ok(ViewWrite::Missing);
+            }
+        } else {
+            self.replace_conversation_state(session_key, &merged, breadcrumb_present)?;
+        }
+        Ok(ViewWrite::Written {
+            cursor: TranscriptCursor(CursorKind::Count(messages.len())),
+            kept,
+        })
+    }
+
+    /// The cursor past `written`, only while the view still holds and exactly
+    /// those rows follow it. An empty `written` asks whether a view is still
+    /// current.
+    fn advance_cursor(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        written: &[ChatMessage],
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(None);
+        };
+        let stored = self.try_load(session_key)?;
+        Ok(stored
+            .get(count..)
+            .is_some_and(|later| same_rows(later, written))
+            .then_some(TranscriptCursor(CursorKind::Count(stored.len()))))
+    }
+
     /// Read a session's transcript and breadcrumb flag, let `decide` choose
     /// the correction, and write it. A backend that overrides this writes only
     /// a decision taken on the state it replaces, with no other write to the
     /// session in between.
     ///
     /// Nothing is created for an empty or missing transcript, and `decide` is
-    /// not called for one. It may be called twice: a first look that takes no
-    /// write lock, whose `Unchanged` is final, then the guarded one. If the
-    /// transcript is gone by then,
-    /// the second call receives an empty one and nothing is written. It runs
-    /// with the backend's guard possibly held and must not reenter storage.
+    /// not called for one on the first look. It may be called twice: a first
+    /// look that takes no write lock, whose `Unchanged` is final, then the
+    /// guarded one. If the transcript is gone by then, `decide` is called once
+    /// more with an empty one so it can see that, and whatever it returns is
+    /// discarded: nothing is written. It runs with the backend's guard possibly
+    /// held and must not reenter storage.
     ///
     /// The JSONL backend excludes writers in this process only, and its
     /// closing row and flag are two file writes, not one.
