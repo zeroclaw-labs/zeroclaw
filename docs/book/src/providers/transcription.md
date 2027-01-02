@@ -32,6 +32,31 @@ Set `providers.transcription.custom.minimax.bearer_token` through your normal
 secret configuration. MiniMax's streaming option streams results from a file
 upload. It does not stream live microphone input.
 
+## Normalize quiet audio (`normalize_audio`)
+
+Quiet recordings (for example low-gain phone voice memos) can be dropped by
+server-side voice activity detection before transcription. Set
+`normalize_audio = true` on a `local_whisper` or `custom` provider to transcode
+inbound audio with `ffmpeg` before upload:
+
+```toml
+[providers.transcription.local_whisper.default]
+uri = "http://speaches:8000/v1/audio/transcriptions"
+model = "deepdml/faster-whisper-large-v3-turbo-ct2"
+normalize_audio = true
+```
+
+ZeroClaw writes the input into a private temporary directory and runs
+`ffmpeg` with `loudnorm=I=-16:TP=-1.5:LRA=11`, resampling to 16 kHz mono PCM
+WAV, then uploads that WAV. `ffmpeg` must be on `PATH`. If `ffmpeg` is missing,
+fails, or times out after 120 seconds, ZeroClaw logs a warning and uploads the
+original bytes unchanged.
+
+The normalized WAV is uncompressed 16 kHz mono 16-bit PCM (about 32 KB/s, or
+about 77 MB for 40 minutes), so it must still fit the provider's
+`max_audio_bytes`; raise that limit when normalizing long recordings. Default:
+`false`.
+
 ## Live WebSocket transcription
 
 Channels that use the live transcription client can open a persistent

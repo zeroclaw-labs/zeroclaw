@@ -2428,6 +2428,7 @@ mod tests {
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             },
         );
         let mut items = Vec::new();

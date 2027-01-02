@@ -3706,6 +3706,7 @@ mod tests {
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
                     timeout_secs: 300,
+                    normalize_audio: false,
                 }),
                 transcribe_non_ptt_audio: false,
             });
@@ -3774,6 +3775,7 @@ mod tests {
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
                     timeout_secs: 300,
+                    normalize_audio: false,
                 }),
                 transcribe_non_ptt_audio: false,
             });
@@ -3834,6 +3836,7 @@ mod tests {
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
                     timeout_secs: 300,
+                    normalize_audio: false,
                 }),
                 transcribe_non_ptt_audio: false,
             });
