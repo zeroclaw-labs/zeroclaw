@@ -241,6 +241,10 @@ pub struct ArcToolRef(pub Arc<dyn Tool>);
 
 #[async_trait]
 impl Tool for ArcToolRef {
+    fn definition_state(&self) -> zeroclaw_api::tool::ToolDefinitionState {
+        self.0.definition_state()
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         self.0.requires_unrestricted_principal()
     }
@@ -399,6 +403,10 @@ impl ::zeroclaw_api::attribution::Attributable for ArcDelegatingTool {
 
 #[async_trait]
 impl Tool for ArcDelegatingTool {
+    fn definition_state(&self) -> zeroclaw_api::tool::ToolDefinitionState {
+        self.inner.definition_state()
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
     }

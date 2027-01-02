@@ -4,11 +4,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::RwLock;
 
 use crate::embedded_resource::format_mcp_tool_result_for_model;
 use crate::mcp_client::McpRegistry;
 use crate::mcp_protocol::McpToolDef;
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
+use zeroclaw_api::tool::{
+    Tool, ToolDefinitionState, ToolExecutionContext, ToolOutput, ToolResult, ToolSpec,
+};
 use zeroclaw_config::policy::SecurityPolicy;
 
 /// A zeroclaw [`Tool`] backed by an MCP server tool.
@@ -21,13 +24,11 @@ use zeroclaw_config::policy::SecurityPolicy;
 pub struct McpToolWrapper {
     /// Prefixed name: `<server_name>__<tool_name>`.
     prefixed_name: String,
-    /// Description extracted from the MCP tool definition. Stored as an owned
-    /// String so that `description()` can return `&str` with self's lifetime.
+    /// The borrowed description API has the lifetime of the wrapper. Model
+    /// requests use `spec()`, which follows the current registry snapshot.
     description: String,
-    /// JSON schema for the tool's input parameters. `Arc`-shared so that
-    /// per-iteration spec assembly and per-request provider conversion hand
-    /// out reference counts instead of deep-cloning the tree
-    input_schema: Arc<serde_json::Value>,
+    /// Share one schema allocation across requests for the same definition.
+    cached_spec: RwLock<(Option<u64>, ToolSpec)>,
     /// Shared registry — used to dispatch actual tool calls.
     registry: Arc<McpRegistry>,
     /// Security policy handle — workspace for embedded blob materialization.
@@ -41,22 +42,47 @@ impl McpToolWrapper {
         registry: Arc<McpRegistry>,
         security: Arc<SecurityPolicy>,
     ) -> Self {
-        let description = crate::mcp_context::wrap_mcp_tool_description(
-            &prefixed_name,
-            def.description.as_deref(),
-        );
+        // A deferred stub can predate the most recent reconnect.
+        let (revision, def) = match registry.tool_snapshot(&prefixed_name) {
+            Some((revision, Some(current))) => {
+                let def = if *current == def {
+                    def
+                } else {
+                    (*current).clone()
+                };
+                (Some(revision), def)
+            }
+            _ => (None, def),
+        };
+        let spec = Self::build_spec(&prefixed_name, def);
         Self {
             prefixed_name,
-            description,
-            input_schema: Arc::new(def.input_schema),
+            description: spec.description.clone(),
+            cached_spec: RwLock::new((revision, spec)),
             registry,
             security,
         }
+    }
+
+    fn build_spec(name: &str, def: McpToolDef) -> ToolSpec {
+        let description =
+            crate::mcp_context::wrap_mcp_tool_description(name, def.description.as_deref());
+        ToolSpec::new(name, description, def.input_schema)
     }
 }
 
 #[async_trait]
 impl Tool for McpToolWrapper {
+    fn definition_state(&self) -> ToolDefinitionState {
+        match self.registry.tool_snapshot(self.name()) {
+            Some((revision, Some(_))) => ToolDefinitionState::Versioned(revision),
+            Some((_, None)) => ToolDefinitionState::Unavailable,
+            // Standalone wrappers can expose a supplied spec without an
+            // active registry entry. Dispatch still requires a known route.
+            None => ToolDefinitionState::Static,
+        }
+    }
+
     fn name(&self) -> &str {
         &self.prefixed_name
     }
@@ -66,26 +92,27 @@ impl Tool for McpToolWrapper {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        // Deep copy for callers that need an owned tree. The agent loop
-        // must never take this path: it goes through `spec()` below, and
-        // every delegating wrapper in the registry forwards `spec()` so the
-        // shared `Arc` survives the trip (see the invariant on
-        // `Tool::spec`).
-        (*self.input_schema).clone()
+        (*self.spec().parameters).clone()
     }
 
-    /// Override the default: hand out the stored schema by `Arc::clone`
-    /// (pointer copy + refcount increment) instead of deep-cloning it.
-    /// MCP schemas can be tens of KB and specs are rebuilt every agent-loop
-    /// iteration, so this is on the agent-loop hot path.
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.prefixed_name.clone(),
-            description: self.description.clone(),
-            parameters: Arc::clone(&self.input_schema),
-            output: None,
-            param_domains: std::collections::BTreeMap::new(),
+        let Some((revision, Some(def))) = self.registry.tool_snapshot(self.name()) else {
+            return self.cached_spec.read().1.clone();
+        };
+        {
+            let cached = self.cached_spec.read();
+            if cached.0 == Some(revision) {
+                return cached.1.clone();
+            }
         }
+        let mut cached = self.cached_spec.write();
+        if cached.0.is_none_or(|previous| previous < revision) {
+            *cached = (
+                Some(revision),
+                Self::build_spec(self.name(), (*def).clone()),
+            );
+        }
+        cached.1.clone()
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -108,7 +135,16 @@ impl Tool for McpToolWrapper {
                 error: Some(format!("Path blocked by security policy: {blocked_path}")),
             });
         }
-        match self.registry.call_tool(&self.prefixed_name, args).await {
+        let result = match ToolExecutionContext::current().and_then(|ctx| ctx.definition_revision())
+        {
+            Some(revision) => {
+                self.registry
+                    .call_tool_at_revision(self.name(), args, revision)
+                    .await
+            }
+            None => self.registry.call_tool(self.name(), args).await,
+        };
+        match result {
             Ok(result) => {
                 match format_mcp_tool_result_for_model(result, &self.security.workspace_dir) {
                     Ok((output, attachments)) => {
@@ -708,7 +744,7 @@ mod tests {
         let spec_a = wrapper.spec();
         let spec_b = wrapper.spec();
         assert!(
-            Arc::ptr_eq(&wrapper.input_schema, &spec_a.parameters),
+            Arc::ptr_eq(&wrapper.cached_spec.read().1.parameters, &spec_a.parameters),
             "spec() must share the wrapper's stored schema allocation"
         );
         assert!(

@@ -967,6 +967,9 @@ pub fn build_system_prompt_for_turn(
     });
     let effective_tool_names: HashSet<&str> = tools_registry
         .iter()
+        .filter(|tool| {
+            tool.definition_state() != zeroclaw_api::tool::ToolDefinitionState::Unavailable
+        })
         .map(|tool| tool.name())
         .filter(|name| !excluded_tool_names.contains(*name))
         .collect();
@@ -1494,7 +1497,14 @@ pub fn build_tool_instructions_for_names(
 }
 
 fn build_tool_instructions_for_tools<'a>(tools: impl IntoIterator<Item = &'a dyn Tool>) -> String {
-    build_tool_instructions_from_specs(tools.into_iter().map(|tool| tool.spec()))
+    build_tool_instructions_from_specs(
+        tools
+            .into_iter()
+            .filter(|tool| {
+                tool.definition_state() != zeroclaw_api::tool::ToolDefinitionState::Unavailable
+            })
+            .map(|tool| tool.spec()),
+    )
 }
 
 /// Render already-admitted tool metadata, including owner-projected channel

@@ -7,7 +7,7 @@ use crate::mcp_client::McpRegistry;
 use crate::mcp_protocol::McpToolDef;
 use crate::mcp_tool::McpToolWrapper;
 use crate::tool_search::ToolAccessPolicy;
-use zeroclaw_api::tool::{Tool, ToolSpec};
+use zeroclaw_api::tool::{Tool, ToolDefinitionState, ToolSpec};
 use zeroclaw_config::policy::SecurityPolicy;
 
 // ── DeferredMcpToolStub ──────────────────────────────────────────────────
@@ -91,10 +91,38 @@ impl DeferredMcpToolSet {
         }
     }
 
+    fn available(&self, stub: &DeferredMcpToolStub) -> bool {
+        !matches!(
+            self.registry.tool_snapshot(&stub.prefixed_name),
+            Some((_, None))
+        )
+    }
+
+    /// Stubs pin admission, while keyword ranking and display follow the
+    /// current definition. Standalone stubs have no backing registry entry.
+    fn current_metadata(&self, stub: &DeferredMcpToolStub) -> Option<(String, String)> {
+        match self.registry.tool_snapshot(&stub.prefixed_name) {
+            Some((_, Some(def))) => Some((
+                crate::mcp_context::sanitize_mcp_tool_description_text(def.description.as_deref()),
+                schema_parameter_names(&def.input_schema),
+            )),
+            Some((_, None)) => None,
+            None => Some((stub.description.clone(), stub.parameter_names())),
+        }
+    }
+
+    pub(crate) fn search_score(&self, stub: &DeferredMcpToolStub, terms: &[String]) -> usize {
+        self.current_metadata(stub)
+            .map_or(0, |(description, parameters)| {
+                deferred_search_score(&stub.prefixed_name, &description, &parameters, terms)
+            })
+    }
+
     /// All stub names (for rendering in the system prompt).
     pub fn stub_names(&self) -> Vec<&str> {
         self.stubs
             .iter()
+            .filter(|stub| self.available(stub))
             .map(|s| s.prefixed_name.as_str())
             .collect()
     }
@@ -132,7 +160,9 @@ impl DeferredMcpToolSet {
 
     /// Look up stubs by exact name. Used for `select:name1,name2` queries.
     pub fn get_by_name(&self, name: &str) -> Option<&DeferredMcpToolStub> {
-        self.stubs.iter().find(|s| s.prefixed_name == name)
+        self.stubs
+            .iter()
+            .find(|s| s.prefixed_name == name && self.available(s))
     }
 
     /// Keyword search — returns stubs whose name or description contains any
@@ -141,20 +171,19 @@ impl DeferredMcpToolSet {
     pub fn search(&self, query: &str, max_results: usize) -> Vec<&DeferredMcpToolStub> {
         let terms = query_search_terms(query);
         if terms.is_empty() {
-            return self.stubs.iter().take(max_results).collect();
+            return self
+                .stubs
+                .iter()
+                .filter(|stub| self.available(stub))
+                .take(max_results)
+                .collect();
         }
 
         let mut scored: Vec<(&DeferredMcpToolStub, usize)> = self
             .stubs
             .iter()
             .filter_map(|stub| {
-                let parameters = schema_parameter_names(&stub.def.input_schema);
-                let hits = deferred_search_score(
-                    &stub.prefixed_name,
-                    &stub.description,
-                    &parameters,
-                    &terms,
-                );
+                let hits = self.search_score(stub, &terms);
                 if hits > 0 { Some((stub, hits)) } else { None }
             })
             .collect();
@@ -503,7 +532,11 @@ impl ActivatedToolSet {
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         let mut entries: Vec<_> = self.tools.iter().collect();
         entries.sort_by_key(|(name, _)| *name);
-        entries.into_iter().map(|(_, t)| t.spec()).collect()
+        entries
+            .into_iter()
+            .filter(|(_, t)| t.definition_state() != ToolDefinitionState::Unavailable)
+            .map(|(_, t)| t.spec())
+            .collect()
     }
 
     /// Snapshot of the activated tool objects in lexicographic name order —
@@ -673,11 +706,12 @@ pub fn build_deferred_tools_section_filtered(
         {
             continue;
         }
+        let Some((description, _)) = deferred.current_metadata(stub) else {
+            continue;
+        };
         out.push_str(&deferred_index_text(&stub.prefixed_name));
         out.push_str(" - ");
-        out.push_str(&deferred_index_text(&deferred_summary_line(
-            &stub.description,
-        )));
+        out.push_str(&deferred_index_text(&deferred_summary_line(&description)));
         out.push('\n');
         count += 1;
     }

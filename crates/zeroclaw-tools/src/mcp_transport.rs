@@ -265,6 +265,9 @@ const REQUEST_PRE_WRITE: u8 = 0;
 const REQUEST_OUTCOME_UNKNOWN: u8 = 1;
 const REQUEST_COMPLETED: u8 = 2;
 
+/// Rechecks the caller's tool revision under the same epoch lock as a write.
+pub(crate) type McpWriteCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
 /// Tracks whether a request can still be proved not to have reached the
 /// server, or to have been rejected by it unexecuted (a Streamable HTTP
 /// stale-session 404/410). The client uses this state to recover cancelled
@@ -275,6 +278,7 @@ pub(crate) struct McpRequestLifecycle {
     epoch_gate: Option<Arc<RwLock<u64>>>,
     recovery_gate: Option<Arc<dyn McpRecoveryGate>>,
     fixed_epoch: u64,
+    pub(crate) write_check: Option<McpWriteCheck>,
 }
 
 impl McpRequestLifecycle {
@@ -288,6 +292,7 @@ impl McpRequestLifecycle {
             epoch_gate: Some(epoch_gate),
             recovery_gate,
             fixed_epoch: 0,
+            write_check: None,
         }
     }
 
@@ -298,10 +303,18 @@ impl McpRequestLifecycle {
             epoch_gate: None,
             recovery_gate: None,
             fixed_epoch: epoch,
+            write_check: None,
         }
     }
 
-    async fn begin_write(&self) -> McpWritePermit {
+    pub(crate) fn validate_write(&self) -> Result<()> {
+        if let Some(check) = &self.write_check {
+            check()?;
+        }
+        Ok(())
+    }
+
+    async fn begin_write(&self) -> Result<McpWritePermit> {
         let permit = match &self.epoch_gate {
             Some(gate) => {
                 let guard = Arc::clone(gate).read_owned().await;
@@ -316,8 +329,10 @@ impl McpRequestLifecycle {
                 guard: None,
             },
         };
+        // A refresh may have completed while this writer waited for its permit.
+        self.validate_write()?;
         self.epoch.store(permit.epoch(), Ordering::Release);
-        permit
+        Ok(permit)
     }
 
     pub(crate) fn mark_outcome_unknown(&self, epoch: u64) {
@@ -1096,7 +1111,7 @@ impl SharedMcpTransportConn for StdioTransport {
         lifecycle: &McpRequestLifecycle,
     ) -> Result<JsonRpcResponse> {
         let line = serde_json::to_string(request)?;
-        let epoch_guard = lifecycle.begin_write().await;
+        let epoch_guard = lifecycle.begin_write().await?;
         #[cfg(all(test, unix))]
         if let Some(hook) = self.write_test_hook.lock().clone() {
             hook.note_attempt();
@@ -1387,7 +1402,7 @@ impl SharedMcpTransportConn for HttpTransport {
                 );
             }
 
-            let epoch_guard = lifecycle.begin_write().await;
+            let epoch_guard = lifecycle.begin_write().await?;
             req = self.apply_session_header(req);
             lifecycle.mark_outcome_unknown(epoch_guard.epoch());
             let resp = req.send().await.map_err(|error| {
@@ -2324,7 +2339,7 @@ impl SharedMcpTransportConn for SseTransport {
         // Acquire the epoch permit before registering a response waiter.
         // Cancellation while waiting for the permit is provably pre-write and
         // therefore cannot leak a pending sender.
-        let epoch_guard = lifecycle.begin_write().await;
+        let epoch_guard = lifecycle.begin_write().await?;
         let mut rx = None;
         if let Some(id) = id
             && stream_state == SseStreamState::Connected
@@ -3018,6 +3033,28 @@ mod tests {
         SharedMcpTransportConn::close(&transport)
             .await
             .expect("close transport");
+    }
+
+    #[tokio::test]
+    async fn queued_writer_rechecks_revision_after_acquiring_epoch_permit() {
+        let gate = Arc::new(RwLock::new(0));
+        let mut epoch = gate.write().await;
+        let current = Arc::new(AtomicBool::new(true));
+        let mut lifecycle = McpRequestLifecycle::coordinated(gate.clone(), None);
+        let snapshot = current.clone();
+        lifecycle.write_check = Some(Arc::new(move || {
+            if !snapshot.load(Ordering::SeqCst) {
+                bail!("stale");
+            }
+            Ok(())
+        }));
+        let mut write = tokio_test::task::spawn(lifecycle.begin_write());
+        assert!(write.poll().is_pending());
+        current.store(false, Ordering::SeqCst);
+        *epoch += 1;
+        drop(epoch);
+        assert!(matches!(write.poll(), std::task::Poll::Ready(Err(e)) if e.to_string() == "stale"));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
     }
 
     #[tokio::test]

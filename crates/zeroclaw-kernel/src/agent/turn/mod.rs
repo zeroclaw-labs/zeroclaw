@@ -93,7 +93,7 @@ use crate::agent::execution_tree_budget::{ExecutionTreeBudget, ExecutionTreeRese
 use crate::agent::system_prompt::{NATIVE_TOOLS_TASK_FRAMING, NO_TOOLS_TASK_FRAMING};
 use crate::agent::tool_execution::{
     ToolDispatchContext, execute_tools_parallel, execute_tools_sequential,
-    should_execute_tools_in_parallel,
+    should_execute_prepared_tools_in_parallel,
 };
 use crate::live_config_authority::AgentExecutionAdmission;
 use crate::security::ingress::{IngressPolicy, ingress_policy, steering_policy};
@@ -4206,6 +4206,7 @@ async fn run_tool_call_loop_scoped<'a>(
             mut ordered_results,
             mut executable_indices,
             mut executable_calls,
+            definition_revisions,
             mut hook_contexts,
             mut stream_calls,
         } = match prepare_tool_calls(
@@ -4230,6 +4231,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     preflight_loop_stopped: false,
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
+                    definition_revisions: Vec::new(),
                     hook_contexts: Vec::new(),
                     stream_calls: Vec::new(),
                 }
@@ -4323,8 +4325,12 @@ async fn run_tool_call_loop_scoped<'a>(
         // Hooks and preparation may rewrite tool names or arguments. Decide
         // parallel eligibility from the final executable calls so policy is
         // applied to what the runtime will actually dispatch.
-        let allow_parallel_execution =
-            parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
+        let prepared_calls = executable_calls
+            .iter()
+            .zip(&executable_indices)
+            .map(|(call, &index)| (call, definition_revisions[index]));
+        let allow_parallel_execution = parallel_tools
+            && should_execute_prepared_tools_in_parallel(prepared_calls.clone(), approval);
 
         let mut sequential_loop_guard = crate::agent::tool_execution::SequentialLoopGuard {
             detector: loop_detector.clone(),
@@ -4346,7 +4352,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     ),
                 };
                 execute_tools_parallel(
-                    &executable_calls,
+                    prepared_calls,
                     dispatch,
                     &meta,
                     observer,
@@ -4369,7 +4375,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     ),
                 };
                 execute_tools_sequential(
-                    &executable_calls,
+                    prepared_calls,
                     dispatch,
                     &meta,
                     observer,

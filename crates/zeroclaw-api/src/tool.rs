@@ -21,6 +21,7 @@ pub struct ToolExecutionContext {
     agent_alias: Option<std::sync::Arc<str>>,
     native_file_read: bool,
     interactive_authorization: bool,
+    definition_revision: Option<u64>,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -35,6 +36,7 @@ impl ToolExecutionContext {
             agent_alias: None,
             native_file_read: false,
             interactive_authorization: false,
+            definition_revision: None,
         }
     }
 
@@ -71,6 +73,18 @@ impl ToolExecutionContext {
 
     pub fn allows_interactive_authorization(&self) -> bool {
         self.interactive_authorization
+    }
+
+    /// Bind the definition seen at the approval gate. This is host metadata
+    /// and must never be taken from model-supplied arguments.
+    #[must_use]
+    pub fn with_definition_revision(mut self, revision: Option<u64>) -> Self {
+        self.definition_revision = revision;
+        self
+    }
+
+    pub fn definition_revision(&self) -> Option<u64> {
+        self.definition_revision
     }
 
     pub fn agent_alias(&self) -> Option<&str> {
@@ -650,8 +664,22 @@ pub fn clear_runtime_approval(tool_name: &str, args: &mut serde_json::Value) {
     }
 }
 
+/// Runtime identity of a tool definition. Revisions are process-local and
+/// change when a provider replaces a definition, even under the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDefinitionState {
+    Static,
+    Versioned(u64),
+    Unavailable,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync + crate::attribution::Attributable {
+    /// Delegating wrappers forward this along with the target's spec.
+    fn definition_state(&self) -> ToolDefinitionState {
+        ToolDefinitionState::Static
+    }
+
     /// True when this tool does work that does not carry the RPC principal's
     /// current authority: nested, scheduled or headless runs, turns on another
     /// agent, shared procedures, or other principals' sessions. Non-admin RPC

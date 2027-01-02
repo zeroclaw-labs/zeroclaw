@@ -395,6 +395,10 @@ fn narrow_schema(
 
 #[async_trait]
 impl Tool for SkillBuiltinTool {
+    fn definition_state(&self) -> zeroclaw_api::tool::ToolDefinitionState {
+        self.target_tool.definition_state()
+    }
+
     fn requires_unrestricted_principal(&self) -> bool {
         self.target_tool.requires_unrestricted_principal()
     }

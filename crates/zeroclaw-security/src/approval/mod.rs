@@ -6,7 +6,7 @@ use crate::security::AutonomyLevel;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::io::BufReader;
 use std::io::{self, BufRead, Write};
@@ -104,7 +104,7 @@ pub struct ApprovalManager {
     /// approval input consumed by command tools.
     propagate_runtime_command_approval: bool,
     /// Session-scoped allowlist built from "Always" responses.
-    session_allowlist: Mutex<HashSet<String>>,
+    session_allowlist: Mutex<HashMap<String, Option<u64>>>,
     /// Audit trail of approval decisions.
     audit_log: Mutex<Vec<ApprovalLogEntry>>,
     /// Per-value character limit for approval prompts, from the risk profile.
@@ -135,7 +135,7 @@ impl ApprovalManager {
             non_interactive: false,
             non_interactive_shell_requires_approval: false,
             propagate_runtime_command_approval: true,
-            session_allowlist: Mutex::new(HashSet::new()),
+            session_allowlist: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(Vec::new()),
             preview_chars: risk_profile.approval_preview_chars,
         }
@@ -150,7 +150,7 @@ impl ApprovalManager {
             non_interactive: true,
             non_interactive_shell_requires_approval: false,
             propagate_runtime_command_approval: true,
-            session_allowlist: Mutex::new(HashSet::new()),
+            session_allowlist: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(Vec::new()),
             preview_chars: risk_profile.approval_preview_chars,
         }
@@ -180,7 +180,7 @@ impl ApprovalManager {
             non_interactive: true,
             non_interactive_shell_requires_approval: true,
             propagate_runtime_command_approval: true,
-            session_allowlist: Mutex::new(HashSet::new()),
+            session_allowlist: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(Vec::new()),
             preview_chars: risk_profile.approval_preview_chars,
         }
@@ -205,7 +205,7 @@ impl ApprovalManager {
             non_interactive: self.non_interactive,
             non_interactive_shell_requires_approval: self.non_interactive_shell_requires_approval,
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
-            session_allowlist: Mutex::new(HashSet::new()),
+            session_allowlist: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(Vec::new()),
             preview_chars: risk_profile.approval_preview_chars,
         }
@@ -224,7 +224,7 @@ impl ApprovalManager {
             non_interactive: self.non_interactive,
             non_interactive_shell_requires_approval: self.non_interactive_shell_requires_approval,
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
-            session_allowlist: Mutex::new(HashSet::new()),
+            session_allowlist: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(Vec::new()),
             preview_chars: self.preview_chars,
         }
@@ -281,6 +281,16 @@ impl ApprovalManager {
     }
 
     pub fn approval_requirement(&self, tool_name: &str) -> ApprovalRequirement {
+        self.approval_requirement_for_revision(tool_name, None)
+    }
+
+    /// Only a session grant is definition-specific. Configured policy keeps
+    /// its usual precedence, including explicit always-ask rules.
+    pub fn approval_requirement_for_revision(
+        &self,
+        tool_name: &str,
+        revision: Option<u64>,
+    ) -> ApprovalRequirement {
         // ReadOnly still runs read tools, so a caller limit must apply first.
         if lists_tool(&self.caller_always_ask, tool_name) {
             return ApprovalRequirement::Prompt;
@@ -316,7 +326,7 @@ impl ApprovalManager {
 
         // Session allowlist (from prior "Always" responses).
         let allowlist = self.session_allowlist.lock();
-        if allowlist.contains(tool_name) {
+        if allowlist.get(tool_name) == Some(&revision) {
             return ApprovalRequirement::Approved;
         }
 
@@ -345,10 +355,22 @@ impl ApprovalManager {
         decision: &ApprovalResponse,
         channel: &str,
     ) {
+        self.record_decision_for_revision(tool_name, args, decision, channel, None);
+    }
+
+    /// Record the revision captured before waiting for the operator.
+    pub fn record_decision_for_revision(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        decision: &ApprovalResponse,
+        channel: &str,
+        revision: Option<u64>,
+    ) {
         // If "Always", add to session allowlist.
         if *decision == ApprovalResponse::Always {
             let mut allowlist = self.session_allowlist.lock();
-            allowlist.insert(tool_name.to_string());
+            allowlist.insert(tool_name.to_string(), revision);
         }
 
         // Append to audit log.
@@ -371,7 +393,7 @@ impl ApprovalManager {
 
     /// Get the current session allowlist.
     pub fn session_allowlist(&self) -> HashSet<String> {
-        self.session_allowlist.lock().clone()
+        self.session_allowlist.lock().keys().cloned().collect()
     }
 
     /// Prompt the user on the CLI and return their decision.
@@ -793,6 +815,51 @@ mod tests {
 
         // Now file_write should be in session allowlist.
         assert!(!mgr.needs_approval("file_write"));
+    }
+
+    #[test]
+    fn session_grant_only_matches_the_approved_definition() {
+        let mgr = ApprovalManager::from_risk_profile(&supervised_config());
+        let args = serde_json::json!({});
+        for name in ["demo__list", "demo__fetch", "shell"] {
+            mgr.record_decision_for_revision(
+                name,
+                &args,
+                &ApprovalResponse::Always,
+                "cli",
+                Some(1),
+            );
+        }
+        let requirement = |name, rev| mgr.approval_requirement_for_revision(name, rev);
+        assert_eq!(
+            requirement("demo__list", Some(1)),
+            ApprovalRequirement::Approved
+        );
+        assert_eq!(
+            requirement("demo__list", Some(2)),
+            ApprovalRequirement::Prompt
+        );
+        assert_eq!(requirement("demo__list", None), ApprovalRequirement::Prompt);
+        assert_eq!(
+            requirement("demo__fetch", Some(1)),
+            ApprovalRequirement::Approved
+        );
+        assert_eq!(requirement("shell", Some(1)), ApprovalRequirement::Prompt);
+        mgr.record_decision_for_revision(
+            "demo__list",
+            &args,
+            &ApprovalResponse::Always,
+            "cli",
+            Some(2),
+        );
+        assert_eq!(
+            requirement("demo__list", Some(1)),
+            ApprovalRequirement::Prompt
+        );
+        assert_eq!(
+            requirement("demo__list", Some(2)),
+            ApprovalRequirement::Approved
+        );
     }
 
     #[test]

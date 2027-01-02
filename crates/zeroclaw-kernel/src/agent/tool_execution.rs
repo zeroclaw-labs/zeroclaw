@@ -14,7 +14,7 @@ use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::local_file_diff::{
     LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
 };
-use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
+use zeroclaw_api::tool::{ToolDefinitionState, ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
@@ -120,6 +120,21 @@ fn resolve_tool<'a>(
     activated.get_resolved(name).map(ResolvedTool::Activated)
 }
 
+/// Use the executor's lookup order, including activated tools and aliases.
+pub(crate) fn resolved_definition_revision(
+    tools_registry: &[Box<dyn Tool>],
+    activated_tools: Option<&Arc<std::sync::Mutex<ActivatedToolSet>>>,
+    name: &str,
+) -> Option<u64> {
+    match resolve_tool(tools_registry, activated_tools, name, None)?
+        .tool()
+        .definition_state()
+    {
+        ToolDefinitionState::Versioned(revision) => Some(revision),
+        ToolDefinitionState::Static | ToolDefinitionState::Unavailable => None,
+    }
+}
+
 /// Resolve presentation provenance with the same static-then-activated lookup
 /// order used by execution. Unknown names remain `None` so callers fail closed.
 pub(crate) fn resolved_tool_provenance(
@@ -172,7 +187,8 @@ fn resolve_dispatch_tool<'a>(
     ) {
         // A wrapper, such as a skill's builtin tool, is excluded with the tool it runs.
         Some(resolved)
-            if is_excluded_tool(resolved.tool().name(), dispatch.excluded_tools)
+            if resolved.tool().definition_state() == ToolDefinitionState::Unavailable
+                || is_excluded_tool(resolved.tool().name(), dispatch.excluded_tools)
                 || resolved
                     .tool()
                     .wrapped_tool_name()
@@ -423,9 +439,12 @@ pub(crate) async fn execute_one_tool(
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<ToolExecutionOutcome> {
     execute_one_tool_with_provenance(
-        call_name,
-        call_arguments,
-        tool_call_id,
+        &ParsedToolCall {
+            name: call_name.to_owned(),
+            arguments: call_arguments,
+            tool_call_id: tool_call_id.map(str::to_owned),
+        },
+        resolved_definition_revision(dispatch.tools_registry, dispatch.activated_tools, call_name),
         dispatch,
         meta,
         observer,
@@ -439,9 +458,8 @@ pub(crate) async fn execute_one_tool(
 }
 
 async fn execute_one_tool_with_provenance(
-    call_name: &str,
-    call_arguments: serde_json::Value,
-    tool_call_id: Option<&str>,
+    call: &ParsedToolCall,
+    revision: Option<u64>,
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -450,6 +468,9 @@ async fn execute_one_tool_with_provenance(
     event_tx: Option<&Sender<TurnEvent>>,
     max_tool_result_chars: usize,
 ) -> Result<CompletedToolExecution> {
+    let call_name = call.name.as_str();
+    let call_arguments = &call.arguments;
+    let tool_call_id = call.tool_call_id.as_deref();
     let full_args = call_arguments.to_string();
     let sensitive_session_prompt = is_sensitive_session_prompt_tool(call_name);
     let observable_args = (!sensitive_session_prompt).then_some(full_args.clone());
@@ -464,8 +485,14 @@ async fn execute_one_tool_with_provenance(
     let start = Instant::now();
 
     let resolved = match resolve_dispatch_tool(call_name, dispatch, tool_call_id) {
-        DispatchResolution::Available(resolved) => resolved,
-        DispatchResolution::Unavailable => {
+        DispatchResolution::Available(resolved)
+            if revision.is_none_or(|expected| {
+                resolved.tool().definition_state() == ToolDefinitionState::Versioned(expected)
+            }) =>
+        {
+            resolved
+        }
+        DispatchResolution::Unavailable | DispatchResolution::Available(_) => {
             return Ok(CompletedToolExecution {
                 executed_tool_name: None,
                 loop_refused: false,
@@ -565,6 +592,7 @@ async fn execute_one_tool_with_provenance(
     // The registry may hold a tool object inherited from a different agent.
     let context = ToolExecutionContext::new(cancellation_token.cloned())
         .with_agent_alias(meta.agent_alias)
+        .with_definition_revision(revision)
         .with_native_file_read(native_file_read)
         .with_interactive_authorization(dispatch.interactive_authorization);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
@@ -705,7 +733,7 @@ async fn execute_one_tool_with_provenance(
                         .then_some(receipt_generator)
                         .flatten()
                         .map(|receipt_gen| {
-                            receipt_gen.generate_now(call_name, &call_arguments, normalized_output)
+                            receipt_gen.generate_now(call_name, call_arguments, normalized_output)
                         });
                     observer.record_event(&ObserverEvent::ToolCall {
                         tool: call_name.to_string(),
@@ -894,7 +922,7 @@ async fn execute_one_tool_with_provenance(
     if !sensitive_session_prompt
         && let Some(tx) = event_tx
         && let Ok(out) = &outcome
-        && let Some(plan_event) = maybe_plan_event(call_name, out.success, &call_arguments)
+        && let Some(plan_event) = maybe_plan_event(call_name, out.success, call_arguments)
     {
         let _ = tx.send(plan_event).await;
     }
@@ -933,6 +961,13 @@ pub fn should_execute_tools_in_parallel(
     tool_calls: &[ParsedToolCall],
     approval: Option<&ApprovalManager>,
 ) -> bool {
+    should_execute_prepared_tools_in_parallel(tool_calls.iter().map(|call| (call, None)), approval)
+}
+
+pub(crate) fn should_execute_prepared_tools_in_parallel<'a>(
+    mut tool_calls: impl ExactSizeIterator<Item = (&'a ParsedToolCall, Option<u64>)> + Clone,
+    approval: Option<&ApprovalManager>,
+) -> bool {
     if tool_calls.len() <= 1 {
         return false;
     }
@@ -950,7 +985,10 @@ pub fn should_execute_tools_in_parallel(
     // Running tool_search in parallel with the tools it activates causes a
     // race condition where the tool lookup happens before activation completes.
     // Force sequential execution whenever tool_search is in the batch.
-    if tool_calls.iter().any(|call| call.name == "tool_search") {
+    if tool_calls
+        .clone()
+        .any(|(call, _)| call.name == "tool_search")
+    {
         return false;
     }
 
@@ -962,19 +1000,22 @@ pub fn should_execute_tools_in_parallel(
     // their atomic replacement already has sequential-equivalent
     // last-writer-wins semantics.
     let file_edit_count = tool_calls
-        .iter()
-        .filter(|call| call.name == "file_edit")
+        .clone()
+        .filter(|(call, _)| call.name == "file_edit")
         .count();
     let file_mutation_count = tool_calls
-        .iter()
-        .filter(|call| matches!(call.name.as_str(), "file_edit" | "file_write"))
+        .clone()
+        .filter(|(call, _)| matches!(call.name.as_str(), "file_edit" | "file_write"))
         .count();
     if file_edit_count > 0 && file_mutation_count > 1 {
         return false;
     }
 
     if let Some(mgr) = approval
-        && tool_calls.iter().any(|call| mgr.needs_approval(&call.name))
+        && tool_calls.any(|(call, revision)| {
+            mgr.approval_requirement_for_revision(&call.name, revision)
+                == ApprovalRequirement::Prompt
+        })
     {
         // Approval-gated calls must keep sequential handling so the caller can
         // enforce CLI prompt/deny policy consistently.
@@ -986,8 +1027,8 @@ pub fn should_execute_tools_in_parallel(
 
 // ── Parallel execution ───────────────────────────────────────────────────
 
-pub(crate) async fn execute_tools_parallel(
-    tool_calls: &[ParsedToolCall],
+pub(crate) async fn execute_tools_parallel<'a>(
+    tool_calls: impl ExactSizeIterator<Item = (&'a ParsedToolCall, Option<u64>)>,
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -997,12 +1038,10 @@ pub(crate) async fn execute_tools_parallel(
     max_tool_result_chars: usize,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let futures: Vec<_> = tool_calls
-        .iter()
-        .map(|call| {
+        .map(|(call, revision)| {
             execute_one_tool_with_provenance(
-                &call.name,
-                call.arguments.clone(),
-                call.tool_call_id.as_deref(),
+                call,
+                revision,
                 dispatch,
                 meta,
                 observer,
@@ -1035,8 +1074,8 @@ pub(crate) struct SequentialLoopGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_tools_sequential(
-    tool_calls: &[ParsedToolCall],
+pub(crate) async fn execute_tools_sequential<'a>(
+    tool_calls: impl ExactSizeIterator<Item = (&'a ParsedToolCall, Option<u64>)>,
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -1046,9 +1085,10 @@ pub(crate) async fn execute_tools_sequential(
     max_tool_result_chars: usize,
     mut loop_guard: Option<&mut SequentialLoopGuard>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
-    let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
+    let call_count = tool_calls.len();
+    let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(call_count);
 
-    for call in tool_calls {
+    for (call, revision) in tool_calls {
         if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
@@ -1099,9 +1139,8 @@ pub(crate) async fn execute_tools_sequential(
             continue;
         }
         let outcome = match execute_one_tool_with_provenance(
-            &call.name,
-            call.arguments.clone(),
-            call.tool_call_id.as_deref(),
+            call,
+            revision,
             call_dispatch,
             meta,
             observer,
@@ -1127,7 +1166,7 @@ pub(crate) async fn execute_tools_sequential(
         slots.push(Some(outcome));
     }
 
-    slots.resize_with(tool_calls.len(), || None);
+    slots.resize_with(call_count, || None);
     Ok(slots)
 }
 
@@ -1731,7 +1770,7 @@ mod tests {
             refused: false,
         };
         let outcomes = super::execute_tools_sequential(
-            &calls,
+            calls.iter().map(|call| (call, None)),
             ToolDispatchContext {
                 tools_registry: &registry,
                 activated_tools: Some(&activated),
@@ -1788,7 +1827,7 @@ mod tests {
             turn_id: "test-turn-id",
             channel_name: "test",
         };
-        let calls = vec![
+        let calls = [
             parsed_tool_call("activator"),
             parsed_tool_call("sop_execute"),
         ];
@@ -1797,7 +1836,7 @@ mod tests {
 
         let outcomes = crate::ports::sop::with_active_step_scope(scope, async {
             super::execute_tools_sequential(
-                &calls,
+                calls.iter().map(|call| (call, None)),
                 ToolDispatchContext {
                     tools_registry: &registry,
                     activated_tools: Some(&activated),

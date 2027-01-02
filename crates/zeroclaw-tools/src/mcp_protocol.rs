@@ -71,7 +71,7 @@ pub struct JsonRpcError {
 }
 
 /// A tool advertised by an MCP server (from `tools/list` response).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpToolDef {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]

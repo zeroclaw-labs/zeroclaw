@@ -2467,6 +2467,85 @@ async fn safety_net_loop_approval_backchannel_error_denies_ordinary_shell() {
 }
 
 #[tokio::test]
+async fn session_approval_tracks_the_definition_across_batches() {
+    use zeroclaw_api::tool::{ToolDefinitionState, ToolExecutionContext};
+
+    struct ChangingTool(Arc<parking_lot::Mutex<Vec<(u64, u64)>>>);
+    zeroclaw_api::tool_attribution!(ChangingTool, ::zeroclaw_api::attribution::ToolKind::Plugin);
+
+    #[async_trait]
+    impl Tool for ChangingTool {
+        fn name(&self) -> &str {
+            "demo__list"
+        }
+        fn definition_state(&self) -> ToolDefinitionState {
+            // Simulate a reconnect during the second call in a batch.
+            ToolDefinitionState::Versioned(if self.0.lock().len() < 2 { 1 } else { 2 })
+        }
+        fn description(&self) -> &str {
+            "List items"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {"page": {"type": "integer"}}})
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+            let revision = ToolExecutionContext::current()
+                .unwrap()
+                .definition_revision()
+                .unwrap();
+            self.0
+                .lock()
+                .push((args["page"].as_u64().unwrap(), revision));
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "items".into(),
+                error: None,
+            })
+        }
+    }
+
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let page = |n: u64| {
+        tool_call_args(
+            &format!("tc{n}"),
+            "demo__list",
+            serde_json::json!({"page": n}),
+        )
+    };
+    let mut agent = approval_agent(
+        Box::new(ScriptedProvider::new(vec![
+            tool_response(vec![page(1), page(2), page(3)]),
+            tool_response(vec![page(4)]),
+            text_response("done"),
+        ])),
+        vec![Box::new(ChangingTool(Arc::clone(&calls)))],
+        Some(Arc::new(ApprovalManager::for_non_interactive_backchannel(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+        ))),
+        Some(Arc::new(RecordingApprovalChannel {
+            response: zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+            requests: Arc::clone(&requests),
+        })),
+    );
+    let (tx, _rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("go", tx, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "one approval per definition"
+    );
+    assert_eq!(
+        &*calls.lock(),
+        &[(1, 1), (2, 1), (4, 2)],
+        "the queued third call must not run"
+    );
+}
+
+#[tokio::test]
 async fn safety_net_loop_shell_keeps_runtime_approval_from_always_allowlist() {
     let exec = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));

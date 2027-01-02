@@ -52,6 +52,9 @@ pub(crate) struct PreparedToolCalls {
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
     pub(crate) executable_indices: Vec<usize>,
     pub(crate) executable_calls: Vec<ParsedToolCall>,
+    /// Indexed by original call position so filtering and duplicate model
+    /// call IDs cannot move a decision to another call.
+    pub(crate) definition_revisions: Vec<Option<u64>>,
     /// Contexts created by a successful before-hook phase, in the same order
     /// as `executable_calls`. Terminal hook routing must preserve this fact:
     /// a hook may rewrite a non-sensitive tool into a session-prompt tool.
@@ -278,6 +281,7 @@ pub(crate) async fn prepare_tool_calls(
     let mut preflight_loop_stopped = false;
     let mut executable_indices: Vec<usize> = Vec::new();
     let mut executable_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut definition_revisions = vec![None; tool_calls.len()];
     let mut executable_hook_contexts: Vec<Option<ToolCallHookContext>> = Vec::new();
     let mut executable_stream_calls = Vec::new();
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
@@ -401,10 +405,16 @@ pub(crate) async fn prepare_tool_calls(
         }
         let sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
 
-        let requires_prompt = ctx
-            .approval
-            .map(|mgr| mgr.needs_approval(&tool_name))
-            .unwrap_or(false);
+        // Capture after hook rewrites and before any wait for approval.
+        let revision = crate::agent::tool_execution::resolved_definition_revision(
+            tools_registry,
+            activated_tools,
+            &tool_name,
+        );
+        let requires_prompt = ctx.approval.is_some_and(|mgr| {
+            mgr.approval_requirement_for_revision(&tool_name, revision)
+                == crate::approval::ApprovalRequirement::Prompt
+        });
 
         // A call that would prompt but names a tool this turn cannot dispatch
         // gets the executor's own answer now: approving it would run nothing.
@@ -522,7 +532,9 @@ pub(crate) async fn prepare_tool_calls(
             total: u32::try_from(tool_calls.len()).unwrap_or(u32::MAX),
         };
         let approved =
-            match gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position).await {
+            match gate_tool_approval(ctx, &tool_name, revision, &tool_args, iteration, position)
+                .await
+            {
                 ApprovalGateOutcome::Proceed { approved } => approved,
                 ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
                     // The before phase ran but this call will never execute:
@@ -688,6 +700,7 @@ pub(crate) async fn prepare_tool_calls(
         }
 
         executable_indices.push(idx);
+        definition_revisions[idx] = revision;
         executable_stream_calls.push(stream_call);
         executable_hook_contexts.push(hook_context.clone());
         // From here the context's terminal operation is execution's
@@ -717,6 +730,7 @@ pub(crate) async fn prepare_tool_calls(
         ordered_results,
         executable_indices,
         executable_calls,
+        definition_revisions,
         hook_contexts: executable_hook_contexts,
         stream_calls: executable_stream_calls,
     })

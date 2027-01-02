@@ -86,7 +86,8 @@ pub(crate) fn build_iteration_tool_specs(
     let mut tool_specs: Vec<crate::tools::ToolSpec> = tools_registry
         .iter()
         .filter(|tool| {
-            !crate::agent::tool_execution::is_excluded_tool(tool.name(), excluded_tools)
+            tool.definition_state() != zeroclaw_api::tool::ToolDefinitionState::Unavailable
+                && !crate::agent::tool_execution::is_excluded_tool(tool.name(), excluded_tools)
                 && (session_prompt_tools_allowed
                     || !crate::tools::SESSION_PROMPT_TOOL_NAMES.contains(&tool.name()))
         })

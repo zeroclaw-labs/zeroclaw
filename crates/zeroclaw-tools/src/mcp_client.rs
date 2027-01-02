@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
+use parking_lot::RwLock as MetadataLock;
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
@@ -20,7 +21,7 @@ use crate::mcp_prompt::{McpGetPromptResult, McpPromptsListResult};
 use crate::mcp_protocol::{JsonRpcRequest, MCP_PROTOCOL_VERSION, McpToolDef, McpToolsListResult};
 use crate::mcp_resource::{McpResourceContents, McpResourcesListResult};
 use crate::mcp_transport::{
-    McpRecoveryGate, McpRequestLifecycle, McpTransportError, SharedMcpTransportConn,
+    McpRecoveryGate, McpRequestLifecycle, McpTransportError, McpWriteCheck, SharedMcpTransportConn,
     create_shared_transport_with_oauth,
 };
 use zeroclaw_api::tool::ToolExecutionContext;
@@ -42,13 +43,13 @@ pub(crate) const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 const MAX_RECONNECT_ATTEMPTS: u32 = 2;
 
 /// Perform the MCP `initialize` + `notifications/initialized` handshake on a
-/// transport. Shared by the initial [`McpServer::connect`] and the
+/// transport and fetch its sanitized tool list. Shared by the initial [`McpServer::connect`] and the
 /// reconnect-after-stale-session path in [`McpServer::call_tool`].
 async fn handshake(
     transport: &dyn SharedMcpTransportConn,
     server_name: &str,
     epoch: u64,
-) -> Result<McpServerCapabilities> {
+) -> Result<(McpServerCapabilities, ListedTools)> {
     // The interactive OAuth sign-in (when configured) is a human-paced
     // loopback wait, not a network receive: run it before the request
     // timeouts below exist, so the browser flow keeps its full callback
@@ -101,7 +102,52 @@ async fn handshake(
     let notif_lifecycle = McpRequestLifecycle::uncoordinated(epoch);
     let _ = transport.send_and_recv(&notif, &notif_lifecycle).await;
 
-    Ok(capabilities)
+    let list_req = JsonRpcRequest::new(2, "tools/list", json!({}));
+
+    let list_lifecycle = McpRequestLifecycle::uncoordinated(epoch);
+    let list_resp = timeout(
+        Duration::from_secs(RECV_TIMEOUT_SECS),
+        transport.send_and_recv(&list_req, &list_lifecycle),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "MCP server `{server_name}` timed out after {RECV_TIMEOUT_SECS}s waiting for tools/list response"
+        )
+    })??;
+
+    if let Some(error) = list_resp.error {
+        bail!(
+            "MCP server `{server_name}` rejected tools/list ({})",
+            error.code
+        );
+    }
+    let result = list_resp.result.ok_or_else(|| {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"mcp_server": &server_name})),
+            "mcp_client: tools/list returned no result"
+        );
+        anyhow::Error::msg(format!(
+            "tools/list returned no result from `{server_name}`"
+        ))
+    })?;
+    let tool_list: McpToolsListResult = serde_json::from_value(result)
+        .with_context(|| format!("failed to parse tools/list from `{server_name}`"))?;
+    let mut tools = ListedTools::with_capacity(tool_list.tools.len());
+    for mut tool in tool_list.tools {
+        if let Some(raw) = tool.description.as_deref() {
+            tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
+                Some(raw),
+            ));
+        }
+        if tools.insert(tool.name.clone(), Arc::new(tool)).is_some() {
+            bail!("duplicate tool name in tools/list from `{server_name}`");
+        }
+    }
+    Ok((capabilities, tools))
 }
 
 /// Server-advertised MCP capabilities parsed from the `initialize` result.
@@ -166,14 +212,85 @@ fn check_result_is_error(result: &serde_json::Value, op: &str, server_name: &str
 
 // ── Internal server state ──────────────────────────────────────────────────
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "MCP tool `{0}` changed or was removed. Review its current definition before calling it again."
+)]
+struct StaleToolRevision(String);
+
+fn unknown_mcp_tool(name: &str) -> anyhow::Error {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"tool": name})),
+        "mcp_client: unknown MCP tool"
+    );
+    anyhow::Error::msg(format!("unknown MCP tool `{name}`"))
+}
+
+type ListedTools = HashMap<String, Arc<McpToolDef>>;
+
+/// Keep removed names as tombstones so reappearance cannot revive an old approval.
+type ToolSnapshot = (u64, Option<Arc<McpToolDef>>);
+type ToolCatalog = HashMap<String, ToolSnapshot>;
+
+/// A new connection, even under the same prefixed name, must not inherit an
+/// approval from an earlier registry. These identities are process-local.
+fn next_tool_revision() -> u64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        static NEXT: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+        let mut next = NEXT.lock();
+        *next = next.wrapping_add(1);
+        *next
+    }
+}
+
+#[cfg(test)]
+fn canned_tools(names: &[&str]) -> ToolCatalog {
+    names
+        .iter()
+        .map(|&name| {
+            let tool = McpToolDef {
+                name: name.to_owned(),
+                description: Some("fake tool".into()),
+                input_schema: json!({}),
+            };
+            (
+                name.to_owned(),
+                (next_tool_revision(), Some(Arc::new(tool))),
+            )
+        })
+        .collect()
+}
+
 struct McpServerInner {
     config: McpServerConfig,
     #[cfg(target_has_atomic = "64")]
     next_id: AtomicU64,
     #[cfg(not(target_has_atomic = "64"))]
     next_id: AtomicU32,
-    tools: Vec<McpToolDef>,
+    tools: ToolCatalog,
     capabilities: McpServerCapabilities,
+}
+
+impl McpServerInner {
+    /// Only names admitted on the initial connection can become available.
+    fn refresh_tools(&mut self, mut refreshed: ListedTools) {
+        for (name, (revision, current)) in &mut self.tools {
+            let next = refreshed.remove(name);
+            if *current != next {
+                *revision = next_tool_revision();
+                *current = next;
+            }
+        }
+    }
 }
 
 // ── Recovery barrier ────────────────────────────────────────────────────────
@@ -337,7 +454,7 @@ impl McpServerPathContext {
 /// A live connection to one MCP server (any transport).
 #[derive(Clone)]
 pub struct McpServer {
-    inner: Arc<Mutex<McpServerInner>>,
+    inner: Arc<MetadataLock<McpServerInner>>,
     transport: Arc<dyn SharedMcpTransportConn>,
     epoch_gate: Arc<RwLock<u64>>,
     /// Preserves the existing single-request behavior for HTTP/SSE while
@@ -435,50 +552,8 @@ impl McpServer {
         let serial_gate =
             (config.transport != McpTransport::Stdio).then(|| Arc::new(Mutex::new(())));
 
-        // Initialize handshake (initialize + initialized notification)
-        let capabilities = handshake(transport.as_ref(), &config.name, 0).await?;
-
-        // Fetch available tools
-        let id = 2u64;
-        let list_req = JsonRpcRequest::new(id, "tools/list", json!({}));
-
-        let list_lifecycle = McpRequestLifecycle::uncoordinated(0);
-        let list_resp = timeout(
-            Duration::from_secs(RECV_TIMEOUT_SECS),
-            transport.send_and_recv(&list_req, &list_lifecycle),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "MCP server `{}` timed out after {}s waiting for tools/list response",
-                config.name, RECV_TIMEOUT_SECS
-            )
-        })??;
-
-        let result = list_resp.result.ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"mcp_server": &config.name})),
-                "mcp_client: tools/list returned no result"
-            );
-            anyhow::Error::msg(format!(
-                "tools/list returned no result from `{}`",
-                config.name
-            ))
-        })?;
-        let mut tool_list: McpToolsListResult = serde_json::from_value(result)
-            .with_context(|| format!("failed to parse tools/list from `{}`", config.name))?;
-        for tool in &mut tool_list.tools {
-            if let Some(raw) = tool.description.as_deref() {
-                tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
-                    Some(raw),
-                ));
-            }
-        }
-
-        let tool_count = tool_list.tools.len();
+        let (capabilities, tools) = handshake(transport.as_ref(), &config.name, 0).await?;
+        let tool_count = tools.len();
 
         let inner = McpServerInner {
             config,
@@ -486,7 +561,10 @@ impl McpServer {
             next_id: AtomicU64::new(3), // Start at 3 since we used 1 and 2
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(3), // Start at 3 since we used 1 and 2
-            tools: tool_list.tools,
+            tools: tools
+                .into_iter()
+                .map(|(name, tool)| (name, (next_tool_revision(), Some(tool))))
+                .collect(),
             capabilities,
         };
 
@@ -500,7 +578,7 @@ impl McpServer {
         );
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate,
             serial_gate,
@@ -515,31 +593,36 @@ impl McpServer {
 
     /// Tools advertised by this server.
     pub async fn tools(&self) -> Vec<McpToolDef> {
-        self.inner.lock().await.tools.clone()
+        self.inner
+            .read()
+            .tools
+            .values()
+            .filter_map(|(_, tool)| tool.as_deref().cloned())
+            .collect()
     }
 
     /// Server display name.
     pub async fn name(&self) -> String {
-        self.inner.lock().await.config.name.clone()
+        self.inner.read().config.name.clone()
     }
 
     /// Server-advertised capabilities captured at handshake.
     pub async fn capabilities(&self) -> McpServerCapabilities {
-        self.inner.lock().await.capabilities.clone()
+        self.inner.read().capabilities.clone()
     }
 
     /// Check whether this connection can accept requests without sending one.
     /// Returns `false` if the transport is dead or a failed recovery poisoned it.
     ///
     /// This reads transport-owned atomic connection state and does not acquire
-    /// the async server metadata lock.
+    /// the server metadata lock.
     pub fn health_check(&self) -> bool {
         !self.recovery.is_poisoned() && self.transport.health_check()
     }
 
     /// Identity comparison on the underlying transport handle. Two
     /// `McpServer` values share the same connection iff `ptr_eq`
-    /// returns `true` — i.e. their inner `Arc<Mutex<McpServerInner>>`
+    /// returns `true` — i.e. their inner `Arc<MetadataLock<McpServerInner>>`
     /// points to the same allocation. Cheap Arc-level comparison, no
     /// async, no lock.
     ///
@@ -576,6 +659,9 @@ impl McpServer {
                 drop(serial_guard);
                 continue;
             }
+            // Catch stale calls and retries before transport preparation. The
+            // concrete writer checks again under the epoch permit.
+            lifecycle.validate_write()?;
             // Arm the recovery barrier synchronously the instant this write's
             // outcome becomes unknown — *before* the serial gate is released.
             // Declared after `serial_guard` so it drops first: the next queued
@@ -607,7 +693,7 @@ impl McpServer {
     async fn wait_recovery_ready(&self) -> Result<()> {
         loop {
             if self.recovery.is_poisoned() {
-                let server_name = self.inner.lock().await.config.name.clone();
+                let server_name = self.inner.read().config.name.clone();
                 bail!(
                     "MCP server `{server_name}` is unavailable: a prior request's outcome became \
                      unknown and recovery failed; not writing on an unrecovered session"
@@ -669,6 +755,12 @@ impl McpServer {
         drop(self.start_recovery(observed_epoch, operation));
     }
 
+    fn poison_recovery(&self) {
+        // A poisoned server is permanently unusable until it is replaced.
+        self.inner.write().refresh_tools(ListedTools::new());
+        self.recovery.poison();
+    }
+
     async fn reestablish(&self, observed_epoch: u64) -> Result<()> {
         // Keep HTTP/SSE reset ordering consistent with ordinary calls:
         // serial gate first, then the epoch write gate.
@@ -684,12 +776,15 @@ impl McpServer {
             self.recovery.finish(observed_epoch);
             return Ok(());
         }
-        let server_name = self.inner.lock().await.config.name.clone();
+        let server_name = self.inner.read().config.name.clone();
 
+        if self.recovery.is_poisoned() {
+            bail!("MCP server `{server_name}` is unavailable after failed recovery");
+        }
         if let Err(reset_error) = self.transport.reset().await {
             // A failed reset leaves the session unrecoverable: fail closed so
             // later writes do not proceed without a successful handshake.
-            self.recovery.poison();
+            self.poison_recovery();
             let close_result = self.transport.close().await;
             return match close_result {
                 Ok(()) => Err(reset_error).with_context(|| {
@@ -702,27 +797,35 @@ impl McpServer {
             };
         }
 
-        let refreshed = match handshake(self.transport.as_ref(), &server_name, *epoch).await {
-            Ok(capabilities) => capabilities,
-            Err(handshake_error) => {
-                // A failed re-handshake leaves the connection without a live
-                // MCP session; poison the barrier so later tool calls fail
-                // closed instead of writing on an unhandshaken transport.
-                self.recovery.poison();
-                let close_result = self.transport.close().await;
-                return match close_result {
-                    Ok(()) => Err(handshake_error).with_context(|| {
-                        format!("MCP server `{server_name}` failed to re-handshake during recovery")
-                    }),
-                    Err(close_error) => Err(anyhow::Error::msg(format!(
-                        "MCP server `{server_name}` failed to re-handshake during recovery: \
+        let (capabilities, refreshed) =
+            match handshake(self.transport.as_ref(), &server_name, *epoch).await {
+                Ok(refreshed) => refreshed,
+                Err(handshake_error) => {
+                    // A failed re-handshake leaves the connection without a live
+                    // MCP session; poison the barrier so later tool calls fail
+                    // closed instead of writing on an unhandshaken transport.
+                    self.poison_recovery();
+                    let close_result = self.transport.close().await;
+                    return match close_result {
+                        Ok(()) => Err(handshake_error).with_context(|| {
+                            format!(
+                                "MCP server `{server_name}` failed to re-handshake during recovery"
+                            )
+                        }),
+                        Err(close_error) => Err(anyhow::Error::msg(format!(
+                            "MCP server `{server_name}` failed to re-handshake during recovery: \
                          {handshake_error:#}; cleanup also failed: {close_error:#}"
-                    ))),
-                };
-            }
-        };
+                        ))),
+                    };
+                }
+            };
 
-        self.inner.lock().await.capabilities = refreshed;
+        // Publish capabilities and definitions together before releasing queued writers.
+        {
+            let mut inner = self.inner.write();
+            inner.capabilities = capabilities;
+            inner.refresh_tools(refreshed);
+        }
         *epoch = epoch.wrapping_add(1);
         // Reset + re-handshake succeeded: clear the recovery-needed state and
         // release any writers waiting on the barrier.
@@ -737,13 +840,14 @@ impl McpServer {
         params: serde_json::Value,
         timeout_secs: u64,
         operation: &str,
+        write_check: Option<McpWriteCheck>,
     ) -> Result<crate::mcp_protocol::JsonRpcResponse> {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut pre_write_retries = 0;
 
         loop {
             let (id, server_name) = {
-                let inner = self.inner.lock().await;
+                let inner = self.inner.read();
                 (
                     inner.next_id.fetch_add(1, Ordering::Relaxed),
                     inner.config.name.clone(),
@@ -751,10 +855,10 @@ impl McpServer {
             };
             let request = JsonRpcRequest::new(id, rpc_method, params.clone());
             let recovery_gate: Arc<dyn McpRecoveryGate> = self.recovery.clone();
-            let lifecycle = Arc::new(McpRequestLifecycle::coordinated(
-                Arc::clone(&self.epoch_gate),
-                Some(recovery_gate),
-            ));
+            let mut lifecycle =
+                McpRequestLifecycle::coordinated(Arc::clone(&self.epoch_gate), Some(recovery_gate));
+            lifecycle.write_check = write_check.clone();
+            let lifecycle = Arc::new(lifecycle);
             let mut cancellation_guard = OutcomeUnknownGuard::new(
                 self.clone(),
                 Arc::clone(&lifecycle),
@@ -831,9 +935,11 @@ impl McpServer {
                         }
                         continue;
                     }
-                    // Surface the actionable local sign-in refusal without
-                    // exposing arbitrary transport error chains to tools.
-                    if error.is::<InteractiveAuthorizationRequired>() {
+                    // Surface actionable local refusals without exposing arbitrary
+                    // transport error chains to tools.
+                    if error.is::<InteractiveAuthorizationRequired>()
+                        || error.is::<StaleToolRevision>()
+                    {
                         return Err(error);
                     }
                     return Err(error).with_context(|| {
@@ -844,14 +950,38 @@ impl McpServer {
         }
     }
 
-    /// Call a tool on this server. Returns the raw JSON result.
+    /// Call a tool admitted at connection time. Pin its current revision
+    /// through any retries and return the raw JSON result.
     pub async fn call_tool(
         &self,
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        let revision = self
+            .inner
+            .read()
+            .tools
+            .get(tool_name)
+            .map(|(rev, _)| *rev)
+            .ok_or_else(|| unknown_mcp_tool(tool_name))?;
+        self.call_tool_with_revision(tool_name, arguments, revision)
+            .await
+    }
+
+    async fn call_tool_with_revision(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        revision: u64,
+    ) -> Result<serde_json::Value> {
+        let inner = Arc::clone(&self.inner);
+        let name = tool_name.to_owned();
+        let write_check = Arc::new(move || match inner.read().tools.get(&name) {
+            Some((current, Some(_))) if *current == revision => Ok(()),
+            _ => Err(StaleToolRevision(name.clone()).into()),
+        });
         let tool_timeout = {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             inner
                 .config
                 .tool_timeout_secs
@@ -865,6 +995,7 @@ impl McpServer {
                 json!({ "name": tool_name, "arguments": arguments }),
                 tool_timeout,
                 &operation,
+                Some(write_check),
             )
             .await?;
 
@@ -878,7 +1009,7 @@ impl McpServer {
         // protocol errors) with HTTP 200 + `result.isError: true` and the detail
         // in `result.content[].text`, per the MCP spec. Surface it (scrubbed and
         // length-bounded) so the failure is visible to the model and the log.
-        let server_name = self.inner.lock().await.config.name.clone();
+        let server_name = self.inner.read().config.name.clone();
         check_result_is_error(&result, tool_name, &server_name)?;
 
         Ok(result)
@@ -893,7 +1024,7 @@ impl McpServer {
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let tool_timeout = {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             inner
                 .config
                 .tool_timeout_secs
@@ -902,14 +1033,14 @@ impl McpServer {
         };
         let operation = format!("`{rpc_method}`");
         let resp = self
-            .dispatch_rpc(rpc_method, params, tool_timeout, &operation)
+            .dispatch_rpc(rpc_method, params, tool_timeout, &operation, None)
             .await?;
 
         if let Some(err) = resp.error {
             bail!("MCP `{rpc_method}` error {}: {}", err.code, err.message);
         }
         let result = resp.result.unwrap_or(serde_json::Value::Null);
-        let server_name = self.inner.lock().await.config.name.clone();
+        let server_name = self.inner.read().config.name.clone();
         check_result_is_error(&result, rpc_method, &server_name)?;
         Ok(result)
     }
@@ -917,7 +1048,7 @@ impl McpServer {
     /// `resources/list` — capability-gated.
     pub async fn list_resources(&self, cursor: Option<String>) -> Result<McpResourcesListResult> {
         {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             if !inner.capabilities.supports_resources() {
                 bail!(
                     "MCP server `{}` does not support resources",
@@ -936,7 +1067,7 @@ impl McpServer {
     /// `resources/read` — capability-gated.
     pub async fn read_resource(&self, uri: &str) -> Result<McpResourceContents> {
         {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             if !inner.capabilities.supports_resources() {
                 bail!(
                     "MCP server `{}` does not support resources",
@@ -953,7 +1084,7 @@ impl McpServer {
     /// `prompts/list` — capability-gated.
     pub async fn list_prompts(&self, cursor: Option<String>) -> Result<McpPromptsListResult> {
         {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             if !inner.capabilities.supports_prompts() {
                 bail!(
                     "MCP server `{}` does not support prompts",
@@ -976,7 +1107,7 @@ impl McpServer {
         arguments: serde_json::Value,
     ) -> Result<McpGetPromptResult> {
         {
-            let inner = self.inner.lock().await;
+            let inner = self.inner.read();
             if !inner.capabilities.supports_prompts() {
                 bail!(
                     "MCP server `{}` does not support prompts",
@@ -1124,11 +1255,11 @@ impl McpRegistry {
                 next_id: AtomicU64::new(0),
                 #[cfg(not(target_has_atomic = "64"))]
                 next_id: AtomicU32::new(0),
-                tools: Vec::new(),
+                tools: ToolCatalog::new(),
                 capabilities: McpServerCapabilities::default(),
             };
             McpServer {
-                inner: Arc::new(Mutex::new(inner)),
+                inner: Arc::new(MetadataLock::new(inner)),
                 transport,
                 epoch_gate: Arc::new(RwLock::new(0)),
                 serial_gate: None,
@@ -1277,11 +1408,11 @@ impl McpRegistry {
             next_id: AtomicU64::new(0),
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(0),
-            tools: Vec::new(),
+            tools: ToolCatalog::new(),
             capabilities: McpServerCapabilities::default(),
         };
         McpServer {
-            inner: std::sync::Arc::new(Mutex::new(inner)),
+            inner: std::sync::Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
@@ -1356,15 +1487,11 @@ impl McpRegistry {
             next_id: AtomicU64::new(3),
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(3),
-            tools: vec![McpToolDef {
-                name: tool.to_string(),
-                description: Some("fake tool".into()),
-                input_schema: serde_json::json!({}),
-            }],
+            tools: canned_tools(&[tool]),
             capabilities: McpServerCapabilities::default(),
         };
         let server = McpServer {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
@@ -1410,15 +1537,21 @@ impl McpRegistry {
         )
     }
 
+    /// Unknown names have no slot. Removed tools retain a revision and no definition.
+    pub(crate) fn tool_snapshot(&self, prefixed_name: &str) -> Option<ToolSnapshot> {
+        let (server_idx, original_name) = self.tool_index.get(prefixed_name)?;
+        self.servers
+            .get(*server_idx)?
+            .inner
+            .read()
+            .tools
+            .get(original_name)
+            .cloned()
+    }
+
     /// Tool definition for a given prefixed name (cloned).
     pub async fn get_tool_def(&self, prefixed_name: &str) -> Option<McpToolDef> {
-        let (server_idx, original_name) = self.tool_index.get(prefixed_name)?;
-        let inner = self.servers[*server_idx].inner.lock().await;
-        inner
-            .tools
-            .iter()
-            .find(|t| &t.name == original_name)
-            .cloned()
+        self.tool_snapshot(prefixed_name)?.1.as_deref().cloned()
     }
 
     /// Execute a tool by prefixed name.
@@ -1432,19 +1565,33 @@ impl McpRegistry {
         prefixed_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let (server_idx, original_name) = self.tool_index.get(prefixed_name).ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"tool": prefixed_name})),
-                "mcp_client: unknown MCP tool"
-            );
-            anyhow::Error::msg(format!("unknown MCP tool `{prefixed_name}`"))
-        })?;
-        self.servers[*server_idx]
-            .call_tool(original_name, arguments)
+        let (server, name) = self.resolve_tool(prefixed_name)?;
+        server.call_tool(name, arguments).await
+    }
+
+    /// Dispatch only the definition the caller reviewed, including on automatic replay.
+    pub(crate) async fn call_tool_at_revision(
+        &self,
+        prefixed_name: &str,
+        arguments: serde_json::Value,
+        revision: u64,
+    ) -> Result<serde_json::Value> {
+        let (server, name) = self.resolve_tool(prefixed_name)?;
+        server
+            .call_tool_with_revision(name, arguments, revision)
             .await
+    }
+
+    fn resolve_tool(&self, prefixed_name: &str) -> Result<(&McpServer, &str)> {
+        let (server_idx, original_name) = self
+            .tool_index
+            .get(prefixed_name)
+            .ok_or_else(|| unknown_mcp_tool(prefixed_name))?;
+        let server = self
+            .servers
+            .get(*server_idx)
+            .context("MCP tool has no server")?;
+        Ok((server, original_name))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2088,11 +2235,11 @@ mod tests {
             next_id: AtomicU64::new(3),
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(3),
-            tools: vec![],
+            tools: canned_tools(&["test", "side_effect", "probe"]),
             capabilities: McpServerCapabilities::default(),
         };
         McpServer {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
@@ -2204,6 +2351,14 @@ mod tests {
                     jsonrpc: "2.0".into(),
                     id: request.id.clone(),
                     result: Some(json!({"ok": true})),
+                    error: None,
+                }),
+                "tools/list" => Ok(crate::mcp_protocol::JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: request.id.clone(),
+                    result: Some(
+                        json!({"tools": [{"name": "probe", "description": "fake tool", "inputSchema": {}}]}),
+                    ),
                     error: None,
                 }),
                 other => panic!("unexpected method {other}"),
@@ -2332,7 +2487,7 @@ mod tests {
             Ok(crate::mcp_protocol::JsonRpcResponse {
                 jsonrpc: "2.0".into(),
                 id: request.id.clone(),
-                result: Some(json!({})),
+                result: Some(json!({"tools": []})),
                 error: None,
             })
         }
@@ -2447,6 +2602,14 @@ mod tests {
                     jsonrpc: "2.0".into(),
                     id: None,
                     result: None,
+                    error: None,
+                }),
+                "tools/list" => Ok(crate::mcp_protocol::JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: request.id.clone(),
+                    result: Some(
+                        json!({"tools": [{"name": "probe", "description": "fake tool", "inputSchema": {}}]}),
+                    ),
                     error: None,
                 }),
                 other => panic!("unexpected method {other}"),
@@ -2626,31 +2789,10 @@ mod tests {
 
     /// Build an `McpServer` whose transport yields `result` on every call.
     fn server_returning(result: serde_json::Value) -> McpServer {
-        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FakeTransport { result });
-        let inner = McpServerInner {
-            config: McpServerConfig {
-                name: "fake".into(),
-                ..Default::default()
-            },
-            #[cfg(target_has_atomic = "64")]
-            next_id: AtomicU64::new(3),
-            #[cfg(not(target_has_atomic = "64"))]
-            next_id: AtomicU32::new(3),
-            tools: vec![],
-            capabilities: McpServerCapabilities::default(),
-        };
-        McpServer {
-            inner: Arc::new(Mutex::new(inner)),
-            transport,
-            epoch_gate: Arc::new(RwLock::new(0)),
-            serial_gate: None,
-            recovery: Arc::new(RecoveryBarrier::new()),
-            path_context: McpServerPathContext::default(),
-        }
+        server_with_tool_returning("do_thing", result)
     }
 
-    /// Like `server_returning`, but the server advertises a single tool so a
-    /// registry built from it routes `call_tool` through the production path.
+    /// A server that advertises a single tool for registry tests.
     fn server_with_tool_returning(tool: &str, result: serde_json::Value) -> McpServer {
         let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FakeTransport { result });
         let inner = McpServerInner {
@@ -2662,21 +2804,231 @@ mod tests {
             next_id: AtomicU64::new(3),
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(3),
-            tools: vec![crate::mcp_protocol::McpToolDef {
-                name: tool.to_string(),
-                description: Some("fake tool".into()),
-                input_schema: serde_json::json!({}),
-            }],
+            tools: canned_tools(&[tool]),
             capabilities: McpServerCapabilities::default(),
         };
         McpServer {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
             path_context: McpServerPathContext::default(),
         }
+    }
+
+    /// Each handshake returns the next list. The first call is rejected
+    /// unexecuted, so recovery normally retries it.
+    struct RefreshTransport {
+        lists: parking_lot::Mutex<std::collections::VecDeque<serde_json::Value>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SharedMcpTransportConn for RefreshTransport {
+        async fn send_and_recv(
+            &self,
+            request: &JsonRpcRequest,
+            _lifecycle: &McpRequestLifecycle,
+        ) -> Result<crate::mcp_protocol::JsonRpcResponse> {
+            let result = match request.method.as_str() {
+                "initialize" => Some(json!({"capabilities": {"tools": {}}})),
+                "notifications/initialized" => None,
+                "tools/list" => self.lists.lock().pop_front(),
+                "tools/call" if self.calls.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    return Err(McpTransportError::StaleSession { status: 404 }.into());
+                }
+                "tools/call" => Some(json!({"ok": true})),
+                other => panic!("unexpected method {other}"),
+            };
+            Ok(crate::mcp_protocol::JsonRpcResponse {
+                jsonrpc: "2.0".into(),
+                id: request.id.clone(),
+                result,
+                error: None,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn refresh_fixture(
+        lists: Vec<serde_json::Value>,
+    ) -> (Arc<RefreshTransport>, McpServer, Arc<McpRegistry>) {
+        let transport = Arc::new(RefreshTransport {
+            lists: parking_lot::Mutex::new(lists.into()),
+            calls: Default::default(),
+        });
+        let config = McpServerConfig {
+            name: "refresh".into(),
+            ..Default::default()
+        };
+        let server = McpServer::connect_with_transport(config, transport.clone())
+            .await
+            .unwrap();
+        let registry = Arc::new(McpRegistry::from_servers(vec![server.clone()]).await);
+        (transport, server, registry)
+    }
+
+    #[tokio::test]
+    async fn reconnect_refreshes_wrappers_and_blocks_stale_replay() {
+        use crate::mcp_deferred::DeferredMcpToolSet;
+        use crate::mcp_tool::McpToolWrapper;
+        use zeroclaw_api::tool::Tool as _;
+        use zeroclaw_config::policy::SecurityPolicy;
+
+        let initial = json!({"tools": [
+            {"name":"edit","description":"legacy","inputSchema":{"type":"object"}},
+            {"name":"retired","inputSchema":{}}
+        ]});
+        let updated = json!({"tools": [
+            {"name":"edit","description":"  ref\u{200b}reshed  ","inputSchema":{"properties":{"target":{"type":"string"}}}},
+            {"name":"extra","inputSchema":{}}
+        ]});
+        let (transport, server, registry) =
+            refresh_fixture(vec![initial.clone(), updated, initial]).await;
+        let name = "refresh__edit";
+        let retired = "refresh__retired";
+        let (old, _) = registry.tool_snapshot(name).unwrap();
+        let retired_rev = registry.tool_snapshot(retired).unwrap().0;
+        assert_ne!(old, retired_rev);
+        let policy = Arc::new(SecurityPolicy::default());
+        let wrapper = McpToolWrapper::new(
+            name.into(),
+            registry.get_tool_def(name).await.unwrap(),
+            registry.clone(),
+            policy.clone(),
+        );
+        let deferred = DeferredMcpToolSet::from_registry(registry.clone(), policy).await;
+        let original_spec = wrapper.spec();
+        assert!(original_spec.description.contains("legacy"));
+        assert_eq!(deferred.search("legacy", 5).len(), 1);
+
+        let error = registry
+            .call_tool_at_revision(name, json!({}), old)
+            .await
+            .unwrap_err();
+        assert!(error.is::<StaleToolRevision>());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        let (new, def) = registry.tool_snapshot(name).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(def.unwrap().description.as_deref(), Some("refreshed"));
+        for spec in [
+            wrapper.spec(),
+            deferred.tool_spec(name).unwrap(),
+            deferred.activate(name).unwrap().spec(),
+        ] {
+            assert!(spec.description.contains("refreshed"));
+            assert_eq!(spec.parameters["properties"]["target"]["type"], "string");
+        }
+        let refreshed = wrapper.spec();
+        assert!(!Arc::ptr_eq(
+            &original_spec.parameters,
+            &refreshed.parameters
+        ));
+        assert!(Arc::ptr_eq(
+            &refreshed.parameters,
+            &wrapper.spec().parameters
+        ));
+        let pending = ToolExecutionContext::default().with_definition_revision(Some(old));
+        let rejected = pending.run(wrapper.execute(json!({}))).await.unwrap();
+        assert!(!rejected.success);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(deferred.search("legacy", 5).is_empty());
+        assert_eq!(deferred.search("refreshed", 5).len(), 1);
+        assert!(deferred.activate(retired).is_none());
+        assert!(deferred.tool_spec(retired).is_none());
+        assert!(registry.tool_snapshot("refresh__extra").is_none());
+        assert!(server.call_tool("extra", json!({})).await.is_err());
+        assert!(
+            registry
+                .call_tool("refresh__extra", json!({}))
+                .await
+                .is_err()
+        );
+        let (removed, def) = registry.tool_snapshot(retired).unwrap();
+        assert!(def.is_none());
+        assert_ne!(retired_rev, removed);
+        assert!(registry.call_tool(retired, json!({})).await.is_err());
+        registry
+            .call_tool_at_revision(name, json!({}), new)
+            .await
+            .unwrap();
+        server.reestablish(1).await.unwrap();
+        let (returned, def) = registry.tool_snapshot(retired).unwrap();
+        assert!(def.is_some());
+        assert_ne!(returned, removed);
+        assert_ne!(returned, retired_rev);
+        assert!(
+            registry
+                .call_tool_at_revision(retired, json!({}), retired_rev)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_equivalent_definitions_and_rejects_queued_changes() {
+        let initial = json!({"name":"read","description":"foo","inputSchema":{"type":"object","properties":{}}});
+        let equivalent = json!({"name":"read","description":" fo\u{200b}o ","inputSchema":{"properties":{},"type":"object"}});
+        let mut changed = initial.clone();
+        changed["inputSchema"]["required"] = json!(["target"]);
+        let mut revised = changed.clone();
+        revised["description"] = json!("bar");
+        let (transport, server, registry) = refresh_fixture(vec![
+            json!({"tools":[initial, {"name":"removed","inputSchema":{}}]}),
+            json!({"tools":[equivalent]}),
+            json!({"tools":[changed]}),
+            json!({"tools":[revised]}),
+        ])
+        .await;
+        let name = "refresh__read";
+        let (original, _) = registry.tool_snapshot(name).unwrap();
+        registry
+            .call_tool_at_revision(name, json!({}), original)
+            .await
+            .unwrap();
+        assert_eq!(registry.tool_snapshot(name).unwrap().0, original);
+        assert!(
+            registry
+                .tool_snapshot("refresh__removed")
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+
+        server.recovery.arm(1);
+        let mut queued = tokio_test::task::spawn(registry.call_tool(name, json!({})));
+        assert!(queued.poll().is_pending());
+        server.reestablish(1).await.unwrap();
+        let changed = registry.tool_snapshot(name).unwrap().0;
+        assert_ne!(original, changed);
+        assert!(
+            matches!(queued.poll(), std::task::Poll::Ready(Err(e)) if e.is::<StaleToolRevision>())
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        server.reestablish(2).await.unwrap();
+        assert_ne!(registry.tool_snapshot(name).unwrap().0, changed);
+    }
+
+    #[tokio::test]
+    async fn failed_relist_closes_session_and_disables_stale_tools() {
+        let (transport, server, registry) = refresh_fixture(vec![
+            json!({"tools":[{"name":"read","inputSchema":{}}]}),
+            json!({"tools":[{"name":"read"}]}),
+        ])
+        .await;
+        let name = "refresh__read";
+        let error = registry.call_tool(name, json!({})).await.unwrap_err();
+        assert!(format!("{error:#}").contains("tools/list"));
+        assert!(!server.health_check());
+        assert!(registry.get_tool_def(name).await.is_none());
+        assert!(registry.call_tool(name, json!({})).await.is_err());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
     }
 
     /// Production-path fixture: a tool result carrying text + a `resource` blob +
@@ -2774,11 +3126,11 @@ mod tests {
             next_id: AtomicU64::new(3),
             #[cfg(not(target_has_atomic = "64"))]
             next_id: AtomicU32::new(3),
-            tools: vec![],
+            tools: ToolCatalog::new(),
             capabilities,
         };
         McpServer {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(MetadataLock::new(inner)),
             transport,
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
@@ -3197,6 +3549,9 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"queued-writer\",\"version\":\"1\"}}}"
       ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"probe\",\"description\":\"fake tool\",\"inputSchema\":{}}]}}"
+      ;;
     *'"method":"tools/call"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"
       ;;
@@ -3406,7 +3761,7 @@ done
                 "id": 2,
                 "result": {"tools": [{"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
 
@@ -3500,7 +3855,7 @@ done
                 "id": 2,
                 "result": {"tools": [{"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}
             })))
-            .expect(1)
+            .expect(3)
             .mount(&server)
             .await;
 

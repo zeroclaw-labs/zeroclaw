@@ -284,13 +284,7 @@ impl ToolSearchTool {
                 if !self.is_allowed(&stub.prefixed_name) {
                     continue;
                 }
-                let parameters = stub.parameter_names();
-                let hits = deferred_search_score(
-                    &stub.prefixed_name,
-                    &stub.description,
-                    &parameters,
-                    &terms,
-                );
+                let hits = deferred.search_score(stub, &terms);
                 if hits > 0 {
                     results.push((stub.prefixed_name.clone(), hits));
                 }
