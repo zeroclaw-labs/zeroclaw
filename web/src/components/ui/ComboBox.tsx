@@ -89,8 +89,9 @@ export function ComboBox({
 
   const select = (opt: string) => {
     onChange(opt);
-    setOpen(false);
     inputRef.current?.focus();
+    // Returning focus can synchronously trigger openOnFocus; close last.
+    setOpen(false);
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -153,12 +154,12 @@ export function ComboBox({
           type="button"
           tabIndex={-1}
           aria-label={open ? t("combobox.close_list") : t("combobox.open_list")}
-          // mousedown (not click) + preventDefault keeps focus on the input so
-          // there's no focus→reopen race when toggling closed.
+          // Keep or return focus to the input, then apply the requested toggle
+          // so openOnFocus cannot override it.
           onMouseDown={(e) => {
             e.preventDefault();
-            setOpen((o) => !o);
             inputRef.current?.focus();
+            setOpen(!open);
           }}
           className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 text-pc-text-muted hover:text-pc-text"
         >
