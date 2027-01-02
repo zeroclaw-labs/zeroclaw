@@ -1,6 +1,7 @@
+import type { TranslationKey } from "./i18n";
 import type { WsMessage } from '@/types/api';
 
-type Translate = (key: string) => string;
+type Translate = (key: TranslationKey) => string;
 
 export function formatHistoryTrimmedNotice(msg: WsMessage, translate: Translate): string {
   const reason = msg.reason || translate('agent.history_trimmed_unknown_reason');

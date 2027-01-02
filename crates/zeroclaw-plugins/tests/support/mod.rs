@@ -4,7 +4,7 @@ use tempfile::tempdir;
 use zeroclaw_plugins::host::{AdmittedComponent, PluginHost};
 use zeroclaw_plugins::{PluginCapability, PluginManifest};
 
-mod state;
+pub mod state;
 pub use state::state_service;
 
 pub fn admit_fixture(path: &Path, manifest: &PluginManifest) -> AdmittedComponent {

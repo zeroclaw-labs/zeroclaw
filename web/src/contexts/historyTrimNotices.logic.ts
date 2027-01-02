@@ -1,3 +1,4 @@
+import type { TranslationKey } from "../lib/i18n";
 /**
  * History-trim notice rendering, extracted from AgentContext so the web
  * rendering boundary is unit-testable without a React/browser harness.
@@ -25,7 +26,7 @@ export interface HistoryTrimmedNoticeMessage {
 
 export function buildHistoryTrimmedNotice(
   msg: HistoryTrimmedNoticeMessage,
-  t: (key: string) => string,
+  t: (key: TranslationKey) => string,
 ): string {
   const reason = msg.reason || t('agent.history_trimmed_unknown_reason');
   const dropped = String(msg.dropped_turns ?? msg.dropped_messages ?? 0);

@@ -179,11 +179,11 @@ fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.limits(limits);
     let decoded = reader.decode().map_err(|error| error.to_string())?;
-    let mut png = Vec::new();
+    let mut png = std::io::Cursor::new(Vec::new());
     decoded
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|error| error.to_string())?;
-    Ok(png)
+    Ok(png.into_inner())
 }
 
 #[async_trait]

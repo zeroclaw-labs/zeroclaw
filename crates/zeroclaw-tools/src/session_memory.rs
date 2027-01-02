@@ -13,6 +13,7 @@
 use std::sync::{Arc, OnceLock};
 use zeroclaw_api::tool::Tool;
 use zeroclaw_config::policy::SecurityPolicy;
+use zeroclaw_config::policy::dispatch::{DispatchPolicyError, NativeToolPolicy};
 use zeroclaw_memory::Memory;
 
 /// The routed memory of a pinned session, with the policy its memory tools
@@ -26,9 +27,26 @@ pub struct RoutedMemory {
 #[derive(Default)]
 pub struct SessionMemoryRoute {
     routed: OnceLock<RoutedMemory>,
+    dispatch: Option<Arc<NativeToolPolicy>>,
 }
 
 impl SessionMemoryRoute {
+    /// The route of a registry whose native tools check `source` before they
+    /// run. A tool built over the routed memory has to make the same check.
+    pub fn with_dispatch_policy(source: Option<&Arc<NativeToolPolicy>>) -> Self {
+        Self {
+            dispatch: source.cloned(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a tool built over the routed memory may run now.
+    pub fn require_installed(&self) -> Result<(), DispatchPolicyError> {
+        self.dispatch
+            .as_ref()
+            .map_or(Ok(()), |source| source.require_installed())
+    }
+
     /// Pin the route to `memory`. Pinning again with the same handle is a
     /// no-op; pinning with a different handle is refused, so a session's
     /// tools cannot be moved to another plane once they are routed.
