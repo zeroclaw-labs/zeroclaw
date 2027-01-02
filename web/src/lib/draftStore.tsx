@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from 'react';
 import { patchConfig, type PatchOp, type PatchResponse } from './api';
+import type { ConfigWarningTarget } from './configWarningEvents';
 import { t } from './i18n';
 
 type DraftEntry = {
@@ -81,9 +82,14 @@ type ConfigDraftCtx = ConfigDraftState & {
   subscribeToSave: (listener: SaveListener) => () => void;
   /** Order save outcomes by submission, even when responses arrive out of order. */
   nextSaveSequence: () => number;
-  saveOps: (ops: PatchOp[], submittedAt?: number) => Promise<PatchResponse>;
+  /** Report current save warnings before refreshing mounted forms. */
+  saveOps: (
+    ops: PatchOp[],
+    warningTarget?: ConfigWarningTarget,
+    submittedAt?: number,
+  ) => Promise<PatchResponse>;
   /** Commit every staged edit as a single PATCH. */
-  saveAll: () => Promise<PatchResponse>;
+  saveAll: (warningTarget?: ConfigWarningTarget) => Promise<PatchResponse>;
 };
 
 const Context = createContext<ConfigDraftCtx | null>(null);
@@ -197,13 +203,14 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
 
   const saveOps = useCallback(async (
     ops: PatchOp[],
+    warningTarget?: ConfigWarningTarget,
     submittedAt = nextSaveSequence(),
   ): Promise<PatchResponse> => {
     if (ops.length === 0) return { saved: true, results: [], warnings: [] };
     const paths = new Set(ops.map(({ path }) => path));
     submitting.current.add(paths);
     try {
-      const response = await patchConfig(ops);
+      const response = await patchConfig(ops, { warningTarget });
       if (!response.saved) return response;
 
       // Refresh before exposing the clean value. Reloading reads only saved
@@ -243,7 +250,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     }
   }, [drafts, comments, tombstones, nextSaveSequence]);
 
-  const saveAll = useCallback(async (): Promise<PatchResponse> => {
+  const saveAll = useCallback(async (warningTarget?: ConfigWarningTarget): Promise<PatchResponse> => {
     const ops: PatchOp[] = [];
     const draftedPaths = new Set<string>();
     for (const [path, entry] of Object.entries(drafts)) {
@@ -262,7 +269,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       if (draftedPaths.has(path)) continue;
       ops.push({ op: 'remove', path });
     }
-    return saveOps(ops);
+    return saveOps(ops, warningTarget);
   }, [drafts, comments, tombstones, saveOps]);
 
   // The drafts outlive the config form, so the warning before leaving the

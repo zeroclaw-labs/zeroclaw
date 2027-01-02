@@ -3550,11 +3550,7 @@ impl AcpServer {
             usage_fold.last_model_context_window,
             fallback_limits,
         );
-        let effective_model = usage_fold.last_model.as_deref().unwrap_or(&active_model);
-        let provider_ref_full = usage_fold
-            .last_provider_ref
-            .as_deref()
-            .unwrap_or(&active_provider);
+        let (provider_ref_full, effective_model) = usage_fold.last_accepted_request_route().unwrap_or((&active_provider, &active_model));
 
         let mut zeroclaw_meta = serde_json::json!({
             "transcriptPersisted": transcript_persisted,
@@ -5892,6 +5888,7 @@ mod tests {
             provider_ref: "stub".into(),
             model: "stub-model".into(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: None,
         };
 
@@ -5973,6 +5970,7 @@ mod tests {
             provider_ref: "llamacpp.default".into(),
             model: "local-model".into(),
             accepted: true,
+            accepted_route_model: None,
             estimated_input_tokens: Some(4_200),
         };
 

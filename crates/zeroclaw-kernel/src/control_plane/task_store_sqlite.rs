@@ -1,6 +1,8 @@
 //! The single SQLite-backed [`TaskRegistry`] — the control plane's durable index.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -14,10 +16,33 @@ use super::task_registry::{
 
 mod goal;
 
-const CONTROL_PLANE_SCHEMA_VERSION: i64 = 13;
+const CONTROL_PLANE_SCHEMA_VERSION: i64 = 14;
 
 pub struct SqliteTaskStore {
     conn: Mutex<Connection>,
+    goal_dispatch_gates: SessionDispatchGates,
+}
+
+/// Process-local coordination only; durable lifecycle state remains in SQLite.
+/// Fencers and dispatchers must share this store instance (the daemon owner).
+/// A separately opened store or another process does not share these gates.
+#[derive(Default)]
+struct SessionDispatchGates(std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
+
+impl SessionDispatchGates {
+    fn gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(session_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
 }
 
 impl SqliteTaskStore {
@@ -119,6 +144,7 @@ impl SqliteTaskStore {
         migrate_schema(&conn).context("migrate control-plane schema")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            goal_dispatch_gates: SessionDispatchGates::default(),
         })
     }
 
@@ -1605,17 +1631,20 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
         SqliteTaskStore::new(directory.path()).unwrap();
         let database = directory.path().join("control_plane.db");
         let writer = Connection::open(&database).unwrap();
+        let previous_version = CONTROL_PLANE_SCHEMA_VERSION - 1;
         writer
-            .execute_batch("PRAGMA user_version = 12; BEGIN IMMEDIATE;")
+            .execute_batch(&format!(
+                "PRAGMA user_version = {previous_version}; BEGIN IMMEDIATE;"
+            ))
             .unwrap();
 
         let worker_database = database.clone();
         let worker = std::thread::spawn(move || {
-            let connection = &mut Connection::open(worker_database).unwrap();
+            let mut connection = Connection::open(worker_database).unwrap();
             connection
                 .busy_handler(Some(signal_migration_lock))
                 .unwrap();
-            migrate_schema_transaction(connection, |_| {
+            migrate_schema_transaction(&connection, |_| {
                 MIGRATION_CALLBACK_CALLED.store(true, Ordering::SeqCst);
                 Ok(())
             })
@@ -1631,7 +1660,9 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
         );
 
         writer
-            .execute_batch("PRAGMA user_version = 13; COMMIT;")
+            .execute_batch(&format!(
+                "PRAGMA user_version = {CONTROL_PLANE_SCHEMA_VERSION}; COMMIT;"
+            ))
             .unwrap();
         let version = worker.join().unwrap().unwrap();
 

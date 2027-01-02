@@ -1143,7 +1143,7 @@ cli-status-max-cost-day = {"  "}Max cost/day:      ${$v}
 cli-status-max-cost-month = {"  "}Max cost/month:    ${$v}
 cli-status-spent-today = {"  "}Spent today:       ${$spent} / ${$limit}
 cli-status-spent-month = {"  "}Spent this month:  ${$spent} / ${$limit}
-cli-status-pricing-unavailable = {"  "}⚠ Pricing unavailable for {$count} model(s) ({$tokens} tokens uncosted): {$models}. Recorded spend is understated and daily/monthly caps CANNOT be enforced for these. Add pricing to the active provider profile or supply a catalog entry.
+cli-status-pricing-unavailable = {"  "}⚠ Pricing unavailable for {$count} model(s) ({$tokens} tokens uncosted): {$models}. Recorded spend is understated and daily/monthly caps CANNOT be enforced for these. When a rate is missing, add pricing to the active provider profile or supply a catalog entry. Rates cannot price usage with an unidentified model or unknown chargeability.
 cli-status-otp = {"  "}OTP enabled:       {$v}
 cli-status-estop = {"  "}E-stop enabled:    {$v} (not enforced)
 cli-status-peripherals-enabled = {"  "}Enabled:   {$v}
@@ -2238,6 +2238,9 @@ cli-history-restored = Restored. List versions to undo this change.
 cli-history-purge = Permanently remove all saved versions for both files and disable capture?
 cli-history-purged = History purged. Capture is off.
 cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+delegate-goal-usage-unavailable = Single-call delegation is temporarily unavailable during a Goal because its usage cannot yet be accounted. No request was sent; the Goal can continue.
+delegate-goal-spawn-unavailable = Parallel and background delegation are unavailable during a Goal. No request was sent; the Goal can continue.
+peer-agent-goal-unavailable = Sending to an agent peer is unavailable during a Goal. No request was sent; the Goal can continue.
 
 # A scoped tool process must report its result before an independent operator
 # terminates the daemon. This is an accident guard, not an authorization boundary.

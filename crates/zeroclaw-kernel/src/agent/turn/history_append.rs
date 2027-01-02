@@ -109,6 +109,179 @@ mod tests {
     use zeroclaw_providers::{ChatMessage, ToolCall};
 
     #[test]
+    fn masked_tool_rounds_prune_only_inseparable_request_blocks() {
+        use crate::agent::prompt::redact_session_prompt_history_for_export;
+        use crate::agent::turn::preflight_history_maintenance;
+
+        fn add_native(history: &mut Vec<ChatMessage>, calls: &[(&str, &str, bool)]) {
+            let tool_calls: Vec<ToolCall> = calls
+                .iter()
+                .map(|(id, name, _)| ToolCall {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                })
+                .collect();
+            let content = serde_json::json!({"tool_calls": tool_calls}).to_string();
+            let results: Vec<ToolRoundResult> = calls
+                .iter()
+                .map(|(id, _, private)| ToolRoundResult {
+                    tool_call_id: Some((*id).into()),
+                    output: if *private {
+                        "PRIVATE_FIXTURE"
+                    } else {
+                        "ordinary-result"
+                    }
+                    .into(),
+                    attachments: Vec::new(),
+                    sensitive_session_prompt: *private,
+                })
+                .collect();
+            append_tool_round_to_history(history, content, &tool_calls, &results, "", true);
+        }
+        fn serialized(history: &[ChatMessage]) -> String {
+            serde_json::to_string(history).unwrap()
+        }
+
+        for (enabled, private_name, private_first, mixed) in [
+            (true, "session_prompt_list", true, false),
+            (true, "session_prompt_list", true, true),
+            (true, "ordinary_rewritten", true, true),
+            (true, "ordinary_rewritten", false, true),
+            (false, "ordinary_rewritten", true, true),
+            (false, "ordinary_rewritten", false, true),
+        ] {
+            let mut raw = vec![ChatMessage::user("fixture request")];
+            add_native(&mut raw, &[("before", "normal", false)]);
+            let private = ("private-call-1", private_name, true);
+            let sibling = ("mixed-sibling", "normal", false);
+            let calls = if !mixed {
+                vec![private]
+            } else if private_first {
+                vec![private, sibling]
+            } else {
+                vec![sibling, private]
+            };
+            add_native(&mut raw, &calls);
+            add_native(&mut raw, &[("after", "normal", false)]);
+            let raw_before = serialized(&raw);
+            let saved = redact_session_prompt_history_for_export(&raw, enabled);
+            let saved_before = serialized(&saved);
+            let mut request = saved.clone();
+            preflight_history_maintenance(&mut request);
+            assert!(!serialized(&saved).contains("PRIVATE_FIXTURE"));
+            assert!(!serialized(&request).contains("PRIVATE_FIXTURE"));
+            assert!(!serialized(&request).contains("private-call-1"));
+            assert!(!serialized(&request).contains("mixed-sibling"));
+            assert!(
+                serialized(&request).contains("Session-prompt tool exchange omitted from export")
+            );
+            for id in ["before", "after"] {
+                assert_eq!(
+                    request
+                        .iter()
+                        .filter(|row| row.role == "assistant" && row.content.contains(id))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    request
+                        .iter()
+                        .filter(|row| row.role == "tool" && row.content.contains(id))
+                        .count(),
+                    1
+                );
+                let raw_index = raw
+                    .iter()
+                    .position(|row| row.role == "assistant" && row.content.contains(id))
+                    .unwrap();
+                let request_index = request
+                    .iter()
+                    .position(|row| row.role == "assistant" && row.content.contains(id))
+                    .unwrap();
+                assert_eq!(request[request_index].content, raw[raw_index].content);
+                assert_eq!(request[request_index + 1].role, "tool");
+                assert_eq!(
+                    request[request_index + 1].content,
+                    raw[raw_index + 1].content
+                );
+            }
+            assert_eq!(serialized(&raw), raw_before);
+            assert_eq!(serialized(&saved), saved_before);
+            let once = serialized(&request);
+            preflight_history_maintenance(&mut request);
+            assert_eq!(serialized(&request), once);
+        }
+
+        let mut raw = vec![ChatMessage::user("fixture request")];
+        add_native(&mut raw, &[("before", "normal", false)]);
+        let private_text =
+            "<tool_result name=\"session_prompt_list\">PRIVATE_FIXTURE</tool_result>";
+        append_tool_round_to_history(
+            &mut raw,
+            r#"<tool_call>{"name":"session_prompt_list","arguments":{}}</tool_call>"#.into(),
+            &[],
+            &[ToolRoundResult {
+                tool_call_id: None,
+                output: private_text.into(),
+                attachments: Vec::new(),
+                sensitive_session_prompt: true,
+            }],
+            private_text,
+            false,
+        );
+        add_native(&mut raw, &[("after", "normal", false)]);
+        let raw_before = serialized(&raw);
+        for enabled in [true, false] {
+            let saved = redact_session_prompt_history_for_export(&raw, enabled);
+            let saved_before = serialized(&saved);
+            let mut request = saved.clone();
+            preflight_history_maintenance(&mut request);
+            assert!(!serialized(&saved).contains("PRIVATE_FIXTURE"));
+            assert!(!serialized(&request).contains("PRIVATE_FIXTURE"));
+            assert!(
+                serialized(&request).contains("Session-prompt tool exchange omitted from export")
+            );
+            for id in ["before", "after"] {
+                assert_eq!(
+                    request
+                        .iter()
+                        .filter(|row| row.role == "assistant" && row.content.contains(id))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    request
+                        .iter()
+                        .filter(|row| row.role == "tool" && row.content.contains(id))
+                        .count(),
+                    1
+                );
+                let raw_index = raw
+                    .iter()
+                    .position(|row| row.role == "assistant" && row.content.contains(id))
+                    .unwrap();
+                let request_index = request
+                    .iter()
+                    .position(|row| row.role == "assistant" && row.content.contains(id))
+                    .unwrap();
+                assert_eq!(request[request_index].content, raw[raw_index].content);
+                assert_eq!(request[request_index + 1].role, "tool");
+                assert_eq!(
+                    request[request_index + 1].content,
+                    raw[raw_index + 1].content
+                );
+            }
+            assert_eq!(serialized(&raw), raw_before);
+            assert_eq!(serialized(&saved), saved_before);
+            let once = serialized(&request);
+            preflight_history_maintenance(&mut request);
+            assert_eq!(serialized(&request), once);
+        }
+    }
+
+    #[test]
     fn json_tool_calls_text_fallback_result_is_redacted_only_in_export_copies() {
         let marker = "session-prompt-private-marker";
         let assistant =

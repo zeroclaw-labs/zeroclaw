@@ -127,7 +127,26 @@ fn unpriced_status_fixture_warns_for_its_tokens() {
     assert!(stdout.contains("Spent today:       $0.0000 / $10.00"));
     assert!(stderr.contains("Pricing unavailable for 1 model(s) (150 tokens uncosted)"));
     assert!(stderr.contains("unpriced-model"));
-    assert!(stderr.contains("Add pricing to the active provider profile"));
+    assert!(stderr.contains("When a rate is missing, add pricing to the active provider profile"));
+    assert!(
+        stderr.contains(
+            "Rates cannot price usage with an unidentified model or unknown chargeability."
+        )
+    );
+}
+
+#[test]
+fn status_caps_unpriced_tokens_across_distinct_models() {
+    let output = run_status(&[
+        usage_record_with_unpriced_tokens("first", 7, 0, 0.0, 7),
+        usage_record_with_unpriced_tokens("second", u64::MAX, 0, 0.0, u64::MAX),
+    ]);
+    let (_, stderr) = output_text(&output);
+    assert!(stderr.contains(&format!(
+        "Pricing unavailable for 2 model(s) ({} tokens uncosted)",
+        u64::MAX
+    )));
+    assert!(stderr.contains("first") && stderr.contains("second"));
 }
 
 #[test]

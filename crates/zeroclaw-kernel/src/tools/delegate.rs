@@ -3323,6 +3323,26 @@ impl Tool for DelegateTool {
             source.require_installed()?;
         }
 
+        // Spawned tasks do not inherit the Goal's task-local accounting scope.
+        // Restore only if Goal policy permits them and each child is admitted
+        // and settled exactly once against the parent Goal.
+        let spawned = args
+            .get("parallel")
+            .is_some_and(serde_json::Value::is_array)
+            || args.get("background").and_then(serde_json::Value::as_bool) == Some(true);
+        if spawned
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-spawn-unavailable",
+                )),
+            });
+        }
+
         // --- Parallel mode ---
         if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
             return self.execute_parallel(parallel_agents, &args).await;
@@ -3691,6 +3711,20 @@ impl DelegateTool {
         agentic: bool,
         admission: DelegateAdmission,
     ) -> anyhow::Result<ToolResult> {
+        // The single-call path opens its own collector, which would shadow an
+        // admitted outer collector rather than settle usage to the Goal.
+        if !agentic
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-usage-unavailable",
+                )),
+            });
+        }
         // Create model_provider for this agent
         let (model_provider, provider_type, model) = match self.build_target_provider_from_config(
             agent_name,
@@ -5636,7 +5670,10 @@ impl DelegateTool {
         .await
     }
 
-    async fn execute_agentic_with_admission(
+    /// Builds the child turn's future directly in its heap pin. Unoptimized
+    /// builds reserve frame space for by-value futures, and this step stays
+    /// live beneath each nested delegate turn. Construction runs no child work.
+    fn execute_agentic_with_admission(
         &self,
         agent_name: &str,
         agent_config: &AliasedAgentConfig,
@@ -5647,8 +5684,8 @@ impl DelegateTool {
         temperature: Option<f64>,
         admission: DelegateAdmission,
         target_config: Option<&Config>,
-    ) -> anyhow::Result<ToolResult> {
-        self.execute_agentic_with_approval_registry(
+    ) -> std::pin::Pin<Box<impl Future<Output = anyhow::Result<ToolResult>>>> {
+        Box::pin(self.execute_agentic_with_approval_registry(
             agent_name,
             agent_config,
             provider_type,
@@ -5661,8 +5698,7 @@ impl DelegateTool {
                 target_config,
                 registry: &crate::agent::loop_::live_approval_channel_registry,
             },
-        )
-        .await
+        ))
     }
 
     async fn execute_agentic_with_approval_registry(
@@ -20695,6 +20731,47 @@ mod tests {
             .clone()
     }
 
+    #[test]
+    fn agentic_delegate_future_does_not_inline_the_child_turn() {
+        // Nested delegate turns must not retain the whole child future inline
+        // in every forwarding frame on the executor's stack.
+        let temp = TempDir::new().unwrap();
+        let config = bounded_subdelegation_fixture(
+            &temp,
+            "http://127.0.0.1:9",
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            3,
+            true,
+            false,
+        );
+        let tool = bounded_subdelegation_tool(&config);
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let future = tool.execute_agentic_with_admission(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "run",
+            None,
+            DelegateAdmission::Required,
+            None,
+        );
+        let size = std::mem::size_of_val(&future);
+        drop(future);
+        assert!(provider.tool_message().is_none());
+        assert!(
+            size <= 2 * std::mem::size_of::<usize>(),
+            "agentic delegation future is {size} bytes"
+        );
+    }
+
     #[tokio::test]
     async fn bounded_delegate_stripped_when_target_policy_forbids_delegation() {
         // Regression guard for the bounded-gating default: a target whose risk
@@ -24335,6 +24412,68 @@ command = "rm independent-delegate-marker"
     }
 
     #[tokio::test]
+    async fn single_call_delegate_refuses_unaccounted_goal_before_request() {
+        let (primary, primary_requests) = start_failing_chat_server(503).await;
+        let backup = start_final_chat_server(vec!["unexpected"]).await;
+        let (config, _fixture_dir) =
+            fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), false);
+        let tool = fallback_delegate_tool(config, None);
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            tool.execute(json!({"agent": "target", "prompt": "respond"})),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let collector = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            collector.scope(tool.execute(json!({"agent": "target", "prompt": "respond"}))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !result.success,
+            "an outer collector cannot account a private child scope"
+        );
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn spawned_delegate_refuses_unaccounted_goal_before_request() {
+        for agentic in [false, true] {
+            let (primary, primary_requests) = start_failing_chat_server(503).await;
+            let backup = start_final_chat_server(vec!["unexpected"]).await;
+            let (config, _fixture_dir) =
+                fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), agentic);
+            let tool = fallback_delegate_tool(config, None);
+            for args in [
+                json!({"agent": "target", "prompt": "respond", "background": true}),
+                json!({"parallel": ["target"], "prompt": "respond"}),
+            ] {
+                let result =
+                    zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args))
+                        .await
+                        .unwrap();
+                assert!(!result.success, "agentic={agentic}: {result:?}");
+                assert!(result.error.unwrap().contains("No request was sent"));
+                assert_eq!(
+                    primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn non_agentic_delegate_preserves_generic_fallback_warning() {
         let (primary, primary_requests) = start_failing_chat_server(503).await;
         let backup = start_final_chat_server(vec!["non-agentic fallback reply"]).await;
@@ -27004,6 +27143,216 @@ command = "rm independent-delegate-marker"
         assert_eq!(wire.lock().unwrap().len(), 2, "the target was asked again");
     }
 
+    #[tokio::test]
+    async fn goal_delegate_preserves_live_policy_and_accounted_foreground() {
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalOperationAccountingFactory,
+        };
+        use zeroclaw_goal::task::{GoalAccountingState, GoalTaskRegistry};
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(async {
+                let (server, wire) = start_scripted_chat_server(&[usage_completion("done")]).await;
+                let (fixture, live, delegate_tasks) =
+                    nested_delegate_cost_fixture_with_live_config(
+                        server.uri.clone(),
+                        server.uri.clone(),
+                        0,
+                    )
+                    .await;
+                let (goal_store, factory, tracker, scope, directory) =
+                    crate::goal_accounting::tests::fixture().await;
+                let scope = scope
+                    .for_session(
+                        &zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap(),
+                    )
+                    .unwrap();
+                let accountant = factory.for_scope(scope.clone());
+                let original = live.snapshot();
+                let assert_no_work = || async {
+                    assert!(wire.lock().unwrap().is_empty());
+                    for agent in ["caller", "target", "target2"] {
+                        assert!(
+                            delegate_tasks
+                                .list_by_agent(agent)
+                                .await
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                    assert!(!fixture.tool.results_dir().exists());
+                    assert!(!directory.path().join("state/costs.jsonl").exists());
+                    assert_eq!(
+                        tracker
+                            .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                            .unwrap()
+                            .0,
+                        0
+                    );
+                    let goal = goal_store
+                        .get_goal_task(scope.task_id())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+                    assert!(goal.pending_call_id.is_none());
+                    assert!(goal.pending_call_epoch.is_none());
+                };
+
+                let mut disabled = original.clone();
+                disabled.agents.get_mut("caller").unwrap().enabled = false;
+                live.publish(live.next_revision().unwrap(), disabled)
+                    .unwrap();
+                let refused = GOAL_OPERATION_ACCOUNTING
+                    .scope(
+                        Some(Arc::clone(&accountant)),
+                        zeroclaw_providers::dispatch::scope_goal_tool_usage(fixture.tool.execute(
+                            json!({"agent":"target", "prompt":"check", "background":true}),
+                        )),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    refused.downcast_ref(),
+                    Some(&DispatchPolicyError::BindingChanged)
+                );
+                let listed = GOAL_OPERATION_ACCOUNTING
+                    .scope(
+                        Some(Arc::clone(&accountant)),
+                        zeroclaw_providers::dispatch::scope_goal_tool_usage(
+                            fixture.tool.execute(json!({"action":"list_results"})),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(listed.success, "{listed:?}");
+                assert_no_work().await;
+
+                live.publish(live.next_revision().unwrap(), original.clone())
+                    .unwrap();
+                let spawn_error =
+                    crate::i18n::get_required_cli_string("delegate-goal-spawn-unavailable");
+                for args in [
+                    json!({"agent":"target", "prompt":"check", "background":true}),
+                    json!({"parallel":["target"], "prompt":"check"}),
+                ] {
+                    let result = GOAL_OPERATION_ACCOUNTING
+                        .scope(Some(Arc::clone(&accountant)), fixture.tool.execute(args))
+                        .await
+                        .unwrap();
+                    assert!(!result.success, "{result:?}");
+                    assert_eq!(result.error.as_deref(), Some(spawn_error.as_str()));
+                    assert_no_work().await;
+                }
+
+                let request = json!({"agent":"target", "prompt":"check"});
+                let result = GOAL_OPERATION_ACCOUNTING
+                    .scope(
+                        Some(Arc::clone(&accountant)),
+                        zeroclaw_providers::dispatch::scope_goal_tool_usage(
+                            fixture.tool.execute(request.clone()),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    result.success && result.output.contains("done"),
+                    "{result:?}"
+                );
+                assert_eq!(wire.lock().unwrap().len(), 1);
+                let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+                    std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row.task_id.as_deref(), Some("goal-accounting"));
+                assert_eq!(
+                    row.conversation_id.as_deref(),
+                    Some("matrix_goal-accounting")
+                );
+                assert_eq!(row.provider_ref.as_deref(), Some("ollama.default"));
+                assert_eq!(row.usage.model, "delegate-cost-model");
+                assert_eq!(
+                    (
+                        row.usage.input_tokens,
+                        row.usage.output_tokens,
+                        row.usage.total_tokens
+                    ),
+                    (1000, 200, 1200)
+                );
+                assert!(!row.usage.pricing_available);
+                assert_eq!(row.usage.unpriced_tokens, 1200);
+                assert!(read_agent_cost(&fixture.data_dir, "target").is_none());
+                assert!(read_agent_cost(&fixture.data_dir, "target2").is_none());
+                let totals = tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap();
+                assert_eq!(totals, (1200, 0.0, false));
+                let goal = goal_store
+                    .get_goal_task(scope.task_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+                assert!(goal.pending_call_id.is_none());
+                assert!(goal.pending_call_epoch.is_none());
+
+                let mut changed = original;
+                changed
+                    .agents
+                    .get_mut("target")
+                    .unwrap()
+                    .skill_bundles
+                    .push("new".into());
+                live.publish(live.next_revision().unwrap(), changed)
+                    .unwrap();
+                let refused = GOAL_OPERATION_ACCOUNTING
+                    .scope(
+                        Some(Arc::clone(&accountant)),
+                        zeroclaw_providers::dispatch::scope_goal_tool_usage(
+                            fixture.tool.execute(request),
+                        ),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    refused.downcast_ref(),
+                    Some(&DispatchPolicyError::BindingChanged)
+                );
+                assert_eq!(wire.lock().unwrap().len(), 1);
+                assert_eq!(
+                    tracker
+                        .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                        .unwrap(),
+                    totals
+                );
+                assert_eq!(
+                    std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1
+                );
+                let goal = goal_store
+                    .get_goal_task(scope.task_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+                assert!(goal.pending_call_id.is_none());
+                assert!(goal.pending_call_epoch.is_none());
+                assert!(!zeroclaw_providers::dispatch::goal_tool_usage_required());
+                assert!(!crate::agent::cost::goal_operation_accounting_is_scoped());
+            }),
+        )
+        .await
+        .expect("live policy and Goal accounting must complete");
+    }
+
     /// An agent created while a session is open is missing from the config the
     /// session was built from. Its admission says what it may do, and the
     /// caller keeps the ceiling it was built with.
@@ -27894,6 +28243,96 @@ command = "rm independent-delegate-marker"
         fn alias(&self) -> &str {
             "ToolCallsThenFinalModelProvider"
         }
+    }
+
+    struct GoalConversationModelProvider;
+
+    #[async_trait]
+    impl ModelProvider for GoalConversationModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".to_owned())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some("done".to_owned()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for GoalConversationModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "GoalConversationModelProvider"
+        }
+    }
+
+    #[tokio::test]
+    async fn agentic_goal_delegate_records_originating_conversation() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let (_store, factory, _tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
+        let accountant = factory.for_scope(scope);
+        let (server, _requests) = start_usage_chat_server(1).await;
+        let fixture =
+            delegate_cost_fixture_opts(server.uri.clone(), 1000.0, false, 500, true).await;
+        let target = fixture.config.agents.get("target").cloned().unwrap();
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                fixture.tool.execute_agentic(
+                    "target",
+                    &target,
+                    "fallback",
+                    "model",
+                    &GoalConversationModelProvider,
+                    "respond",
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+            std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
     }
 
     #[tokio::test]
