@@ -310,6 +310,16 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_olostep() {
+        for alias in ["olostep", " Olostep ", "olostep-search", "olostep_search"] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Olostep);
+            assert_eq!(resolved.canonical_provider, "olostep");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_exa() {
         for alias in ["exa", " Exa ", "exa-search", "exa_search"] {
             let resolved = resolve_web_search_provider(alias);

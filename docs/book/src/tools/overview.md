@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo HTML (default, no key), DuckDuckGo Lite (no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Codex (opt-in subscription), or AI/ML API |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo HTML (default, no key), DuckDuckGo Lite (no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Olostep, Codex (opt-in subscription), or AI/ML API |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -427,6 +427,30 @@ rejects `contents.summary`, `outputSchema`, `subpages` and freshness
 parameters. Selecting this provider sends search queries to a third-party
 service. It does not change the default provider and is not used as an
 automatic fallback.
+
+### Olostep provider
+
+[Olostep search](https://docs.olostep.com/features/search) is an explicit,
+opt-in backend for `web_search_tool` that returns ranked web results with title,
+URL, and a page excerpt:
+
+```toml
+[web_search]
+search_provider = "olostep"
+olostep_api_key = "..."
+```
+
+The query and the configured result limit (at most 25) are sent to
+`https://api.olostep.com/v1/searches`, with the key only in the `Authorization`
+header. Long excerpts are shortened like those of every other provider.
+Selecting this provider sends search queries to a third-party service. It does
+not change the default provider and is not used as an automatic fallback.
+
+Live check, with `OLOSTEP_API_KEY` exported:
+
+```bash
+cargo test -p zeroclaw-tools --features tools-external --lib olostep_live -- --ignored --nocapture
+```
 
 ### Autom provider
 

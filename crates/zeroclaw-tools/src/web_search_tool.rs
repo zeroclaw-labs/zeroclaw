@@ -3,6 +3,7 @@ mod autom;
 mod contextdev;
 mod duckduckgo_lite;
 mod exa;
+mod olostep;
 mod parallel;
 mod perplexity;
 mod searchapi;
@@ -267,14 +268,14 @@ impl SerplyConfigParseFailure {
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
 /// (Google web results, requires API key), TinyFish (requires API key), Perplexity,
-/// DeepSeek (requires API key), Exa (requires API key), and the AI/ML API
+/// DeepSeek (requires API key), Exa (requires API key), Olostep (requires API key), and the AI/ML API
 /// Toolbox (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Exa and AI/ML API keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Exa, Olostep and AI/ML API keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
@@ -286,7 +287,8 @@ impl SerplyConfigParseFailure {
 /// `ZEROCLAW_web_search__searchapi_api_key`,
 /// `ZEROCLAW_web_search__tinyfish_api_key`,
 /// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`,
-/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__aimlapi_api_key`):
+/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__olostep_api_key`,
+/// `ZEROCLAW_web_search__aimlapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the tool uses the effective override instead of
 /// the on-disk field for the lifetime of the process.
@@ -377,6 +379,10 @@ pub struct WebSearchTool {
     /// `[web_search] exa_search_type` is resolved from `config.toml` at use
     /// time.
     exa_search_type_override: Option<Option<String>>,
+    /// Effective Olostep credential when `ZEROCLAW_web_search__olostep_api_key`
+    /// is applied by the config loader, with the same states as
+    /// `firecrawl_api_key_override`.
+    olostep_api_key_override: Option<Option<String>>,
     /// Effective AI/ML API credential when `ZEROCLAW_web_search__aimlapi_api_key`
     /// is applied by the config loader. Same shape and contract as
     /// `firecrawl_api_key_override`.
@@ -448,6 +454,7 @@ impl WebSearchTool {
         .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
         .with_exa_api_key_override(Self::exa_api_key_override(config))
         .with_exa_search_type_override(Self::exa_search_type_override(config))
+        .with_olostep_api_key_override(Self::olostep_api_key_override(config))
         .with_aimlapi_api_key_override(Self::aimlapi_api_key_override(config));
 
         tool.deepseek_api_key_override = config
@@ -491,6 +498,7 @@ impl WebSearchTool {
             perplexity_api_key_override: None,
             exa_api_key_override: None,
             exa_search_type_override: None,
+            olostep_api_key_override: None,
             deepseek_api_key_override: None,
             aimlapi_api_key_override: None,
         }
@@ -595,6 +603,7 @@ impl WebSearchTool {
             perplexity_api_key_override: None,
             exa_api_key_override: None,
             exa_search_type_override: None,
+            olostep_api_key_override: None,
             deepseek_api_key_override: None,
             aimlapi_api_key_override: None,
         }
@@ -3519,6 +3528,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
             WebSearchProviderRoute::Exa => self.search_exa(query).await?,
+            WebSearchProviderRoute::Olostep => self.search_olostep(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
             WebSearchProviderRoute::SearchApi => self.search_searchapi(query).await?,
@@ -9586,6 +9596,7 @@ autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
 searchapi_api_key = "searchapi-from-disk"
 tinyfish_api_key = "tinyfish-from-disk"
+olostep_api_key = "olostep-from-disk"
 specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
 aimlapi_api_key = "aimlapi-from-disk"
@@ -9625,6 +9636,7 @@ aimlapi_api_key = "aimlapi-from-disk"
             ("sofya", required(tool.resolve_sofya_api_key())),
             ("searchapi", required(tool.resolve_searchapi_api_key())),
             ("tinyfish", required(tool.resolve_tinyfish_api_key())),
+            ("olostep", required(tool.resolve_olostep_api_key())),
             ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
             ("aimlapi", required(tool.resolve_aimlapi_api_key())),
