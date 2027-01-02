@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Clock,
@@ -177,7 +177,7 @@ import EntityLink from "@/components/EntityLink";
 import EntityEnabledToggle from "@/components/EntityEnabledToggle";
 import { useSSE } from "@/hooks/useSSE";
 import { usePolling } from "@/hooks/usePolling";
-import { t } from "@/lib/i18n";
+import { t, type TranslationKey } from "@/lib/i18n";
 import { StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
 
 type TabId =
@@ -395,7 +395,7 @@ function readinessLabel(state: ChannelReadinessState): string {
 // Label keys resolved at render; the second tuple element is the readiness
 // field the row reads.
 const CHANNEL_READINESS_ROWS: Array<[
-  string,
+  TranslationKey,
   'enabled' | 'bound_to_agent' | 'authenticated' | 'listening',
 ]> = [
   ['dashboard.readiness.enabled', 'enabled'],
@@ -423,9 +423,9 @@ const STATUS_CARDS = [
     getValue: (s: StatusResponse) => `:${s.gateway_port}`,
     getSub: (_s: StatusResponse) => "",
   },
-];
+] as const;
 
-const TABS: { id: TabId; labelKey: string; icon: typeof LayoutDashboard }[] = [
+const TABS: { id: TabId; labelKey: TranslationKey; icon: typeof LayoutDashboard }[] = [
   { id: "overview", labelKey: "dashboard.tab_overview", icon: LayoutDashboard },
   { id: "sessions", labelKey: "dashboard.tab_sessions", icon: Users },
   { id: "channels", labelKey: "dashboard.tab_channels", icon: Wifi },
@@ -982,7 +982,7 @@ type SessionSort =
   | "messages-desc"
   | "messages-asc";
 
-const SESSION_SORT_OPTIONS: { value: SessionSort; labelKey: string }[] = [
+const SESSION_SORT_OPTIONS: { value: SessionSort; labelKey: TranslationKey }[] = [
   { value: "activity-desc", labelKey: "dashboard.sort.recent_activity" },
   { value: "activity-asc", labelKey: "dashboard.sort.oldest_activity" },
   { value: "created-desc", labelKey: "dashboard.sort.newest_first" },
@@ -1033,30 +1033,41 @@ function SessionsTab() {
   const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
 
   const { events } = useSSE({
-    filterTypes: ["session_update", "session_created", "session_closed"],
-    autoConnect: true,
+    filterTypes: [
+      "agent_end",
+      "session_update",
+      "session_created",
+      "session_closed",
+    ],
+    // The observer also reports agent_end, but the gateway sends its own
+    // frame after persisting the conversation. Refresh on that one.
+    acceptEvent: (event) =>
+      event.type !== "agent_end" || event.source !== "observability",
+    maxEvents: 1,
   });
+  const listRequest = useRef<AbortController | null>(null);
+  const [deleteRevision, setDeleteRevision] = useState(0);
 
-  const loadSessions = useCallback(() => {
-    getSessions()
+  useEffect(() => {
+    // Share the initial GET, but don't coalesce a refresh with a read that
+    // started before the turn or deletion finished.
+    const request = new AbortController();
+    listRequest.current = request;
+    const refresh = events.length > 0 || deleteRevision > 0;
+    getSessions(refresh ? request.signal : undefined)
       .then((data) => {
+        if (request.signal.aborted) return;
         setSessions(data);
+        setError(null);
         setLoading(false);
       })
       .catch((err) => {
+        if (request.signal.aborted) return;
         setError(err.message);
         setLoading(false);
       });
-  }, []);
-
-  useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
-
-  useEffect(() => {
-    if (events.length === 0) return;
-    loadSessions();
-  }, [events.length, loadSessions]);
+    return () => request.abort();
+  }, [events, deleteRevision]);
 
   const knownAgents = useMemo(() => {
     const s = new Set<string>();
@@ -1137,6 +1148,10 @@ function SessionsTab() {
     setDeleting(session.session_key);
     try {
       await deleteSession(session.session_key);
+      // Discard any pre-delete read, then fetch again so a concurrent
+      // turn in another chat is still reflected in the list.
+      listRequest.current?.abort();
+      setDeleteRevision((revision) => revision + 1);
       setSessions((prev) =>
         prev.filter((s) => s.session_key !== session.session_key),
       );
@@ -2073,7 +2088,7 @@ function HealthTab({ status }: { status: StatusResponse }) {
 
 // Cost dashboard: per-day totals plus per-agent and per-model rollups
 // with input / output / cached token splits. Both rollups are daily-scoped
-const COST_WINDOW_OPTIONS: { value: CostWindow; labelKey: string }[] = [
+const COST_WINDOW_OPTIONS: { value: CostWindow; labelKey: TranslationKey }[] = [
   { value: "today", labelKey: "dashboard.cost.today" },
   { value: "7d", labelKey: "dashboard.cost.last_7_days" },
   { value: "30d", labelKey: "dashboard.cost.last_30_days" },
@@ -2279,7 +2294,7 @@ function CostTab({
 
 type MemorySort = "newest" | "oldest" | "key-asc" | "key-desc";
 
-const MEMORY_SORT_OPTIONS: { value: MemorySort; labelKey: string }[] = [
+const MEMORY_SORT_OPTIONS: { value: MemorySort; labelKey: TranslationKey }[] = [
   { value: "newest", labelKey: "dashboard.mem.sort.newest" },
   { value: "oldest", labelKey: "dashboard.mem.sort.oldest" },
   { value: "key-asc", labelKey: "dashboard.mem.sort.key_asc" },

@@ -15282,7 +15282,10 @@ impl RpcDispatcher {
 
     fn handle_quickstart_state(&self) -> RpcResult {
         let cfg = self.ctx.config.read().clone();
-        to_result(crate::quickstart::snapshot_state(&cfg))
+        to_result(crate::quickstart::snapshot_state(
+            &cfg,
+            self.ctx.channel_available,
+        ))
     }
 
     fn handle_quickstart_fields(&self, params: &Value) -> RpcResult {
@@ -15300,6 +15303,7 @@ impl RpcDispatcher {
             &req.submission,
             &cfg,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
         ) {
             Ok(()) => QuickstartValidateResult::Ok,
             Err(errors) => QuickstartValidateResult::Errors { errors },
@@ -16165,6 +16169,7 @@ impl RpcDispatcher {
             req.submission,
             &mut working,
             crate::quickstart::Surface::Tui,
+            self.ctx.channel_available,
             &|staged| {
                 self.ctx
                     .auth
@@ -35137,6 +35142,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickstart_rpc_rejects_unavailable_matrix_without_publishing_or_reloading() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
+        let mut ctx =
+            RpcContext::minimal_with_reload_controls(config, sessions, None, Some(reload_tx));
+        Arc::get_mut(&mut ctx).unwrap().channel_available = |kind| kind == "telegram";
+        let revision = ctx.config.revision();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher =
+            RpcDispatcher::new(ctx, tx, "test-peer-quickstart-availability:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+        let state = dispatcher.handle_quickstart_state().unwrap();
+        assert_eq!(state["channel_types"].as_array().unwrap().len(), 1);
+        assert_eq!(state["channel_types"][0]["kind"], "telegram");
+        let mut submission = quickstart_apply_test_submission();
+        submission
+            .channels
+            .push(zeroclaw_config::presets::SelectorChoice::Fresh(
+                zeroclaw_config::presets::ChannelQuickStart {
+                    channel_type: "matrix".into(),
+                    alias: "room".into(),
+                    fields: Default::default(),
+                },
+            ));
+        let params = json!({ "submission": submission });
+        let validated = dispatcher.handle_quickstart_validate(&params).unwrap();
+        let applied = dispatcher.handle_quickstart_apply(&params).await.unwrap();
+        assert_eq!(validated["errors"][0]["field"], "channels[0].channel_type");
+        assert_eq!(validated["errors"], applied["errors"]);
+        assert_eq!(dispatcher.ctx.config.revision(), revision);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(!*reload_rx.borrow());
+    }
+
+    #[tokio::test]
     async fn quickstart_apply_shuts_down_gateway_before_daemon_reload() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -37725,6 +37779,7 @@ mod tests {
                     "delegate",
                     "sessions_list",
                     "sessions_history",
+                    "sessions_search",
                     "sessions_current",
                     "sessions_send",
                 ]
@@ -42752,6 +42807,456 @@ mod tests {
         assert!(store.load_session(failed_sid).unwrap().unwrap().messages.iter().any(|message| matches!(message, ConversationMessage::Chat(chat) if chat.content == "question")));
     }
 
+    /// A Code/ACP turn that streams text and completes tool work, then dies
+    /// on the next daily-budget check, must restore that progress after
+    /// reopen without duplicating it or replaying unsafe tool state.
+    #[tokio::test]
+    async fn acp_budget_exceeded_turn_restores_checkpointed_progress() {
+        use zeroclaw_config::cost::types::TokenUsage;
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        struct BudgetTripProvider {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            tracker: Arc<zeroclaw_config::cost::tracker::CostTracker>,
+            requests: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for BudgetTripProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "budget-trip-provider"
+            }
+        }
+
+        impl BudgetTripProvider {
+            fn next_response(
+                &self,
+                request: &zeroclaw_providers::ChatRequest<'_>,
+            ) -> zeroclaw_providers::ChatResponse {
+                let seen = request
+                    .messages
+                    .iter()
+                    .map(|message| format!("{}:{}", message.role, message.content))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.requests.lock().unwrap().push(seen);
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if call <= 2 {
+                    if call == 2 {
+                        self.tracker
+                            .record_usage(TokenUsage::new(
+                                "test-model",
+                                1_000_000,
+                                0,
+                                0,
+                                3.0,
+                                0.0,
+                                0.0,
+                            ))
+                            .unwrap();
+                    }
+                    let (name, arguments) = if call == 2 {
+                        ("huge_output", json!({}).to_string())
+                    } else {
+                        (
+                            "calculator",
+                            json!({"function":"add","values":[call, 1]}).to_string(),
+                        )
+                    };
+                    return zeroclaw_providers::ChatResponse {
+                        text: Some(format!("visible progress {call}")),
+                        tool_calls: vec![zeroclaw_providers::ToolCall {
+                            id: format!("budget-call-{call}"),
+                            name: name.into(),
+                            arguments,
+                            extra_content: None,
+                        }],
+                        usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                            input_tokens: Some(11),
+                            output_tokens: Some(4),
+                            ..Default::default()
+                        }),
+                        reasoning_content: Some("hidden reasoning".into()),
+                    };
+                }
+                zeroclaw_providers::ChatResponse {
+                    text: Some("continued after restore".into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl zeroclaw_api::model_provider::ModelProvider for BudgetTripProvider {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+
+            fn supports_streaming(&self) -> bool {
+                true
+            }
+
+            fn supports_streaming_tool_events(&self) -> bool {
+                true
+            }
+
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("unused".into())
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_providers::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                Ok(self.next_response(&request))
+            }
+
+            fn stream_chat(
+                &self,
+                request: zeroclaw_providers::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+                _options: zeroclaw_providers::traits::StreamOptions,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                zeroclaw_providers::traits::StreamResult<zeroclaw_providers::traits::StreamEvent>,
+            > {
+                use futures_util::StreamExt as _;
+
+                let response = self.next_response(&request);
+                let mut events = Vec::new();
+                if let Some(text) = response.text {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
+                        zeroclaw_providers::traits::StreamChunk::delta(text),
+                    )));
+                }
+                if let Some(reasoning) = response.reasoning_content {
+                    events.push(Ok(
+                        zeroclaw_providers::traits::StreamEvent::ReasoningFinalized(reasoning),
+                    ));
+                }
+                for call in response.tool_calls {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::ToolCall(call)));
+                }
+                if let Some(usage) = response.usage {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::Usage(usage)));
+                }
+                events.push(Ok(zeroclaw_providers::traits::StreamEvent::Final));
+                futures_util::stream::iter(events).boxed()
+            }
+        }
+
+        struct HugeOutputTool;
+
+        #[async_trait::async_trait]
+        impl zeroclaw_api::tool::Tool for HugeOutputTool {
+            fn name(&self) -> &str {
+                "huge_output"
+            }
+
+            fn description(&self) -> &str {
+                "returns a tool result larger than the ACP persistence bound"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+            ) -> anyhow::Result<crate::tools::ToolResult> {
+                Ok(crate::tools::ToolResult {
+                    success: true,
+                    output: "H".repeat(16 * 1024 + 64).into(),
+                    error: None,
+                })
+            }
+        }
+
+        zeroclaw_api::mock_tool_attribution!(HugeOutputTool);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config.cost.enabled = true;
+        config.cost.daily_limit_usd = 1.0;
+        config.reliability.provider_retries = 0;
+        config.reliability.provider_backoff_ms = 1;
+        let data_dir = config.data_dir.clone();
+        let tracker = Arc::new(
+            zeroclaw_config::cost::tracker::CostTracker::new(config.cost.clone(), tmp.path())
+                .unwrap(),
+        );
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let chat_backend =
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&data_dir).unwrap());
+        let acp_store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap());
+        let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
+        let authority = crate::LiveConfigAuthority::for_tests(config);
+        let ctx = Arc::new(RpcContext {
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
+            agent_lifecycle: authority.agent_lifecycle(),
+            channel_generation_control: None,
+            channel_available: |_| false,
+            sessions: Arc::clone(&sessions),
+            session_backend: Some(
+                chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+            ),
+            gateway_sessions: None,
+            memory: None,
+            cost_tracker: Some(Arc::clone(&tracker)),
+            event_tx: None,
+            event_history: None,
+            subscriptions: Arc::new(crate::rpc::subscription::SubscriptionHub::new()),
+            reload_tx: None,
+            gateway_shutdown_tx: None,
+            approval_pending: Arc::new(crate::rpc::context::ApprovalPendingMap::default()),
+            tui_registry: Arc::new(crate::rpc::tui_identity::TuiRegistry::new_unsigned()),
+            acp_session_store: Some(Arc::clone(&acp_store)),
+            expect_both_session_stores: false,
+            sop_engine: None,
+            sop_driver_handles: None,
+            sop_audit: None,
+            hooks: None,
+            config_commit_pause: None,
+            cert_audit: None,
+            auth,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-budget-restore".into());
+        dispatcher.set_authenticated_for_test();
+
+        let sid = "budget-restore";
+        acp_store
+            .create_session(sid, "test-agent", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(BudgetTripProvider {
+                calls: Arc::clone(&calls),
+                tracker: Arc::clone(&tracker),
+                requests: Arc::clone(&requests),
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![
+                    Box::new(crate::tools::CalculatorTool::new()),
+                    Box::new(HugeOutputTool),
+                ],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .agent_alias("test-agent".into())
+            .model_provider_name("openai.test-provider".into())
+            .model_name("test-model".into())
+            .build()
+            .unwrap();
+        sessions
+            .insert(
+                sid.into(),
+                crate::rpc::session::RpcSession::new(
+                    agent,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    crate::rpc::types::ChatMode::Acp,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let prompt_result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            dispatcher.handle_session_prompt(&json!({
+                "session_id": sid,
+                "prompt": "investigate the budget restore path",
+            })),
+        )
+        .await
+        .expect("budget-rejected turn must finish");
+        let error = prompt_result.expect_err("the next provider call must hit the daily budget");
+        assert!(
+            error.message.contains("Budget exceeded"),
+            "budget rejection must surface to the client: {error:?}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "two tool iterations must complete before the budget check rejects the next call"
+        );
+        assert!(
+            sessions.get_agent(sid).await.is_none(),
+            "failed ACP turns drop the live owner so restore must recover durable state"
+        );
+        assert!(
+            acp_store
+                .load_session(sid)
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty(),
+            "progress stays in the unfinished checkpoint until restore"
+        );
+
+        let reopened = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
+        assert!(
+            reopened
+                .load_session(sid)
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty(),
+            "a restarted store must still see the unfinished checkpoint, not durable rows"
+        );
+        assert!(
+            reopened
+                .recover_turn_checkpoint(
+                    sid,
+                    &crate::i18n::get_required_cli_string("turn-stream-interrupted"),
+                )
+                .unwrap(),
+            "reopening the persisted session must recover the budget-failed checkpoint"
+        );
+
+        let first_restore = dispatcher
+            .handle_session_messages_for_test(&json!({"session_id": sid}))
+            .await
+            .expect("session restore must recover the budget-failed turn");
+        let restored = first_restore["messages"].to_string();
+        assert!(
+            restored.contains("investigate the budget restore path"),
+            "restored transcript must keep the accepted prompt: {restored}"
+        );
+        assert!(
+            restored.contains("visible progress 1") && restored.contains("visible progress 2"),
+            "restored transcript must keep streamed assistant text: {restored}"
+        );
+        let first_call = restored
+            .find("budget-call-1")
+            .expect("restored transcript must keep the first completed tool call");
+        let second_call = restored
+            .find("budget-call-2")
+            .expect("restored transcript must keep the second completed tool call");
+        assert!(
+            first_call < second_call,
+            "completed tool calls must retain their order: {restored}"
+        );
+        assert!(
+            restored.contains("calculator") && restored.contains("huge_output"),
+            "restored transcript must keep completed tool activity: {restored}"
+        );
+        assert!(
+            restored.contains("[stream interrupted]"),
+            "restored transcript must mark the failed turn interrupted: {restored}"
+        );
+        assert!(
+            !restored.contains("hidden reasoning"),
+            "hidden reasoning must not become durable: {restored}"
+        );
+        assert!(
+            !restored.to_ascii_lowercase().contains("approval"),
+            "approval prompts must not become newly durable: {restored}"
+        );
+        assert!(
+            restored.contains("…[truncated]"),
+            "persisted tool output must stay bounded: {restored}"
+        );
+        assert!(
+            !restored.contains(&"H".repeat(16 * 1024 + 64)),
+            "the unbounded tool result must not be stored in full: {restored}"
+        );
+
+        let second_restore = dispatcher
+            .handle_session_messages_for_test(&json!({"session_id": sid}))
+            .await
+            .expect("repeated restore must stay idempotent");
+        assert_eq!(
+            first_restore["messages"], second_restore["messages"],
+            "reopening twice must not duplicate recovered transcript entries"
+        );
+
+        let durable = acp_store.load_session(sid).unwrap().unwrap();
+        let provider_history =
+            zeroclaw_infra::acp_session_store::AcpSessionStore::provider_safe_history(
+                &durable.messages,
+            );
+        let provider_json = serde_json::to_string(&provider_history).unwrap();
+        assert!(
+            provider_json.contains("budget-call-1") && provider_json.contains("budget-call-2"),
+            "provider replay must keep completed tool pairs: {provider_json}"
+        );
+        assert!(
+            !provider_json.contains("budget-call-3"),
+            "unmatched native tool exchanges must stay out of provider replay: {provider_json}"
+        );
+        assert!(
+            !provider_json.contains("[stream interrupted]"),
+            "the interruption marker must stay out of provider history: {provider_json}"
+        );
+        assert!(
+            !provider_json.contains("hidden reasoning"),
+            "provider replay must not gain hidden reasoning: {provider_json}"
+        );
+
+        let mut raised = tracker.config();
+        raised.daily_limit_usd = 100.0;
+        tracker.update_config(raised);
+        let restored_agent = dispatcher
+            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
+            .await
+            .expect("rehydrate after budget restore")
+            .expect("restored ACP session must come back");
+        restored_agent
+            .lock()
+            .await
+            .set_model_provider(Box::new(BudgetTripProvider {
+                calls: Arc::clone(&calls),
+                tracker: Arc::clone(&tracker),
+                requests: Arc::clone(&requests),
+            }));
+        dispatcher
+            .handle_session_prompt(&json!({
+                "session_id": sid,
+                "prompt": "continue",
+            }))
+            .await
+            .expect("continuation after raising the budget must succeed");
+        let follow_up = requests.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(
+            follow_up.contains("investigate the budget restore path"),
+            "the next provider request must keep the recovered prompt: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("tool:"),
+            "the next provider request must keep paired tool results: {follow_up}"
+        );
+        assert!(
+            !follow_up.contains("[stream interrupted]"),
+            "the next provider request must omit the interruption marker: {follow_up}"
+        );
+    }
+
     #[tokio::test]
     async fn acp_persistence_skips_empty_and_failed_turns() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -47325,6 +47830,7 @@ mod tests {
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: Some(control),
+            channel_available: |_| false,
             config_commit_pause: None,
             sessions,
             session_backend: None,
@@ -49224,7 +49730,9 @@ mod tests {
             }
         }
 
-        let after = dispatcher.ctx.config.read().clone();
+        // Borrow the live config so each new provider slot does not grow a second
+        // full Config on the test stack. No await follows this read.
+        let after = dispatcher.ctx.config.read();
         for ((path, _), before) in RPC_REPLAY_SECRETS.iter().zip(&before) {
             assert!(
                 stored_config_value(&after, path) == *before,
@@ -51836,8 +52344,23 @@ mod tests {
     /// tracker at its next budget check. The tracker keeps its own copy of
     /// `[cost]`; before the accepted section was handed to it, RPC turns kept
     /// enforcing the startup limit until the daemon restarted.
-    #[tokio::test]
-    async fn config_set_cost_limit_applies_to_live_cost_tracker() {
+    #[test]
+    fn config_set_cost_limit_applies_to_live_cost_tracker() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(config_set_cost_limit_applies_to_live_cost_tracker_body());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn config_set_cost_limit_applies_to_live_cost_tracker_body() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage};
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -51903,8 +52426,25 @@ mod tests {
     /// spend already recorded today must make the next budget check refuse,
     /// and the recorded usage must survive the swap untouched. Together with
     /// the raised-limit case this pins both directions of the live refresh.
-    #[tokio::test]
-    async fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage() {
+    #[test]
+    fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage_body(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage_body() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage, UsagePeriod};
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -53646,6 +54186,7 @@ mod tests {
             config_authority: test_authority.clone(),
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
+            channel_available: |_| false,
             sessions: Arc::clone(&sessions),
             session_backend: None,
             gateway_sessions: None,
@@ -53702,6 +54243,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,
@@ -53893,6 +54435,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            channel_available: |_| false,
             session_backend: None,
             gateway_sessions: None,
             memory: None,

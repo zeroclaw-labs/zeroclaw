@@ -752,6 +752,20 @@ mod tests {
         );
     }
 
+    /// Read the request head before replying. Windows resets a connection that
+    /// is closed with unread data, and the client then loses the response.
+    async fn read_request_head(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => head.extend_from_slice(&buffer[..read]),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn fetch_enforces_status_content_type_and_size() {
         // Hermetic: a tiny in-crate hyper server avoids network DNS.
@@ -767,6 +781,7 @@ mod tests {
             let addr = listener.local_addr().expect("addr");
             let handle = zeroclaw_spawn::spawn!(async move {
                 let (mut stream, _) = listener.accept().await.expect("accept");
+                read_request_head(&mut stream).await;
                 use tokio::io::AsyncWriteExt;
                 let response = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -850,6 +865,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let handle = zeroclaw_spawn::spawn!(async move {
             let (mut stream, _) = listener.accept().await.expect("accept");
+            read_request_head(&mut stream).await;
             use tokio::io::AsyncWriteExt;
             let _ = stream
                 .write_all(b"HTTP/1.1 200 X\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n")
@@ -891,6 +907,7 @@ mod tests {
             let addr = listener.local_addr().expect("addr");
             let handle = zeroclaw_spawn::spawn!(async move {
                 let (mut stream, _) = listener.accept().await.expect("accept");
+                read_request_head(&mut stream).await;
                 use tokio::io::AsyncWriteExt;
                 let response = format!(
                     "HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

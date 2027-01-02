@@ -1,9 +1,10 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    SessionBackend, SessionContext, SessionDeletionAdmission, SessionDeletionAuthorization,
-    SessionDeletionCandidate, SessionMetadata, SessionPromptBudget, SessionPromptOwner,
-    SessionQuery, SessionState, StaleSettlement,
+    SESSION_SEARCH_MAX_LIMIT, SESSION_SEARCH_MIN_LIMIT, SessionBackend, SessionContext,
+    SessionDeletionAdmission, SessionDeletionAuthorization, SessionDeletionCandidate,
+    SessionMessageHit, SessionMessageQuery, SessionMetadata, SessionPromptBudget,
+    SessionPromptOwner, SessionQuery, SessionState, StaleSettlement,
 };
 use crate::session_prompts::{
     MAX_SESSION_PROMPTS, MAX_SESSION_PROMPTS_BYTES, SessionPrompt, SessionPromptSetOutcome,
@@ -12,7 +13,10 @@ use crate::session_prompts::{
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::Value;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -677,6 +681,11 @@ impl SqliteSessionBackend {
                 "CREATE INDEX IF NOT EXISTS idx_session_metadata_principal_id \
                  ON session_metadata(principal_id)",
             ),
+            (
+                "idx_sessions_created_at_id",
+                "CREATE INDEX IF NOT EXISTS idx_sessions_created_at_id \
+                 ON sessions(created_at DESC, id DESC)",
+            ),
         ] {
             tx.execute(ddl, [])
                 .with_context(|| format!("Failed to create session index {index}"))?;
@@ -817,6 +826,17 @@ impl SqliteSessionBackend {
             )?;
         }
         Ok(())
+    }
+
+    fn load_messages_on(conn: &Connection, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
+        Ok(Self::load_rows_on(conn, session_key)
+            .map_err(std::io::Error::other)?
+            .into_iter()
+            .map(|row| ChatMessage {
+                role: row.role,
+                content: row.content,
+            })
+            .collect())
     }
 
     fn load_rows_on(conn: &Connection, session_key: &str) -> rusqlite::Result<Vec<StoredRow>> {
@@ -2088,6 +2108,72 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(())
     }
 
+    /// One `IMMEDIATE` transaction around the read, the decision and the
+    /// write, so a writer on another connection waits for the commit instead
+    /// of landing between them.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut crate::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        use crate::session_backend::ConversationReconciliation;
+        let mut conn = self.conn.lock();
+        {
+            // A first look in a read transaction: a transcript that needs no
+            // correction never waits for the write lock.
+            let tx = conn.transaction().map_err(std::io::Error::other)?;
+            let messages = Self::load_messages_on(&tx, session_key)?;
+            if messages.is_empty() {
+                return Ok(());
+            }
+            let breadcrumb = Self::get_session_trim_breadcrumb_on(&tx, session_key)
+                .map_err(std::io::Error::other)?;
+            if matches!(
+                decide(messages, breadcrumb),
+                ConversationReconciliation::Unchanged
+            ) {
+                return Ok(());
+            }
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let messages = Self::load_messages_on(&tx, session_key)?;
+        if messages.is_empty() {
+            // Gone since the first look: say so, and write nothing.
+            decide(messages, None);
+            return Ok(());
+        }
+        let breadcrumb = Self::get_session_trim_breadcrumb_on(&tx, session_key)
+            .map_err(std::io::Error::other)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => return Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    Self::append_on(&tx, session_key, &message, &Utc::now().to_rfc3339())
+                        .map_err(std::io::Error::other)?;
+                }
+                if let Some(present) = breadcrumb_present {
+                    Self::set_session_trim_breadcrumb_on(&tx, session_key, present)
+                        .map_err(std::io::Error::other)?;
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => {
+                Self::rewrite_messages_on(&tx, session_key, &messages, Some(breadcrumb_present))
+                    .map_err(std::io::Error::other)?;
+                Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+        tx.commit().map_err(std::io::Error::other)
+    }
+
     /// Existence-guarded replacement in one transaction: when the metadata
     /// row is gone (a concurrent delete won), return `Ok(false)` without
     /// writing anything, so a completed turn can never recreate a session
@@ -2965,6 +3051,27 @@ impl SessionBackend for SqliteSessionBackend {
             .collect()
     }
 
+    fn search_messages(
+        &self,
+        query: &SessionMessageQuery,
+    ) -> std::io::Result<Vec<SessionMessageHit>> {
+        let terms = session_search_terms(&query.query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = query
+            .limit
+            .clamp(SESSION_SEARCH_MIN_LIMIT, SESSION_SEARCH_MAX_LIMIT) as i64;
+        let conn = self.conn.lock();
+        sqlite_fts_search_messages(&conn, query, &terms, limit).or_else(|fts_error| {
+            sqlite_like_search_messages(&conn, query, &terms, limit).map_err(|like_error| {
+                std::io::Error::other(format!(
+                    "session message search failed (FTS: {fts_error}; LIKE fallback: {like_error})"
+                ))
+            })
+        })
+    }
+
     fn set_session_agent_alias(&self, session_key: &str, agent_alias: &str) -> std::io::Result<()> {
         let conn = self.conn.lock();
         let alias_val = if agent_alias.is_empty() {
@@ -3371,6 +3478,185 @@ impl SessionBackend for SqliteSessionBackend {
         .map_err(std::io::Error::other)?;
         Ok(())
     }
+}
+
+/// Bound on the transcript rows the LIKE fallback scan examines.
+const SESSION_SEARCH_LIKE_SCAN_LIMIT: i64 = 10_000;
+/// Longest snippet a search hit carries, in characters.
+const SESSION_SEARCH_SNIPPET_CHARS: usize = 300;
+
+fn session_search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_string).collect()
+}
+
+fn session_search_fts_expression(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("content:\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn session_search_like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn session_search_truncate(text: &str) -> String {
+    text.chars().take(SESSION_SEARCH_SNIPPET_CHARS).collect()
+}
+
+fn session_search_snippet_around(content: &str, terms: &[String]) -> String {
+    let lower = content.to_ascii_lowercase();
+    let offset = terms
+        .iter()
+        .filter_map(|term| lower.find(&term.to_ascii_lowercase()))
+        .min()
+        .unwrap_or(0);
+    let match_char = content
+        .char_indices()
+        .take_while(|(index, _)| *index < offset)
+        .count();
+    let start_char = match_char.saturating_sub(60);
+    content
+        .chars()
+        .skip(start_char)
+        .take(SESSION_SEARCH_SNIPPET_CHARS)
+        .collect()
+}
+
+fn parse_search_created_at(index: usize, created_at: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn push_search_filter(sql: &mut String, values: &mut Vec<Value>, clause: &str, value: &str) {
+    values.push(Value::Text(value.to_string()));
+    sql.push_str(&format!(" AND {clause} ?{}", values.len()));
+}
+
+fn push_search_role_filter(sql: &mut String, values: &mut Vec<Value>, roles: &[String]) {
+    if roles.is_empty() {
+        return;
+    }
+    let mut placeholders = Vec::with_capacity(roles.len());
+    for role in roles {
+        values.push(Value::Text(role.clone()));
+        placeholders.push(format!("?{}", values.len()));
+    }
+    sql.push_str(&format!(" AND s.role IN ({})", placeholders.join(", ")));
+}
+
+fn sqlite_fts_search_messages(
+    conn: &Connection,
+    query: &SessionMessageQuery,
+    terms: &[String],
+    limit: i64,
+) -> rusqlite::Result<Vec<SessionMessageHit>> {
+    let mut sql = String::from(
+        "SELECT s.session_key, s.id, s.role, s.created_at, \
+                snippet(sessions_fts, 1, '', '', '...', 32) \
+         FROM sessions_fts \
+         JOIN sessions s ON s.id = sessions_fts.rowid \
+         JOIN session_metadata m ON m.session_key = s.session_key \
+         WHERE sessions_fts MATCH ?1",
+    );
+    let mut values = vec![Value::Text(session_search_fts_expression(terms))];
+    if let Some(session_key) = query.session_key.as_deref() {
+        push_search_filter(&mut sql, &mut values, "s.session_key =", session_key);
+    }
+    if let Some(agent_alias) = query.agent_alias.as_deref() {
+        push_search_filter(&mut sql, &mut values, "m.agent_alias =", agent_alias);
+    }
+    push_search_role_filter(&mut sql, &mut values, &query.roles);
+    values.push(Value::Integer(limit));
+    sql.push_str(&format!(
+        " ORDER BY s.created_at DESC, s.id DESC LIMIT ?{}",
+        values.len()
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+        let created_at: String = row.get(3)?;
+        let snippet: Option<String> = row.get(4)?;
+        Ok(SessionMessageHit {
+            session_key: row.get(0)?,
+            message_id: row.get(1)?,
+            role: row.get(2)?,
+            created_at: parse_search_created_at(3, &created_at)?,
+            snippet: session_search_truncate(snippet.as_deref().unwrap_or_default()),
+        })
+    })?;
+    rows.collect()
+}
+
+fn sqlite_like_search_messages(
+    conn: &Connection,
+    query: &SessionMessageQuery,
+    terms: &[String],
+    limit: i64,
+) -> rusqlite::Result<Vec<SessionMessageHit>> {
+    let mut sql = String::from(
+        "SELECT s.session_key, s.id, s.role, s.created_at, s.content \
+         FROM ( \
+             SELECT id, session_key, role, content, created_at \
+             FROM sessions \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT ?1 \
+         ) s \
+         JOIN session_metadata m ON m.session_key = s.session_key \
+         WHERE (",
+    );
+    let mut values = vec![Value::Integer(SESSION_SEARCH_LIKE_SCAN_LIMIT)];
+    for (index, term) in terms.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(" OR ");
+        }
+        values.push(Value::Text(session_search_like_pattern(term)));
+        sql.push_str(&format!("s.content LIKE ?{} ESCAPE '\\'", values.len()));
+    }
+    sql.push(')');
+    if let Some(session_key) = query.session_key.as_deref() {
+        push_search_filter(&mut sql, &mut values, "s.session_key =", session_key);
+    }
+    if let Some(agent_alias) = query.agent_alias.as_deref() {
+        push_search_filter(&mut sql, &mut values, "m.agent_alias =", agent_alias);
+    }
+    push_search_role_filter(&mut sql, &mut values, &query.roles);
+    values.push(Value::Integer(limit));
+    sql.push_str(&format!(
+        " ORDER BY s.created_at DESC, s.id DESC LIMIT ?{}",
+        values.len()
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+        let created_at: String = row.get(3)?;
+        let content: String = row.get(4)?;
+        Ok(SessionMessageHit {
+            session_key: row.get(0)?,
+            message_id: row.get(1)?,
+            role: row.get(2)?,
+            created_at: parse_search_created_at(3, &created_at)?,
+            snippet: session_search_snippet_around(&content, terms),
+        })
+    })?;
+    rows.collect()
 }
 
 #[cfg(test)]
@@ -4979,6 +5265,310 @@ mod tests {
         });
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].key, "code_chat");
+    }
+
+    fn message_search(query: &str) -> SessionMessageQuery {
+        SessionMessageQuery {
+            query: query.to_string(),
+            limit: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn search_messages_returns_message_level_hits() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("s1", "scout").unwrap();
+        backend
+            .append("s1", &ChatMessage::user("How do I parse JSON in Rust?"))
+            .unwrap();
+        backend
+            .append("s1", &ChatMessage::assistant("Nothing relevant here."))
+            .unwrap();
+        backend
+            .append("other", &ChatMessage::user("unrelated chatter"))
+            .unwrap();
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("parse JSON")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_key, "s1");
+        assert_eq!(hits[0].role, "user");
+        assert!(hits[0].snippet.contains("parse JSON"));
+        assert!(hits[0].snippet.chars().count() <= 300);
+        let row_id: i64 = backend
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM sessions WHERE session_key = 's1' AND role = 'user'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits[0].message_id, row_id);
+    }
+
+    #[test]
+    fn search_messages_orders_newest_first() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("s1", "scout").unwrap();
+        backend.set_session_agent_alias("s2", "scout").unwrap();
+        backend
+            .append("s1", &ChatMessage::user("needle oldest"))
+            .unwrap();
+        backend
+            .append("s1", &ChatMessage::assistant("needle middle"))
+            .unwrap();
+        backend
+            .append("s2", &ChatMessage::user("needle newest"))
+            .unwrap();
+        {
+            let conn = backend.conn.lock();
+            for (key, content, created_at) in [
+                ("s1", "needle oldest", "2026-12-27T08:00:00+00:00"),
+                ("s1", "needle middle", "2026-12-27T09:00:00+00:00"),
+                ("s2", "needle newest", "2026-12-27T10:00:00+00:00"),
+            ] {
+                conn.execute(
+                    "UPDATE sessions SET created_at = ?1 \
+                     WHERE session_key = ?2 AND content = ?3",
+                    params![created_at, key, content],
+                )
+                .unwrap();
+            }
+        }
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].session_key, "s2");
+        assert_eq!(hits[1].session_key, "s1");
+        assert_eq!(hits[1].role, "assistant");
+        assert_eq!(hits[2].session_key, "s1");
+        assert_eq!(hits[2].role, "user");
+    }
+
+    #[test]
+    fn search_messages_clamps_limit() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for index in 0..60 {
+            backend
+                .append("s1", &ChatMessage::user(format!("needle item {index}")))
+                .unwrap();
+        }
+
+        let capped = backend
+            .search_messages(&SessionMessageQuery {
+                limit: 999,
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(capped.len(), SESSION_SEARCH_MAX_LIMIT);
+
+        let floored = backend
+            .search_messages(&SessionMessageQuery {
+                limit: 0,
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(floored.len(), 1);
+    }
+
+    #[test]
+    fn search_messages_filters_roles() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("s1", &ChatMessage::user("needle from user"))
+            .unwrap();
+        backend
+            .append("s1", &ChatMessage::assistant("needle from assistant"))
+            .unwrap();
+        backend
+            .append("s1", &ChatMessage::tool("needle from tool"))
+            .unwrap();
+
+        let both = backend
+            .search_messages(&SessionMessageQuery {
+                roles: vec!["assistant".into(), "tool".into()],
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|hit| hit.role != "user"));
+        assert!(both.iter().any(|hit| hit.role == "assistant"));
+        assert!(both.iter().any(|hit| hit.role == "tool"));
+
+        let assistant_only = backend
+            .search_messages(&SessionMessageQuery {
+                roles: vec!["assistant".into()],
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(assistant_only.len(), 1);
+        assert_eq!(assistant_only[0].role, "assistant");
+    }
+
+    #[test]
+    fn search_messages_scopes_to_agent_owner() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .set_session_agent_alias("alice-session", "alice")
+            .unwrap();
+        backend
+            .set_session_agent_alias("bob-session", "bob")
+            .unwrap();
+        backend
+            .append("alice-session", &ChatMessage::user("shared needle alice"))
+            .unwrap();
+        backend
+            .append("bob-session", &ChatMessage::user("shared needle bob"))
+            .unwrap();
+        backend
+            .append("unowned", &ChatMessage::user("shared needle unowned"))
+            .unwrap();
+
+        let scoped = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("alice".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].session_key, "alice-session");
+
+        let unscoped = backend.search_messages(&message_search("needle")).unwrap();
+        assert_eq!(unscoped.len(), 3);
+    }
+
+    #[test]
+    fn search_messages_filters_one_session() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("first", &ChatMessage::user("needle in first"))
+            .unwrap();
+        backend
+            .append("second", &ChatMessage::user("needle in second"))
+            .unwrap();
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                session_key: Some("second".into()),
+                ..message_search("needle")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_key, "second");
+    }
+
+    #[test]
+    fn search_messages_falls_back_to_like_when_fts_table_is_missing() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("s1", "scout").unwrap();
+        backend
+            .append("s1", &ChatMessage::user("plain fallback needle in text"))
+            .unwrap();
+        backend
+            .conn
+            .lock()
+            .execute_batch("DROP TABLE sessions_fts;")
+            .unwrap();
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("fallback needle")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_key, "s1");
+        assert!(hits[0].snippet.contains("fallback needle"));
+        assert!(hits[0].snippet.chars().count() <= 300);
+    }
+
+    #[test]
+    fn search_messages_matches_message_content_not_session_key() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .set_session_agent_alias("deployment", "scout")
+            .unwrap();
+        backend.set_session_agent_alias("notes", "scout").unwrap();
+        backend
+            .append("deployment", &ChatMessage::user("nothing about that word"))
+            .unwrap();
+        backend
+            .append("notes", &ChatMessage::user("the deployment finished"))
+            .unwrap();
+
+        let hits = backend
+            .search_messages(&SessionMessageQuery {
+                agent_alias: Some("scout".into()),
+                ..message_search("deployment")
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_key, "notes");
+        assert!(hits[0].snippet.contains("deployment"));
+    }
+
+    #[test]
+    fn search_messages_propagates_errors_instead_of_returning_empty_hits() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("s1", &ChatMessage::user("needle in text"))
+            .unwrap();
+        {
+            let conn = backend.conn.lock();
+            conn.execute("UPDATE sessions SET created_at = 'not-a-timestamp'", [])
+                .unwrap();
+            conn.execute_batch("DROP TABLE sessions_fts;").unwrap();
+        }
+
+        let result = backend.search_messages(&message_search("needle"));
+        assert!(
+            result.is_err(),
+            "a fallback timestamp parse failure must surface as an error"
+        );
+    }
+
+    #[test]
+    fn search_fallback_scan_uses_created_at_index() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let conn = backend.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id, session_key, role, content, created_at \
+                 FROM sessions ORDER BY created_at DESC, id DESC LIMIT 10000",
+            )
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|result| result.unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_sessions_created_at_id")),
+            "fallback ordering must be index-backed: {details:?}"
+        );
     }
 
     #[test]
@@ -8555,5 +9145,103 @@ mod tests {
         }
         handle.join().unwrap();
         assert_eq!(writer.load("mine").len(), transcript.len());
+    }
+
+    #[test]
+    fn reconcile_holds_off_a_second_writer_until_it_has_written() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+        let other = Connection::open(SqliteSessionBackend::db_path(tmp.path())).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let mut calls = 0;
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                calls += 1;
+                if calls == 2 {
+                    assert!(
+                        other.execute_batch("BEGIN IMMEDIATE").is_err(),
+                        "no writer may get in between the read and the write"
+                    );
+                }
+                ConversationReconciliation::Replace {
+                    messages: messages[1..].to_vec(),
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(calls, 2);
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_leaves_the_transcript_when_its_write_fails() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+        Connection::open(SqliteSessionBackend::db_path(tmp.path()))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_rows BEFORE INSERT ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+
+        let outcome = store.reconcile_conversation_state("s", &mut |messages, _| {
+            ConversationReconciliation::Replace {
+                messages: messages[1..].to_vec(),
+                breadcrumb_present: false,
+            }
+        });
+
+        assert!(outcome.is_err());
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reconcile_reports_a_transcript_deleted_after_its_first_look() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let other = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+
+        let mut seen = Vec::new();
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                if seen.is_empty() {
+                    SessionBackend::delete_session(&other, "s").unwrap();
+                }
+                seen.push(messages.len());
+                ConversationReconciliation::Replace {
+                    messages,
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(seen, [1, 0]);
+        assert!(SessionBackend::try_load(&store, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_creates_nothing_for_a_missing_session() {
+        use crate::session_backend::SessionBackend;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        store
+            .reconcile_conversation_state("absent", &mut |_, _| {
+                panic!("there is nothing to decide about")
+            })
+            .unwrap();
+
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 }

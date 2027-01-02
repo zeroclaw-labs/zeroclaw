@@ -11,6 +11,9 @@ const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
 const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
 const INFERENCE_NET_CATALOG_URL: &str = "https://api.inference.net/v1/models";
+const AIMLAPI_CATALOG_URL: &str = "https://api.aimlapi.com/v1/models";
+/// Catalog `type` of models served through `POST /v1/chat/completions`.
+pub(crate) const AIMLAPI_CHAT_MODEL_TYPE: &str = "openai/chat-completions";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const MINIMAX_TEXT_MODELS: [&str; 2] = ["MiniMax-M3.1-Flash", "MiniMax-M3"];
 
@@ -110,9 +113,15 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // DropRouter also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "droprouter" => (None, None),
+        // Guts Verse also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "gutsverse" => (None, None),
         // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "synap402" => (None, None),
+        // AI/ML API serves a no-auth `/models` index covering chat, image,
+        // video and audio models; only the chat ones are listed.
+        "aimlapi" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -123,10 +132,12 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // APIs with no published catalog. Operator pastes a credential and
         // the provider's `/models` endpoint serves the list directly.
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
-        | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
+        | "oaklm" | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "aiapi_network" | "anubisrouter" | "custom" => {
+            (None, None)
+        }
         _ => return None,
     };
     Some(pair)
@@ -180,6 +191,49 @@ pub(crate) fn parse_openai_models_catalog(bytes: &[u8]) -> Result<Vec<String>> {
     ids.sort();
     ids.dedup();
     Ok(ids)
+}
+
+#[derive(Debug, Deserialize)]
+struct AimlapiModelsCatalog {
+    #[serde(default)]
+    data: Vec<AimlapiModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AimlapiModelEntry {
+    id: String,
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
+}
+
+/// Parse the AI/ML API `/v1/models` index, keeping only chat-completions
+/// models. The same index lists image, video, audio and embedding models,
+/// which the chat path cannot call.
+pub(crate) fn parse_aimlapi_catalog(bytes: &[u8]) -> Result<Vec<String>> {
+    let catalog: AimlapiModelsCatalog = serde_json::from_slice(bytes)?;
+    let mut ids: Vec<String> = catalog
+        .data
+        .into_iter()
+        .filter(|model| model.model_type.as_deref() == Some(AIMLAPI_CHAT_MODEL_TYPE))
+        .map(|model| model.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn list_aimlapi_models() -> Result<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .build()?;
+    let response = client
+        .get(AIMLAPI_CATALOG_URL)
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = read_body_capped(response, MAX_MODELS_RESPONSE_BYTES).await?;
+    parse_aimlapi_catalog(&bytes)
 }
 
 fn is_nearai_chat_model(model: &NearaiModel) -> bool {
@@ -299,12 +353,22 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         );
         return list_public_openai_models(&url).await;
     }
+    if family == "gutsverse" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::GutsverseEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
     if family == "synap402" {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
+    }
+    if family == "aimlapi" {
+        return list_aimlapi_models().await;
     }
 
     if family == "lowrefusal" {
@@ -711,6 +775,13 @@ mod tests {
     }
 
     #[test]
+    fn gutsverse_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("gutsverse").expect("gutsverse is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn inference_net_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
         assert_eq!(md, None);
@@ -722,6 +793,86 @@ mod tests {
         let (md, or) = catalog_source_for("sidehop").expect("sidehop is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aimlapi_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("aimlapi").expect("aimlapi is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn parse_aimlapi_catalog_keeps_only_chat_completions_models() {
+        let raw = r#"{
+            "object": "list",
+            "data": [
+                {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"},
+                {"id": " deepseek/deepseek-v4.1-flash ", "type": "openai/chat-completions"},
+                {"id": "flux/schnell", "type": "image"},
+                {"id": "text-embedding-3-small", "type": "embedding"},
+                {"id": "untyped-model"},
+                {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"}
+            ]
+        }"#;
+        let ids = parse_aimlapi_catalog(raw.as_bytes()).unwrap();
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek/deepseek-v4.1-flash".to_string(),
+                "openai/gpt-5.6-luna".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn aimlapi_configured_alias_discovery_lists_only_chat_models() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"},
+                    {"id": "flux/schnell", "type": "image"},
+                    {"id": "deepseek/deepseek-v4.1-flash", "type": "openai/chat-completions"},
+                    {"id": "elevenlabs/v3", "type": "tts"},
+                    {"id": "untyped/model"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.aimlapi.default]
+uri = "{}/v1"
+api_key = "provider-test-credential"
+model = "openai/gpt-5.6-luna"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+
+        let (ids, _pricing, live) =
+            model_catalog_with_config_result(Some(&config), "aimlapi.default")
+                .await
+                .unwrap();
+        assert!(live);
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec!["deepseek/deepseek-v4.1-flash", "openai/gpt-5.6-luna"]
+        );
+
+        let provider = crate::create_model_provider_from_ref(&config, "aimlapi.default").unwrap();
+        assert_eq!(
+            provider.list_models().await.unwrap(),
+            vec!["deepseek/deepseek-v4.1-flash", "openai/gpt-5.6-luna"]
+        );
     }
 
     #[test]
@@ -762,6 +913,20 @@ mod tests {
     #[test]
     fn gmicloud_family_has_no_keyless_catalog_source() {
         let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aiapi_network_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("aiapi_network").expect("aiapi_network is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn anubisrouter_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("anubisrouter").expect("anubisrouter is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }

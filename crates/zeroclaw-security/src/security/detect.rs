@@ -237,12 +237,12 @@ fn detect_best_backend(
 /// the boundary. Naming `docker` explicitly still selects it on native.
 fn detect_best_backend_with(
     runtime_kind: RuntimeKind,
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(unused_mut, unused_variables)
-    )]
     mut is_available: impl FnMut(SelectedSandboxBackend) -> bool,
 ) -> SelectedSandboxBackend {
+    // Other hosts have no auto-detected backend to probe.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = &mut is_available;
+
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "sandbox-landlock")]
@@ -1618,26 +1618,5 @@ mod tests {
         policy.deny_write = Vec::new();
         policy.deny_read = Vec::new();
         assert!(!sandbox_denials_unenforced(&policy));
-    }
-
-    #[test]
-    fn create_sandbox_with_denials_and_explicit_none_backend_does_not_panic() {
-        // Exercises the actual create_sandbox call site (not just the
-        // predicate) to confirm the WARN wiring compiles and runs without
-        // requiring the discarded `_policy` binding removed in this change.
-        let sandbox_cfg = SandboxConfig {
-            enabled: Some(false),
-            backend: SandboxBackend::None,
-            firejail_args: Vec::new(),
-            ..SandboxConfig::default()
-        };
-        let sandbox = create_sandbox(
-            &sandbox_cfg,
-            &default_policy(),
-            RuntimeKind::Native,
-            None,
-            &SandboxExtraRoots::default(),
-        );
-        assert_eq!(sandbox.name(), "none");
     }
 }

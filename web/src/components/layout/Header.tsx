@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { LogOut, Settings, ChevronDown, Menu, Globe, Search } from 'lucide-react';
-import { t, SUPPORTED_LOCALES } from '@/lib/i18n';
+import { t, SUPPORTED_LOCALES, type TranslationKey } from '@/lib/i18n';
 import { useLocaleContext } from '@/App';
 import { useAuth } from '@/hooks/useAuth';
 import { SettingsModal } from '@/components/SettingsModal';
@@ -10,14 +10,14 @@ import { Button } from '@/components/ui';
 
 // Exact-path titles. The dashboard ('/') must stay exact so it doesn't
 // swallow every other route as a prefix.
-const exactRouteTitles: Record<string, string> = {
+const exactRouteTitles: Record<string, TranslationKey> = {
   '/': 'nav.dashboard',
 };
 
 // Section titles keyed by the first path segment. Resolving by the matched
 // section (not the literal pathname) means nested routes like /config/agents,
 // /agent/:alias, or /agents all surface a correct <h1> instead of an empty one.
-const sectionTitles: Record<string, string> = {
+const sectionTitles: Record<string, TranslationKey> = {
   agent: 'nav.agent',
   agents: 'nav.agents',
   tools: 'nav.tools',
@@ -39,7 +39,7 @@ const sectionTitles: Record<string, string> = {
 // including nested config routes — renders a non-empty heading. Unknown routes
 // fall back to an empty title rather than mislabeling them. With the rail now
 // icon-only, this <h1> is the primary on-screen name for the current section.
-function titleKeyFor(pathname: string): string | undefined {
+function titleKeyFor(pathname: string): TranslationKey | undefined {
   if (exactRouteTitles[pathname]) return exactRouteTitles[pathname];
   const section = pathname.split('/').filter(Boolean)[0];
   return section ? sectionTitles[section] : undefined;

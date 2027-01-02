@@ -180,6 +180,10 @@ export interface PeriodModelCosts {
  * ledger totals, over all time. */
 export interface ConversationCostStats {
   cost_usd: number;
+  /** Input tokens for requests with a cache-read counter, including a reported zero. */
+  cache_reported_input_tokens?: number;
+  reasoning_tokens?: number;
+  reasoning_request_count?: number;
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
@@ -276,6 +280,7 @@ export interface WsMessage {
   type:
     | "message"
     | "session_message"
+    | "session_busy"
     | "turn_reset"
     | "chunk"
     | "chunk_reset"

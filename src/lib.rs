@@ -237,7 +237,12 @@ pub enum ServiceCommands {
         stream: ServiceLogStream,
     },
     /// Install daemon service unit for auto-start and restart
-    Install,
+    Install {
+        /// Comma-separated environment variable names to copy from the current shell into the service file (systemd/launchd only)
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        #[serde(default)]
+        pass_env: Vec<String>,
+    },
     /// Start daemon service
     Start,
     /// Stop daemon service

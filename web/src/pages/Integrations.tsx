@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Puzzle, Check, Zap, ArrowRight } from 'lucide-react';
 import type { Integration } from '@/types/api';
 import { getIntegrations } from '@/lib/api';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { Badge, Card, PageHeader } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
 import { configHref } from '@/pages/integrations.logic';
@@ -41,7 +41,7 @@ function statusBadge(status: Integration['status']) {
 // Platform). Routed through t() at the call site so the label localizes;
 // unknown/future variants fall back to the API's derived display label, then
 // the raw key. Values mirror the backend IntegrationCategory::label().
-const CATEGORY_LABEL_KEYS: Record<string, string> = {
+const CATEGORY_LABEL_KEYS: Record<string, TranslationKey> = {
   Chat: 'integrations.cat_chat',
   AiModel: 'integrations.cat_ai_model',
   ToolsAutomation: 'integrations.cat_tools_automation',

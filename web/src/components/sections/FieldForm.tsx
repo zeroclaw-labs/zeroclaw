@@ -1529,7 +1529,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           </div>
         ) : (
           <form
-            className="surface-panel divide-y"
+            className="surface-panel no-backdrop divide-y"
+            // The surface is opaque; backdrop-filter would trap field overlays below the save bar.
             style={{ borderColor: "var(--pc-border)" }}
             onSubmit={(e) => {
               e.preventDefault();

@@ -250,7 +250,7 @@ Registry entries use this shape:
   "plugins": [
     {
       "name": "team-calendar",
-      "version": "0.9.1",
+      "version": "0.9.2",
       "description": "Schedule meetings on a team calendar",
       "author": "Example Team",
       "capabilities": ["tool"],
@@ -552,6 +552,12 @@ inside a headless SOP step carries that step's tool scope into the woken turn,
 as `send_message_to_peer`, `delegate` and `spawn_subagent` do, so the target
 cannot call tools the step excludes. Each wake carries its own caller's scope,
 including a coalesced follow-up.
+
+**Woken turns keep the caller's channel restriction.** A wake issued from a turn
+on a channel instance that sets `excluded_tools` carries that list into the
+woken turn, as background delegation does, so the target cannot call the tools
+the channel excludes. The list is the one read when the calling turn was
+admitted.
 
 **Restricted principals do not receive dispatch-capable tools.** A wake carries
 the caller's identity into the target turn as attribution, but not the caller's

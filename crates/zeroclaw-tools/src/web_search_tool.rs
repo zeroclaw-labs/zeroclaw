@@ -1,5 +1,7 @@
+mod aimlapi;
 mod autom;
 mod contextdev;
+mod duckduckgo_lite;
 mod exa;
 mod parallel;
 mod perplexity;
@@ -256,7 +258,7 @@ impl SerplyConfigParseFailure {
 }
 
 /// Web search tool for searching the internet.
-/// Supports multiple model_providers: DuckDuckGo (free), Brave (requires API key),
+/// Supports multiple model_providers: DuckDuckGo HTML and Lite (free), Brave (requires API key),
 /// Tavily (requires API key), SearXNG (self-hosted, requires instance URL),
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
@@ -265,13 +267,14 @@ impl SerplyConfigParseFailure {
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
 /// (Google web results, requires API key), TinyFish (requires API key), Perplexity,
-/// DeepSeek (requires API key), and Exa (requires API key).
+/// DeepSeek (requires API key), Exa (requires API key), and the AI/ML API
+/// Toolbox (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek and Exa keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Exa and AI/ML API keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
@@ -283,13 +286,15 @@ impl SerplyConfigParseFailure {
 /// `ZEROCLAW_web_search__searchapi_api_key`,
 /// `ZEROCLAW_web_search__tinyfish_api_key`,
 /// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`,
-/// `ZEROCLAW_web_search__exa_api_key`):
+/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__aimlapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the tool uses the effective override instead of
 /// the on-disk field for the lifetime of the process.
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
+    #[cfg(test)]
+    duckduckgo_test_origin: Option<String>,
     codex_budget: Option<Arc<SecurityPolicy>>,
     codex_config: Option<CodexConfig>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
@@ -372,6 +377,10 @@ pub struct WebSearchTool {
     /// `[web_search] exa_search_type` is resolved from `config.toml` at use
     /// time.
     exa_search_type_override: Option<Option<String>>,
+    /// Effective AI/ML API credential when `ZEROCLAW_web_search__aimlapi_api_key`
+    /// is applied by the config loader. Same shape and contract as
+    /// `firecrawl_api_key_override`.
+    aimlapi_api_key_override: Option<Option<String>>,
 }
 
 enum CodexConfig {
@@ -438,7 +447,8 @@ impl WebSearchTool {
         .with_tinyfish_api_key_override(Self::tinyfish_api_key_override(config))
         .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
         .with_exa_api_key_override(Self::exa_api_key_override(config))
-        .with_exa_search_type_override(Self::exa_search_type_override(config));
+        .with_exa_search_type_override(Self::exa_search_type_override(config))
+        .with_aimlapi_api_key_override(Self::aimlapi_api_key_override(config));
 
         tool.deepseek_api_key_override = config
             .prop_is_env_overridden("web_search.deepseek_api_key")
@@ -455,6 +465,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
             codex_budget: None,
             codex_config: None,
             boot_brave_api_key: brave_api_key,
@@ -480,6 +492,7 @@ impl WebSearchTool {
             exa_api_key_override: None,
             exa_search_type_override: None,
             deepseek_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -556,6 +569,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
             codex_budget: None,
             codex_config: None,
             boot_brave_api_key: brave_api_key,
@@ -581,6 +596,7 @@ impl WebSearchTool {
             exa_api_key_override: None,
             exa_search_type_override: None,
             deepseek_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -881,15 +897,25 @@ impl WebSearchTool {
         }
     }
 
-    async fn search_duckduckgo(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_duckduckgo(
+        &self,
+        route: WebSearchProviderRoute,
+        query: &str,
+    ) -> anyhow::Result<String> {
         // Throttling lives here rather than in `search_duckduckgo_at` so the
         // wiremock-backed request tests that target the inner method do not
         // each pay — and serialize on — a multi-second scrape gap.
         DUCKDUCKGO_THROTTLE
             .acquire(duckduckgo_gap(scrape_entropy()))
             .await;
-        self.search_duckduckgo_at("https://html.duckduckgo.com/html/", query)
-            .await
+        let endpoint = duckduckgo_endpoint(route);
+        #[cfg(test)]
+        if let Some(origin) = &self.duckduckgo_test_origin {
+            let page = reqwest::Url::parse(endpoint)?;
+            let local = format!("{origin}{}", page.path());
+            return self.search_duckduckgo_at(route, &local, query).await;
+        }
+        self.search_duckduckgo_at(route, endpoint, query).await
     }
 
     /// Inner DuckDuckGo request implementation, parameterized on the endpoint URL
@@ -897,9 +923,12 @@ impl WebSearchTool {
     /// always go through [`Self::search_duckduckgo`].
     async fn search_duckduckgo_at(
         &self,
+        route: WebSearchProviderRoute,
         endpoint_url: &str,
         query: &str,
     ) -> anyhow::Result<String> {
+        let provider = route.canonical_name();
+        let lite = route == WebSearchProviderRoute::DuckDuckGoLite;
         let encoded_query = urlencoding::encode(query);
         let search_url = format!("{}?q={}", endpoint_url, encoded_query);
 
@@ -908,9 +937,19 @@ impl WebSearchTool {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .user_agent(headers.user_agent);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search");
-        let client = builder.build()?;
+        let builder = if lite {
+            // Do not forward a query to a redirect target or bypass a bad proxy.
+            zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(
+                builder.redirect(reqwest::redirect::Policy::none()),
+                "tool.web_search",
+            )
+            .map_err(|error| anyhow::Error::msg(format!("{provider}: {error}")))?
+        } else {
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search")
+        };
+        let client = builder
+            .build()
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
 
         let response = client
             .get(&search_url)
@@ -919,20 +958,26 @@ impl WebSearchTool {
             .header("DNT", "1")
             .send()
             .await
-            .map_err(|error| transport_search_failure("duckduckgo", "request", &error))?;
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
         let status = response.status();
         let final_url_is_block =
             contains_ascii_case_insensitive(response.url().as_str(), "/wr.do?");
 
+        if lite && duckduckgo_lite::is_challenge(&response) {
+            anyhow::bail!(DUCKDUCKGO_BLOCK_MESSAGE.as_str());
+        }
         if !status.is_success() {
             if let Some(message) = duckduckgo_block_message(status, final_url_is_block, false) {
                 anyhow::bail!(message);
             }
-            return Err(http_search_failure("duckduckgo", status));
+            return Err(http_search_failure(provider, status));
         }
 
-        let body = read_success_body("duckduckgo", response).await?;
+        let body = read_success_body(provider, response).await?;
         let html = String::from_utf8_lossy(&body);
+        if lite {
+            return duckduckgo_lite::parse(&html, query, self.max_results);
+        }
         let html_contains_block = contains_ascii_case_insensitive(&html, "/wr.do?")
             || contains_ascii_case_insensitive(&html, "anomaly-modal");
         if let Some(message) =
@@ -972,7 +1017,7 @@ impl WebSearchTool {
         for i in 0..count {
             let caps = &link_matches[i];
             let url_str = decode_ddg_redirect_url(&caps[1]);
-            let title = strip_tags(&caps[2]);
+            let title = html_fragment_text(&caps[2]);
 
             let mut block = vec![
                 format!("{}. {}", i + 1, title.trim()),
@@ -981,7 +1026,7 @@ impl WebSearchTool {
 
             // Add snippet if available
             if i < snippet_matches.len() {
-                let snippet = strip_tags(&snippet_matches[i][1]);
+                let snippet = html_fragment_text(&snippet_matches[i][1]);
                 let snippet = snippet.trim();
                 if !snippet.is_empty() {
                     block.push(format!("   {}", cap_result_content(snippet)));
@@ -2018,9 +2063,13 @@ impl WebSearchTool {
         zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search").build()
     }
 
-    async fn search_keenable(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_keenable(
+        &self,
+        query: &str,
+        objective: Option<&str>,
+    ) -> anyhow::Result<String> {
         let client = self.keenable_client()?;
-        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query)
+        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query, objective)
             .await
     }
 
@@ -2130,6 +2179,7 @@ impl WebSearchTool {
         client: &reqwest::Client,
         base_url: &str,
         query: &str,
+        objective: Option<&str>,
     ) -> anyhow::Result<String> {
         let api_key = self.resolve_keenable_api_key()?;
         let path = if api_key.is_some() {
@@ -2142,11 +2192,15 @@ impl WebSearchTool {
         // `snippet_max_length` is a hint (the API rounds up to a word
         // boundary). Sizing it to the per-result cap keeps the provider from
         // shipping text that `cap_result_content` would drop anyway.
-        let body = serde_json::json!({
+        let objective = objective.map(str::trim).filter(|value| !value.is_empty());
+        let mut body = serde_json::json!({
             "query": query,
             "max_results": self.max_results,
             "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
         });
+        if let Some(objective) = objective {
+            body["objective"] = serde_json::Value::String(objective.to_string());
+        }
 
         let mut request = client
             .post(&url)
@@ -3028,6 +3082,14 @@ impl ScrapeThrottle {
 /// to hold across every agent and tool instance in the process, not per tool.
 static DUCKDUCKGO_THROTTLE: LazyLock<ScrapeThrottle> = LazyLock::new(ScrapeThrottle::default);
 
+fn duckduckgo_endpoint(route: WebSearchProviderRoute) -> &'static str {
+    if route == WebSearchProviderRoute::DuckDuckGoLite {
+        duckduckgo_lite::URL
+    } else {
+        "https://html.duckduckgo.com/html/"
+    }
+}
+
 fn decode_ddg_redirect_url(raw_url: &str) -> String {
     if let Some((_, encoded)) = raw_url.split_once("uddg=") {
         let encoded = encoded.split('&').next().unwrap_or(encoded);
@@ -3329,6 +3391,13 @@ fn strip_tags(content: &str) -> String {
     RE.replace_all(content, "").to_string()
 }
 
+/// Plain text of a scraped HTML fragment: tags are dropped first, then
+/// character references (`&amp;`, `&#x27;`, ...) are decoded, so an escaped
+/// `&lt;b&gt;` comes through as literal text instead of being stripped.
+fn html_fragment_text(fragment: &str) -> String {
+    nanohtml2text::html2text(&strip_tags(fragment))
+}
+
 #[async_trait]
 impl Tool for WebSearchTool {
     fn name(&self) -> &str {
@@ -3340,14 +3409,23 @@ impl Tool for WebSearchTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let mut properties = json!({
+            "query": {
+                "type": "string",
+                "description": "The search query. Be specific for better results."
+            }
+        });
+        if resolve_web_search_provider(&self.model_provider).route
+            == WebSearchProviderRoute::Keenable
+        {
+            properties["objective"] = json!({
+                "type": "string",
+                "description": "Optional one to three sentences describing what you are trying to achieve. Keenable uses it to rank results toward that goal."
+            });
+        }
         json!({
             "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The search query. Be specific for better results."
-                }
-            },
+            "properties": properties,
             "required": ["query"]
         })
     }
@@ -3378,6 +3456,11 @@ impl WebSearchTool {
         if query.trim().is_empty() {
             anyhow::bail!("Search query cannot be empty");
         }
+        let objective = args
+            .get("objective")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
 
         let resolution = resolve_web_search_provider(&self.model_provider);
         // The query is tool input, which the operator's tool I/O logging
@@ -3406,7 +3489,9 @@ impl WebSearchTool {
         }
 
         let result = match resolution.route {
-            WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
+            WebSearchProviderRoute::DuckDuckGo | WebSearchProviderRoute::DuckDuckGoLite => {
+                self.search_duckduckgo(resolution.route, query).await?
+            }
             WebSearchProviderRoute::Codex => {
                 return self.search_codex(query).await.inspect_err(|_| {
                     // Record the failure once without exposing the query, profile, or upstream body.
@@ -3430,7 +3515,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::ContextDev => {
                 self.search_contextdev(contextdev::URL, query).await?
             }
-            WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
+            WebSearchProviderRoute::Keenable => self.search_keenable(query, objective).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
             WebSearchProviderRoute::Exa => self.search_exa(query).await?,
@@ -3444,6 +3529,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::DeepSeek => {
                 self.search_deepseek(query, deepseek_origin).await?
             }
+            WebSearchProviderRoute::AimlApi => self.search_aimlapi(query).await?,
         };
 
         // Result links count as seen for the fetch provenance rule; the
@@ -3553,6 +3639,7 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use WebSearchProviderRoute::DuckDuckGo;
 
     #[tokio::test]
     async fn codex_search_records_exact_sources_only_in_the_current_conversation() {
@@ -4149,6 +4236,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_duckduckgo_results_decodes_html_entities() {
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
+        let html = r#"
+            <a class="result__a" href="https://example.com">Tom &amp; Jerry&#x27;s <b>Guide</b></a>
+            <a class="result__snippet">It&#x27;s a &quot;classic&quot; &lt;b&gt; tag</a>
+        "#;
+        let result = tool.parse_duckduckgo_results(html, "test").unwrap();
+        assert!(result.contains("1. Tom & Jerry's Guide"), "{result}");
+        assert!(result.contains("It's a \"classic\" <b> tag"), "{result}");
+        assert!(!result.contains("&amp;"), "{result}");
+    }
+
+    #[test]
     fn test_duckduckgo_block_detection_reports_forbidden_status() {
         let message = duckduckgo_block_message(reqwest::StatusCode::FORBIDDEN, false, false)
             .expect("403 responses should be classified as a DuckDuckGo block");
@@ -4334,7 +4434,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("403 should be reported as a DuckDuckGo block");
 
@@ -4357,7 +4457,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("500 should be reported as a non-block HTTP failure");
 
@@ -4395,7 +4495,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification redirects should be reported as a DuckDuckGo block");
 
@@ -4420,7 +4520,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification HTML should be reported as a DuckDuckGo block");
 
@@ -4449,7 +4549,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("anomaly-modal page should be reported as a DuckDuckGo block");
 
@@ -4474,7 +4574,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("normal empty result HTML should still parse");
 
@@ -4888,7 +4988,11 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let message = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "private query")
+            .search_duckduckgo_at(
+                DuckDuckGo,
+                &format!("{}/html/", server.uri()),
+                "private query",
+            )
             .await
             .expect_err("a page past the limit should be refused")
             .to_string();
@@ -6625,7 +6729,7 @@ mod tests {
         let client = tool
             .keenable_client()
             .expect("client builder should succeed without a proxy");
-        tool.search_keenable_with_client(&client, &server.uri(), "what is rust")
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
 
@@ -6805,7 +6909,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(
@@ -6833,6 +6937,140 @@ mod tests {
         assert_eq!(body["query"], "what is rust");
         assert_eq!(body["max_results"], 5);
         assert_eq!(body["snippet_max_length"], MAX_RESULT_CONTENT_CHARS);
+    }
+
+    #[test]
+    fn test_keenable_schema_exposes_optional_objective() {
+        let schema = keenable_tool(PathBuf::new(), false).parameters_schema();
+        assert_eq!(schema["required"], json!(["query"]));
+        assert_eq!(schema["properties"]["query"]["type"], "string");
+        assert_eq!(schema["properties"]["objective"]["type"], "string");
+        assert!(
+            schema["properties"]["objective"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("one to three sentences")),
+            "objective description should explain its expected shape: {schema}"
+        );
+    }
+
+    #[test]
+    fn test_non_keenable_schema_is_unchanged_without_objective() {
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query. Be specific for better results."
+                }
+            },
+            "required": ["query"]
+        });
+        for provider in ["duckduckgo", "brave", "deepseek", "firecrawl"] {
+            let tool = WebSearchTool::new(provider.to_string(), None, None, 5, 15);
+            assert_eq!(
+                tool.parameters_schema(),
+                expected,
+                "non-Keenable schema changed for {provider}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keenable_request_includes_objective_only_when_nonblank() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query": "what is rust",
+                "results": []
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[web_search]\n").unwrap();
+        let tool = keenable_tool(config_path, false);
+        let client = tool.keenable_client().unwrap();
+
+        tool.search_keenable_with_client(
+            &client,
+            &server.uri(),
+            "what is rust",
+            Some("  Explain Rust ownership to a new developer. Focus on borrow rules.  "),
+        )
+        .await
+        .expect("objective request should succeed against the mock");
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", Some("   "))
+            .await
+            .expect("blank objective request should succeed against the mock");
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 2);
+        let with_objective: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(
+            with_objective["objective"],
+            "Explain Rust ownership to a new developer. Focus on borrow rules."
+        );
+        assert_eq!(with_objective["query"], "what is rust");
+        let without_objective: serde_json::Value =
+            serde_json::from_slice(&recorded[1].body).unwrap();
+        assert!(
+            without_objective.get("objective").is_none(),
+            "a blank objective must leave the Keenable request unchanged: {without_objective}"
+        );
+        assert_eq!(
+            without_objective,
+            json!({
+                "query": "what is rust",
+                "max_results": 5,
+                "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_keenable_request_ignores_objective_argument() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            "[web_search]\nsearch_provider = \"deepseek\"\ndeepseek_api_key = \"fixture-key\"\nmax_results = 2\n",
+        )
+        .unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        config.save().await.unwrap();
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tools/search"))
+            .and(header("authorization", "Bearer fixture-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"query": "rust", "count": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "First",
+                    "url": "https://example.com/one",
+                    "snippet": "First description"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = tool
+            .execute_with_deepseek_origin(
+                json!({"query": "rust", "objective": "Understand ownership"}),
+                &server.uri(),
+            )
+            .await
+            .unwrap();
+        assert!(result.success);
     }
 
     #[tokio::test]
@@ -6868,7 +7106,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(result.contains("No results found"));
@@ -6915,7 +7153,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect_err("429 must surface as an error");
         let msg = err.to_string();
@@ -7085,7 +7323,7 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &origin.uri(), "what is rust")
+            .search_keenable_with_client(&client, &origin.uri(), "what is rust", None)
             .await
             .expect_err("a redirect must surface as a failure, not be followed");
         let msg = err.to_string();
@@ -7221,7 +7459,7 @@ mod tests {
             .keenable_client()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust")
+            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust", None)
             .await
             .expect_err("a body past the cap must be rejected");
         let msg = err.to_string();
@@ -7252,7 +7490,12 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{address}"), "private query")
+            .search_keenable_with_client(
+                &client,
+                &format!("http://{address}"),
+                "private query",
+                None,
+            )
             .await
             .expect_err("a closed port must fail");
 
@@ -8168,7 +8411,7 @@ mod tests {
             .await;
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        tool.search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+        tool.search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("mock should answer");
 
@@ -9345,6 +9588,7 @@ searchapi_api_key = "searchapi-from-disk"
 tinyfish_api_key = "tinyfish-from-disk"
 specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
+aimlapi_api_key = "aimlapi-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -9383,6 +9627,7 @@ perplexity_api_key = "perplexity-from-disk"
             ("tinyfish", required(tool.resolve_tinyfish_api_key())),
             ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
+            ("aimlapi", required(tool.resolve_aimlapi_api_key())),
         ]
     }
 

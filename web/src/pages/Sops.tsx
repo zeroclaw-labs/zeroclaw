@@ -4,11 +4,12 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Badge, Card, PageHeader, HelpTip } from '@/components/ui';
 import SopCanvas from './SopCanvas';
 import { planSopSave, sopErrorText } from './sopSavePlan';
+import { blankStep } from './sopSteps.logic';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
 import { PlannedCallsEditor } from '@/components/SopCalls';
 import SopStepList from '@/components/SopStepList';
-import { t } from '@/lib/i18n';
+import { t, optionalTranslation } from '@/lib/i18n';
 import { loadAgentPickerSummaries } from '@/lib/agents';
 import {
   listSops,
@@ -51,17 +52,6 @@ import {
   type ConditionOpSpec,
   type ConditionField,
 } from '@/lib/sops';
-
-function blankStep(number: number): SopStep {
-  return {
-    number,
-    title: '',
-    body: '',
-    kind: 'execute',
-    requires_confirmation: false,
-    suggested_tools: [],
-  };
-}
 
 const DRAFT_STORAGE_KEY = 'zeroclaw_sop_draft';
 const DRAFT_EDITING_NAME_KEY = 'zeroclaw_sop_editing_name';
@@ -150,7 +140,7 @@ function blankSop(name: string): Sop {
     priority: 'normal',
     execution_mode: 'supervised',
     triggers: [{ type: 'manual' }],
-    steps: [blankStep(1)],
+    steps: [blankStep([])],
     cooldown_secs: 0,
     max_concurrent: 1,
     admission_policy: 'parallel',
@@ -655,11 +645,9 @@ function blankTrigger(
   return base as unknown as SopTrigger;
 }
 
-/// i18n lookup with a fallback: `t()` returns the key itself when no
-/// translation exists, so detect that and fall back instead of leaking keys.
+// Registry-defined fields can have optional labels, hints and placeholders.
 function tOr(key: string, fallback: string | null): string | null {
-  const value = t(key);
-  return value === key ? fallback : value;
+  return optionalTranslation(key) ?? fallback;
 }
 
 function triggerFieldLabel(field: string): string {
@@ -2191,7 +2179,7 @@ export function SopEditor() {
             };
           }),
         onAddStep: () =>
-          mutateDraft((d) => ({ ...d, steps: [...d.steps, blankStep(d.steps.length + 1)] })),
+          mutateDraft((d) => ({ ...d, steps: [...d.steps, blankStep(d.steps)] })),
         onRemoveStep: (i: number) =>
           mutateDraft((d) => ({ ...d, steps: d.steps.filter((_, j) => j !== i) })),
         onMoveStep: (i: number, dir: -1 | 1) =>

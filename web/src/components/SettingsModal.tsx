@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Settings, Sun, Moon, Monitor, Laptop, Check, Type, CaseSensitive, Palette } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import type { AccentColor, UiFont, MonoFont, ThemeMode } from '@/contexts/ThemeContext';
 import { uiFontStacks, monoFontStacks } from '@/contexts/ThemeContext';
 import { colorThemes } from '@/contexts/colorThemes';
 
-const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: string; previewBg: string; previewFg: string }[] = [
+const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: TranslationKey; previewBg: string; previewFg: string }[] = [
   { value: 'system', icon: Laptop, labelKey: 'theme.system', previewBg: 'linear-gradient(135deg, #1e1e24 50%, #f4f4f5 50%)', previewFg: '#d4d4d8' },
   { value: 'dark', icon: Moon, labelKey: 'theme.dark', previewBg: '#1e1e24', previewFg: '#d4d4d8' },
   { value: 'light', icon: Sun, labelKey: 'theme.light', previewBg: '#f4f4f5', previewFg: '#18181b' },
