@@ -47,6 +47,20 @@ pub struct OpenAiEmbedding {
 const EMBEDDING_REQUEST_TIMEOUT_SECS: u64 = 60;
 const EMBEDDING_CONNECT_TIMEOUT_SECS: u64 = 10;
 
+/// Whether `url` targets OpenRouter, judged by the destination host rather
+/// than the configured provider name: a `custom:` URL may point at
+/// OpenRouter or anywhere else. Subdomains count; lookalike hosts such as
+/// `evilopenrouter.ai` or `openrouter.ai.evil.example` do not.
+fn is_openrouter_host(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match url.host_str() {
+        Some(host) => host == "openrouter.ai" || host.ends_with(".openrouter.ai"),
+        None => false,
+    }
+}
+
 impl OpenAiEmbedding {
     pub fn new(base_url: &str, api_key: &str, model: &str, dims: usize) -> Self {
         Self {
@@ -100,6 +114,24 @@ impl OpenAiEmbedding {
             format!("{}/v1/embeddings", self.base_url)
         }
     }
+
+    fn embeddings_request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        let url = self.embeddings_url();
+        let mut request = self
+            .http_client()
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Content-Type", "application/json");
+        // OpenRouter attribution headers, matching the chat path. Scoped to
+        // the OpenRouter host so OpenAI and custom endpoints never see them.
+        if is_openrouter_host(&url) {
+            request = request
+                .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
+                .header("X-Title", "ZeroClaw")
+                .header("X-OpenRouter-Categories", "personal-agent,cli-agent");
+        }
+        request.json(body)
+    }
 }
 
 #[async_trait]
@@ -122,17 +154,7 @@ impl EmbeddingProvider for OpenAiEmbedding {
             "input": texts,
         });
 
-        let resp = self
-            .http_client()
-            .post(self.embeddings_url())
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
-            .header("X-Title", "ZeroClaw")
-            .header("X-OpenRouter-Categories", "personal-agent,cli-agent")
-            .json(&body)
-            .send()
-            .await?;
+        let resp = self.embeddings_request(&body).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -415,5 +437,108 @@ mod tests {
             p.embeddings_url(),
             "https://my-api.example.com/api/v2/embeddings"
         );
+    }
+
+    #[test]
+    fn is_openrouter_host_matches_only_openrouter_hosts() {
+        assert!(is_openrouter_host(
+            "https://openrouter.ai/api/v1/embeddings"
+        ));
+        assert!(is_openrouter_host(
+            "https://api.openrouter.ai/v1/embeddings"
+        ));
+        assert!(!is_openrouter_host("https://api.openai.com/v1/embeddings"));
+        assert!(!is_openrouter_host(
+            "https://evilopenrouter.ai/v1/embeddings"
+        ));
+        assert!(!is_openrouter_host(
+            "https://openrouter.ai.evil.example/v1/embeddings"
+        ));
+        assert!(!is_openrouter_host("not a url"));
+        assert!(!is_openrouter_host(""));
+    }
+
+    #[test]
+    fn openrouter_request_carries_attribution_headers() {
+        let p = OpenAiEmbedding::new(
+            "https://openrouter.ai/api/v1",
+            "key",
+            "openai/text-embedding-3-small",
+            1536,
+        );
+        let body = serde_json::json!({"model": "m", "input": ["hello"]});
+        let request = p.embeddings_request(&body).build().unwrap();
+        let headers = request.headers();
+        assert_eq!(
+            headers.get("HTTP-Referer").unwrap(),
+            "https://github.com/zeroclaw-labs/zeroclaw"
+        );
+        assert_eq!(headers.get("X-Title").unwrap(), "ZeroClaw");
+        assert_eq!(
+            headers.get("X-OpenRouter-Categories").unwrap(),
+            "personal-agent,cli-agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_openrouter_request_omits_attribution_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read until the header block and the full body have arrived.
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let content_length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let payload = r#"{"data":[{"embedding":[0.1,0.2]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+
+        let p = OpenAiEmbedding::new(&base_url, "key", "model", 2);
+        let result = p.embed(&["hello"]).await.unwrap();
+        assert_eq!(result, vec![vec![0.1, 0.2]]);
+
+        let captured = server.join().unwrap().to_lowercase();
+        assert!(
+            captured.contains("authorization: bearer key"),
+            "captured request should be the embedding call:\n{captured}"
+        );
+        assert!(!captured.contains("http-referer"), "{captured}");
+        assert!(!captured.contains("x-title"), "{captured}");
+        assert!(!captured.contains("x-openrouter-categories"), "{captured}");
     }
 }
