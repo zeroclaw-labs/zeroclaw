@@ -30,12 +30,13 @@ pub enum WebSearchProvider {
     ContextDev,
     Codex,
     Exa,
+    Gainflow,
     AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::DuckDuckGo,
         Self::DuckDuckGoLite,
         Self::Brave,
@@ -58,6 +59,7 @@ impl WebSearchProvider {
         Self::ContextDev,
         Self::Codex,
         Self::Exa,
+        Self::Gainflow,
         Self::AimlApi,
     ];
 
@@ -89,6 +91,7 @@ impl WebSearchProvider {
             Self::ContextDev => "contextdev",
             Self::Codex => "codex",
             Self::Exa => "exa",
+            Self::Gainflow => "gainflow",
             Self::AimlApi => "aimlapi",
         }
     }
@@ -127,6 +130,7 @@ impl WebSearchProvider {
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
+            "gainflow" | "gainflow-search" | "gainflow_search" => Self::Gainflow,
             "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };

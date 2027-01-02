@@ -436,6 +436,13 @@ tool-web-search-tool-error-perplexity-config-parse = Failed to parse config file
 tool-web-search-tool-error-perplexity-config-parse-line = , line={ $line }
 tool-web-search-tool-error-perplexity-invalid-response = Invalid Perplexity API response
 tool-web-search-tool-perplexity-no-title = No title
+tool-web-search-tool-error-gainflow-api-key-not-configured = Gainflow API key not configured. Set [web_search] gainflow_api_key in config.toml (or ZEROCLAW_web_search__gainflow_api_key). Obtain one at https://app.gainflow.ai/api-keys
+tool-web-search-tool-error-gainflow-api-key-decrypted-empty = Gainflow API key not configured (decrypted value is empty)
+tool-web-search-tool-error-gainflow-config-read = Failed to read config file { $path } for Gainflow API key: { $error }
+tool-web-search-tool-error-gainflow-config-parse = Failed to parse config file { $path } for Gainflow API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-gainflow-config-parse-line = , line={ $line }
+tool-web-search-tool-error-gainflow-invalid-response = Invalid Gainflow API response
+tool-web-search-tool-gainflow-no-title = No title
 tool-web-search-tool-error-aimlapi-api-key-not-configured = AI/ML API key not configured. Set [web_search] aimlapi_api_key in config.toml (or ZEROCLAW_web_search__aimlapi_api_key). Obtain one at https://aimlapi.com/app/keys
 tool-web-search-tool-error-aimlapi-api-key-decrypted-empty = AI/ML API key not configured (decrypted value is empty)
 tool-web-search-tool-error-aimlapi-config-read = Failed to read config file { $path } for AI/ML API key: { $error }
