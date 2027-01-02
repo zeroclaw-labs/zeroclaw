@@ -47,7 +47,12 @@ import {
   type TurnStreamState,
 } from '@/contexts/turnStream.logic';
 import { buildHistoryTrimmedNotice } from '@/contexts/historyTrimNotices.logic';
-import { normalizeServerUserContent, uncommittedLocalTail } from '@/contexts/chatHydration.logic';
+import {
+  appendLateHydrationMessages,
+  mergeHydrationBaselineUpdates,
+  normalizeServerUserContent,
+  uncommittedLocalTail,
+} from '@/contexts/chatHydration.logic';
 import {
   EMPTY_CONTEXT_LIMITS,
   EMPTY_CONTEXT_INPUT,
@@ -96,6 +101,10 @@ export interface ChatMessage {
   ephemeral?: boolean;
   /** User-visible lifecycle notice, rendered distinctly from agent output. */
   notice?: boolean;
+  /** Client-only provenance for a live event that has no persisted row in this
+   *  conversation (for example a broadcast `cron_result`). Hydration keeps it
+   *  distinct from server history instead of deduplicating it by content. */
+  origin?: 'cron_result';
 }
 
 type ReplayedCompletion = { sessionId: string; content: string; thinking?: string; failure?: ChatMessage };
@@ -103,6 +112,19 @@ type ReplayedCompletion = { sessionId: string; content: string; thinking?: strin
 function transcriptText(message: ChatMessage): string {
   if (message.role === 'agent') return message.content.trim();
   return message.local ? message.content : normalizeServerUserContent(message.content);
+}
+
+/** Resolve a result id to its newest pending card first, then its newest
+ *  completed card with the same id for repeated updates. */
+function toolCardIndexByResultId(messages: readonly ChatMessage[], resultId: string): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const toolCall = messages[i]!.toolCall;
+    if (toolCall?.id === resultId && toolCall.output === undefined) return i;
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]!.toolCall?.id === resultId) return i;
+  }
+  return -1;
 }
 
 function preserveAcpChatDetails(
@@ -201,9 +223,10 @@ export interface AgentContextValue {
   /** Conversation currently on screen for this agent. */
   sessionId: string;
   /**
-   * True once the active conversation's transcript has loaded. Sending before
-   * this would race the hydration fetch, whose all-or-nothing mutation fence
-   * then drops the fetched history entirely — so the composer waits on it.
+   * True once the active conversation's transcript has loaded. Appends and
+   * in-place updates that arrive while the fetch is pending are merged with the
+   * fetched history; transcript replacements/removals (delete, clear,
+   * started-over) fence the fetch off. The composer waits on it.
    */
   hydrated: boolean;
   /**
@@ -550,6 +573,9 @@ export function AgentProvider({
   // newer socket owns. See the onClose handler in attachSocketCallbacks.
   const approvalSocketVersionRef = useRef<number | null>(null);
   const localMessageMutationVersionRef = useRef(0);
+  // Bumped by transcript replacements/removals that must still fence an
+  // in-flight hydration fetch; appends and in-place updates merge with it.
+  const hydrationFenceVersionRef = useRef(0);
   // Rebuild callbacks intentionally retain the dependency shape already on
   // master. These mirrors still make their async work use the latest session
   // and injected runtime after a conversation switch.
@@ -576,6 +602,8 @@ export function AgentProvider({
   // so they must not look like it.
   const showStartedOver = useCallback(() => {
     localMessageMutationVersionRef.current += 1;
+    hydrationFenceVersionRef.current += 1;
+    if (keepsLocalTranscripts()) saveChatHistory(activeSessionIdRef.current, []);
     setMessages([
       {
         id: generateUUID(),
@@ -650,6 +678,7 @@ export function AgentProvider({
     const replay = replayedCompletionRef.current?.sessionId === sid
       ? replayedCompletionRef.current
       : undefined;
+    const hydrationStartedAtFenceVersion = hydrationFenceVersionRef.current;
     const hydrationStartedAtMutationVersion = localMessageMutationVersionRef.current;
     const sessionStartsAtRequest = sessionStartsRef.current;
     let cancelled = false;
@@ -665,6 +694,75 @@ export function AgentProvider({
       setHydratedTranscript({ sessionId: sid, version: transcriptVersion });
       return;
     }
+
+    const hydrationBaselineById = new Map<string, ChatMessage>();
+    for (const message of messagesRef.current) hydrationBaselineById.set(message.id, message);
+    for (const message of browserCopy) {
+      if (!hydrationBaselineById.has(message.id)) hydrationBaselineById.set(message.id, message);
+    }
+    const hydrationBaselineMessages = [...hydrationBaselineById.values()];
+    const splitBaselineChanges = (previous: ChatMessage[]) => {
+      const updated: ChatMessage[] = [];
+      const late = previous.filter((message) => {
+        const baseline = hydrationBaselineById.get(message.id);
+        if (baseline === undefined) return true;
+        if (baseline !== message) updated.push(message);
+        return false;
+      });
+      return { late, updated };
+    };
+    // On-screen messages that did not come from stored history (early pushes,
+    // cron results, notices) may not be in a newly fetched snapshot.
+    const preservedLiveMessages = (previous: ChatMessage[]) =>
+      previous.filter((message) => {
+        const baseline = hydrationBaselineById.get(message.id);
+        return baseline !== undefined
+          && baseline === message
+          && message.fromHistory !== true;
+      });
+    const mergeIntoHydration = (
+      base: ChatMessage[],
+      pending: ChatMessage[],
+      updated: ChatMessage[],
+      lateBaseline: ChatMessage[] = hydrationBaselineMessages,
+    ): ChatMessage[] => {
+      const baselineIds = new Set(hydrationBaselineMessages.map((message) => message.id));
+      const anchorBase = [
+        ...base,
+        ...pending.filter(
+          (message) => message.fromHistory === true && baselineIds.has(message.id),
+        ),
+      ];
+      const withLate = appendLateHydrationMessages(
+        base,
+        lateBaseline,
+        pending,
+      );
+      return mergeHydrationBaselineUpdates(
+        withLate,
+        hydrationBaselineMessages,
+        updated,
+        anchorBase,
+      );
+    };
+    const restoreCachedTranscript = (previous: ChatMessage[]): ChatMessage[] => {
+      if (!keepsLocalTranscripts()) return previous;
+      const persisted = loadChatHistory(sid);
+      if (persisted.length === 0) return previous;
+      const cached: ChatMessage[] = persistedToUiMessages(persisted);
+      if (previous.length === 0) return cached;
+      // A reconnect keeps the live transcript, which can exceed the bounded
+      // cache. Only a transcript that does not contain the cached rows needs
+      // them restored around its early pushes.
+      const previousIds = new Set(previous.map((message) => message.id));
+      if (
+        previous.length >= cached.length
+        && cached.every((message) => previousIds.has(message.id))
+      ) {
+        return previous;
+      }
+      return appendLateHydrationMessages(cached, hydrationBaselineMessages, previous);
+    };
 
     // Session management is a capability, not an optimistic default. Every
     // hydration starts unknown and only an affirmative gateway response opens
@@ -749,24 +847,90 @@ export function AgentProvider({
         if (cancelled) return;
         serverKeepsTranscriptsRef.current = res.session_persistence;
         setSessionPersistence(res.session_persistence);
+        const fenceChanged = hydrationFenceVersionRef.current !== hydrationStartedAtFenceVersion;
         if (res.session_persistence) {
-          if (localMessageMutationVersionRef.current === hydrationStartedAtMutationVersion) {
+          if (!fenceChanged) {
+            const completedReplay = replayedCompletionRef.current === replay ? replay : undefined;
+            if (completedReplay) replayedCompletionRef.current = null;
             const snapshotUsers = res.messages
               .filter((row) => row.role === 'user')
               .map((row) => row.content);
             const hydrated = persistedToUiMessages(mapServerMessagesToPersisted(res.messages));
-            // The gateway commits a turn's prompt only when the turn ends, so a
-            // reload or a round trip to another conversation mid-turn fetches a
-            // snapshot that predates the prompt this browser already showed.
-            // Keep that uncommitted tail instead of replacing it.
-            const completedReplay = replayedCompletionRef.current === replay ? replay : undefined;
-            if (completedReplay) replayedCompletionRef.current = null;
             const tail = uncommittedLocalTail(snapshotUsers, browserCopy);
-            setMessages((previous) => [
-              ...(getState ? hydrated : preserveAcpChatDetails(hydrated, previous, completedReplay)),
-              ...tail,
-              ...(completedReplay?.failure ? [completedReplay.failure] : []),
-            ]);
+            const replayFailure = completedReplay?.failure;
+            if (localMessageMutationVersionRef.current === hydrationStartedAtMutationVersion) {
+              // The gateway commits a turn's prompt only when the turn ends, so a
+              // reload or a round trip to another conversation mid-turn fetches a
+              // snapshot that predates the prompt this browser already showed.
+              // Keep that uncommitted tail instead of replacing it. A live push
+              // or notice already on screen before this reload started is not in
+              // the fetched snapshot either, so keep it too.
+              setMessages((previous) => {
+                const live = preservedLiveMessages(previous);
+                if (live.length === 0) {
+                  return [
+                    ...(getState ? hydrated : preserveAcpChatDetails(hydrated, previous, completedReplay)),
+                    ...tail,
+                    ...(replayFailure ? [replayFailure] : []),
+                  ];
+                }
+                const tailIds = new Set(tail.map((message) => message.id));
+                const liveIds = new Set(live.map((message) => message.id));
+                const selectedIds = new Set([...tailIds, ...liveIds]);
+                const previousIds = new Set(previous.map((message) => message.id));
+                const pending = [
+                  ...tail.filter((message) => !previousIds.has(message.id)),
+                  ...previous.filter((message) => selectedIds.has(message.id)),
+                ];
+                const base: ChatMessage[] = getState
+                  ? hydrated
+                  : preserveAcpChatDetails(hydrated, previous, completedReplay);
+                const lateBaseline = hydrationBaselineMessages.filter(
+                  (message) => !liveIds.has(message.id),
+                );
+                return [
+                  ...mergeIntoHydration(base, pending, [], lateBaseline),
+                  ...(
+                    replayFailure && !previousIds.has(replayFailure.id) ? [replayFailure] : []
+                  ),
+                ];
+              });
+            } else {
+              // A pushed session message or cron result can arrive while this
+              // fetch is pending. Keep it instead of discarding the fetched
+              // history; clear/delete retain the old fence above.
+              setMessages((previous) => {
+                const tailIds = new Set(tail.map((message) => message.id));
+                const { late, updated } = splitBaselineChanges(previous);
+                const live = preservedLiveMessages(previous);
+                const updatedIds = new Set(updated.map((message) => message.id));
+                const selectedIds = new Set([
+                  ...tailIds,
+                  ...late.map((message) => message.id),
+                  ...live.map((message) => message.id),
+                ]);
+                const previousIds = new Set(previous.map((message) => message.id));
+                const pending = [
+                  ...tail.filter((message) => !previousIds.has(message.id)),
+                  ...previous.filter(
+                    (message) => selectedIds.has(message.id) && !updatedIds.has(message.id),
+                  ),
+                ];
+                const liveIds = new Set(live.map((message) => message.id));
+                const lateBaseline = hydrationBaselineMessages.filter(
+                  (message) => !liveIds.has(message.id),
+                );
+                const base: ChatMessage[] = getState
+                  ? hydrated
+                  : preserveAcpChatDetails(hydrated, hydrationBaselineMessages, completedReplay);
+                return [
+                  ...mergeIntoHydration(base, pending, updated, lateBaseline),
+                  ...(
+                    replayFailure && !previousIds.has(replayFailure.id) ? [replayFailure] : []
+                  ),
+                ];
+              });
+            }
           }
           // A turn running on the gateway may not be in this snapshot, and its
           // answer will not reach this page's socket. Show it as running before
@@ -779,12 +943,8 @@ export function AgentProvider({
             typingRef.current = true;
             setTyping(true);
           }
-        } else if (!res.session_persistence) {
-          setMessages((prev) => {
-            if (prev.length > 0 || !keepsLocalTranscripts()) return prev;
-            const ls = loadChatHistory(sid);
-            return ls.length ? persistedToUiMessages(ls) : prev;
-          });
+        } else if (!fenceChanged) {
+          setMessages(restoreCachedTranscript);
         }
         // The notice a `session_start` deferred is judged here, from what
         // this load itself saw: a store still empty at the end of a check
@@ -800,11 +960,8 @@ export function AgentProvider({
         if (!cancelled) {
           hydrationFailedRef.current = sid;
           setSessionPersistence(null);
-          setMessages((prev) => {
-            if (prev.length > 0 || !keepsLocalTranscripts()) return prev;
-            const ls = loadChatHistory(sid);
-            return ls.length ? persistedToUiMessages(ls) : prev;
-          });
+          const fenceChanged = hydrationFenceVersionRef.current !== hydrationStartedAtFenceVersion;
+          if (!fenceChanged) setMessages(restoreCachedTranscript);
           // A conversation the socket creates isn't on the server until the
           // socket opens it. If that happened while this request was out, the
           // refusal may predate it: ask again.
@@ -1195,7 +1352,10 @@ export function AgentProvider({
           // Correlate the result to its pending card by gateway tool_call_id so
           // out-of-order parallel results land on the right card; see
           // resolveToolResultIndex for the id-less fallback.
-          const idx = resolveToolResultIndex(prev, resultId);
+          const sameIdIdx = resultId !== undefined
+            ? toolCardIndexByResultId(prev, resultId)
+            : -1;
+          const idx = sameIdIdx !== -1 ? sameIdIdx : resolveToolResultIndex(prev, resultId);
           if (idx !== -1) {
             const updated = [...prev];
             const existing = prev[idx]!;
@@ -1204,6 +1364,27 @@ export function AgentProvider({
               toolCall: { ...existing.toolCall!, output: msg.output ?? '' },
             };
             return updated;
+          }
+          if (keepsLocalTranscripts()) {
+            const cached = persistedToUiMessages(loadChatHistory(activeSessionIdRef.current));
+            const cachedIdx = resultId !== undefined
+              ? toolCardIndexByResultId(cached, resultId)
+              : resolveToolResultIndex(cached, resultId);
+            if (cachedIdx !== -1) {
+              const card = cached[cachedIdx]!;
+              const updatedCard = {
+                ...card,
+                toolCall: { ...card.toolCall!, output: msg.output ?? '' },
+              };
+              const cachedOrder = new Map(cached.map((message, index) => [message.id, index]));
+              let insertAt = 0;
+              for (let i = 0; i < prev.length; i += 1) {
+                const order = cachedOrder.get(prev[i]!.id);
+                if (order === undefined || order > cachedIdx) break;
+                insertAt = i + 1;
+              }
+              return [...prev.slice(0, insertAt), updatedCard, ...prev.slice(insertAt)];
+            }
           }
           return [
             ...prev,
@@ -1230,6 +1411,7 @@ export function AgentProvider({
               role: 'agent' as const,
               content: cronOutput,
               markdown: true,
+              origin: 'cron_result' as const,
               timestamp: new Date(msg.timestamp ?? Date.now()),
             },
           ]);
@@ -1903,6 +2085,14 @@ export function AgentProvider({
 
   const deleteMessage = useCallback((id: string) => {
     localMessageMutationVersionRef.current += 1;
+    hydrationFenceVersionRef.current += 1;
+    if (keepsLocalTranscripts()) {
+      const sid = activeSessionIdRef.current;
+      const persisted = loadChatHistory(sid);
+      if (persisted.some((message) => message.id === id)) {
+        saveChatHistory(sid, persisted.filter((message) => message.id !== id));
+      }
+    }
     setMessages((prev) => prev.filter((m) => m.id !== id));
   }, []);
 
@@ -1914,6 +2104,7 @@ export function AgentProvider({
    */
   const resetTranscriptState = useCallback(() => {
     localMessageMutationVersionRef.current += 1;
+    hydrationFenceVersionRef.current += 1;
     replayedCompletionRef.current = null;
     detachedTurnWatchRef.current?.abort();
     detachedTurnWatchRef.current = null;
@@ -2064,6 +2255,7 @@ export function AgentProvider({
     }
 
     resetTranscriptState();
+    removeChatHistory(sid);
     // The live WebSocket Agent holds the full conversation in memory for the
     // life of the connection, and the gateway persists each turn to the
     // session backend. Clearing only React state leaves both intact, so the
