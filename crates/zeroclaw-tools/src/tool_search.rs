@@ -485,7 +485,7 @@ mod tests {
                 .contains("\"required\":[\"target\",\"body\"]")
         );
 
-        let routing = Arc::new(Mutex::new(Vec::new()));
+        let routing = Arc::new(Mutex::new(crate::send_via::TurnRouting::default()));
         let channel = crate::send_via::TURN_ROUTING
             .scope(Some(routing), search.execute(query.clone()))
             .await
@@ -497,7 +497,7 @@ mod tests {
                 .contains("\"required\":[\"target\",\"body\"]")
         );
         for keyword in ["voice", "text only"] {
-            let handle = Arc::new(Mutex::new(Vec::new()));
+            let handle = Arc::new(Mutex::new(crate::send_via::TurnRouting::default()));
             let found = crate::send_via::TURN_ROUTING
                 .scope(
                     Some(handle),
@@ -512,13 +512,18 @@ mod tests {
             );
         }
         let listing = crate::send_via::TURN_ROUTING
-            .scope(Some(Arc::new(Mutex::new(Vec::new()))), async {
-                {
-                    let mut fresh = ActivatedToolSet::new();
-                    fresh.set_deferred_builtin_specs(vec![cached.clone()]);
-                    crate::mcp_deferred::build_deferred_builtin_tools_section(&fresh, None)
-                }
-            })
+            .scope(
+                Some(Arc::new(
+                    Mutex::new(crate::send_via::TurnRouting::default()),
+                )),
+                async {
+                    {
+                        let mut fresh = ActivatedToolSet::new();
+                        fresh.set_deferred_builtin_specs(vec![cached.clone()]);
+                        crate::mcp_deferred::build_deferred_builtin_tools_section(&fresh, None)
+                    }
+                },
+            )
             .await;
         assert!(!listing.contains("cached metadata"));
         assert!(listing.contains("send_via"));

@@ -240,7 +240,7 @@ pub struct ProceduralMessage {
     pub name: Option<String>,
 }
 
-/// Search strategy for memory recall.
+/// Search strategy for memory recall. On shared SQLite memory, explicitly requesting `embedding` or `hybrid` may send the query text to the configured embedding provider even when `bm25` is the default.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -391,6 +391,44 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>>;
+
+    /// Recall candidates for prompt injection. Backends may exclude raw user
+    /// autosaves before ranking and limiting. The compatibility default keeps
+    /// existing bounded recall behavior; the renderer must retain its skip set.
+    async fn recall_for_prompt(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall(query, limit, session_id, None, None).await
+    }
+
+    /// Private-plane prompt candidates, retaining the full principal scope.
+    /// Compatibility backends keep their existing bounded private recall.
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall_for_principal(scope, query, limit, session_id, None, None)
+            .await
+    }
+
+    /// Agent-scoped counterpart of prompt recall. The default retains the
+    /// backend's existing authorization and bounded recall behavior.
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall_for_agents(allowed_agent_ids, query, limit, session_id, None, None)
+            .await
+    }
 
     /// Recall with a per-query strategy on backends that support it.
     /// Fixed-strategy backends and private planes keep their native recall

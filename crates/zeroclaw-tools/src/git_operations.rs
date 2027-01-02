@@ -2427,6 +2427,7 @@ impl GitOperationsTool {
                     "--ignore-submodules=dirty",
                     "--porcelain=2",
                     "--branch",
+                    "-z",
                 ],
                 working_dir,
             )
@@ -2439,25 +2440,27 @@ impl GitOperationsTool {
         let mut unstaged = Vec::new();
         let mut untracked = Vec::new();
 
-        for line in output.lines() {
-            if line.starts_with("# branch.head ") {
-                branch = line.trim_start_matches("# branch.head ").to_string();
-            } else if let Some(rest) = line.strip_prefix("1 ") {
-                // Ordinary changed entry
-                let mut parts = rest.splitn(3, ' ');
-                if let (Some(staging), Some(path)) = (parts.next(), parts.next())
-                    && !staging.is_empty()
-                {
-                    let status_char = staging.chars().next().unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        staged.push(json!({"path": path, "status": status_char}));
-                    }
-                    let status_char = staging.chars().nth(1).unwrap_or(' ');
-                    if status_char != '.' && status_char != ' ' {
-                        unstaged.push(json!({"path": path, "status": status_char}));
-                    }
+        // With `-z`, every record is NUL-terminated and paths are emitted
+        // verbatim instead of C-quoted; a rename's original path follows as
+        // its own record.
+        let mut records = output.split('\0');
+        while let Some(record) = records.next() {
+            if let Some(head) = record.strip_prefix("# branch.head ") {
+                branch = head.to_string();
+            } else if let Some((staging, path)) = porcelain_v2_changed_entry(record) {
+                if record.starts_with("2 ") {
+                    // Skip the rename/copy source path.
+                    records.next();
                 }
-            } else if let Some(rest) = line.strip_prefix("? ") {
+                let status_char = staging.chars().next().unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    staged.push(json!({"path": path, "status": status_char}));
+                }
+                let status_char = staging.chars().nth(1).unwrap_or(' ');
+                if status_char != '.' && status_char != ' ' {
+                    unstaged.push(json!({"path": path, "status": status_char}));
+                }
+            } else if let Some(rest) = record.strip_prefix("? ") {
                 untracked.push(rest.to_string());
             }
         }
@@ -2510,6 +2513,10 @@ impl GitOperationsTool {
             "--no-ext-diff",
             "--no-textconv",
             "--unified=3",
+            // Pin the header prefixes the hunk parser expects, overriding
+            // repository `diff.noprefix` / `diff.mnemonicPrefix`.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ];
         if cached {
             git_args.push("--cached");
@@ -2536,9 +2543,8 @@ impl GitOperationsTool {
                     lines = Vec::new();
                     current_hunk = serde_json::Map::new();
                 }
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    current_file = parts[3].trim_start_matches("b/").to_string();
+                if let Some(path) = Self::diff_git_header_path(line) {
+                    current_file = path;
                     current_hunk.insert("file".to_string(), json!(current_file));
                 }
             } else if line.starts_with("@@ ") {
@@ -2581,6 +2587,81 @@ impl GitOperationsTool {
         })
     }
 
+    /// Destination path from a `diff --git a/<old> b/<new>` header line.
+    ///
+    /// Paths may contain spaces, so the line cannot be split on whitespace.
+    /// When both sides name the same path (everything but renames and
+    /// copies) the two halves are identical; otherwise fall back to the
+    /// last ` b/` separator. Git C-quotes a side whose path has control
+    /// characters, `"`, `\`, or (under `core.quotePath`) non-ASCII bytes,
+    /// so a quoted destination is decoded.
+    fn diff_git_header_path(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("diff --git ")?;
+        let new = if rest.starts_with('"') {
+            let (_, used) = Self::unquote_git_path(rest)?;
+            rest.get(used..)?.strip_prefix(' ')?
+        } else if rest.ends_with('"') {
+            rest.get(rest.rfind(" \"b/")? + 1..)?
+        } else {
+            if let Some((old, new)) = rest.split_at_checked(rest.len() / 2)
+                && let (Some(old), Some(new)) = (old.strip_prefix("a/"), new.strip_prefix(" b/"))
+                && old == new
+            {
+                return Some(new.to_string());
+            }
+            return rest.rsplit_once(" b/").map(|(_, new)| new.to_string());
+        };
+        if new.starts_with('"') {
+            let (path, used) = Self::unquote_git_path(new)?;
+            if used != new.len() {
+                return None;
+            }
+            path.strip_prefix("b/").map(str::to_string)
+        } else {
+            new.strip_prefix("b/").map(str::to_string)
+        }
+    }
+
+    /// Decode a C-style quoted path as Git prints it (`"b/caf\303\251"`),
+    /// returning the path and the number of bytes the quoted form spans.
+    fn unquote_git_path(s: &str) -> Option<(String, usize)> {
+        let bytes = s.as_bytes();
+        if bytes.first() != Some(&b'"') {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = 1;
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), i + 1)),
+                b'\\' => {
+                    let esc = *bytes.get(i + 1)?;
+                    if esc.is_ascii_digit() {
+                        out.push(u8::from_str_radix(s.get(i + 1..i + 4)?, 8).ok()?);
+                        i += 4;
+                        continue;
+                    }
+                    out.push(match esc {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b't' => b'\t',
+                        b'n' => b'\n',
+                        b'v' => 0x0b,
+                        b'f' => 0x0c,
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                    i += 2;
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
     async fn git_log(
         &self,
         args: serde_json::Value,
@@ -2606,8 +2687,10 @@ impl GitOperationsTool {
         let mut commits = Vec::new();
 
         for line in output.lines() {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 5 {
+            // The subject is the last field and may itself contain `|`, so
+            // only split off the leading fields.
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            if parts.len() == 5 {
                 commits.push(json!({
                     "hash": parts[0],
                     "author": parts[1],
@@ -3321,6 +3404,9 @@ impl GitOperationsTool {
                     })?;
                 self.sanitize_git_args(raw_path)?;
                 let worktree_path = self.ensure_worktree_add_target_allowed(raw_path)?;
+                // Only Git's arguments and messages use this spelling. Policy
+                // checks need `worktree_path`: on Windows the approved roots
+                // are canonical `\\?\C:\...` paths, which this one is not under.
                 let git_worktree_path = Self::git_worktree_path(&worktree_path);
                 let git_worktree_path = git_worktree_path.to_str().ok_or_else(|| {
                     anyhow::Error::msg("Worktree path must be valid UTF-8 for git execution")
@@ -3500,7 +3586,7 @@ impl GitOperationsTool {
                                 .as_ref()
                                 .map(|r| r.commit.as_str())
                                 .unwrap_or_default(),
-                            Path::new(git_worktree_path),
+                            &worktree_path,
                         )
                         .await
                 {
@@ -3520,11 +3606,7 @@ impl GitOperationsTool {
                     });
                 }
                 if let Err(e) = self
-                    .verify_checkout_result(
-                        &resolved,
-                        expected_branch.as_deref(),
-                        Path::new(git_worktree_path),
-                    )
+                    .verify_checkout_result(&resolved, expected_branch.as_deref(), &worktree_path)
                     .await
                 {
                     ::zeroclaw_log::record!(
@@ -3801,13 +3883,29 @@ impl Tool for GitOperationsTool {
     }
 }
 
+/// Split a `--porcelain=2 -z` ordinary (`1`) or renamed/copied (`2`) record
+/// into its `XY` status and path. The path is the last field and may contain
+/// spaces; for renames the original path is the next NUL-separated record.
+fn porcelain_v2_changed_entry(line: &str) -> Option<(&str, &str)> {
+    // Fields between the `XY` status and the path:
+    // `1 XY sub mH mI mW hH hI path`
+    // `2 XY sub mH mI mW hH hI Xscore path`
+    let (rest, skip) = if let Some(rest) = line.strip_prefix("1 ") {
+        (rest, 6)
+    } else {
+        (line.strip_prefix("2 ")?, 7)
+    };
+    let mut parts = rest.splitn(skip + 2, ' ');
+    let staging = parts.next().filter(|s| !s.is_empty())?;
+    let path = parts.nth(skip)?;
+    Some((staging, path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
     use zeroclaw_config::policy::SecurityPolicy;
 
@@ -4385,14 +4483,18 @@ mod tests {
         bootstrap_repo(repository.path(), &[]).await;
         let marker = repository.path().join("boundary-marker");
         let hook = repository.path().join(".git/hooks/post-checkout");
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$GIT_TERMINAL_PROMPT\" \"$GIT_PAGER\" \"${GIT_CONFIG_GLOBAL-unset}\" \"$PWD\" > \"$ZEROCLAW_GIT_BOUNDARY_MARKER\"\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions).unwrap();
+        // Git metadata authorization rejects hook symlinks, so copy the
+        // checked-in fixture from a child process.
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/git-boundary-hook.sh"),
+            )
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy git boundary hook fixture");
         let branch = "boundary-worktree";
         let status = std::process::Command::new("git")
             .args(["branch", branch])
@@ -6168,11 +6270,16 @@ mod tests {
         let marker = workspace.path().join("gpg-program-ran");
         let gpg_program = workspace.path().join("fake-gpg");
         std::fs::write(
-            &gpg_program,
-            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+            workspace.path().join("fake-gpg.marker"),
+            marker.to_str().unwrap(),
         )
         .unwrap();
-        std::fs::set_permissions(&gpg_program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/touch-marker-exit-1.sh"),
+            &gpg_program,
+        )
+        .unwrap();
 
         let tree = std::process::Command::new("git")
             .args(["rev-parse", "HEAD^{tree}"])
@@ -6412,8 +6519,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn git_read_diff_does_not_lazy_fetch_missing_promisor_objects() {
-        use std::os::unix::fs::PermissionsExt;
-
         let workspace = TempDir::new().unwrap();
         let read_only_root = TempDir::new().unwrap();
         bootstrap_repo(read_only_root.path(), &["tracked.txt"]).await;
@@ -6436,11 +6541,16 @@ mod tests {
         let marker = workspace.path().join("promisor-transport-ran");
         let ssh_command = workspace.path().join("marker-ssh-command");
         std::fs::write(
-            &ssh_command,
-            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+            workspace.path().join("marker-ssh-command.marker"),
+            marker.to_str().unwrap(),
         )
         .unwrap();
-        std::fs::set_permissions(&ssh_command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/touch-marker-exit-1.sh"),
+            &ssh_command,
+        )
+        .unwrap();
         for args in [
             [
                 "remote",
@@ -6988,6 +7098,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_log_keeps_pipe_characters_in_commit_subject() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &[]).await;
+        std::fs::write(tmp.path().join("README.md"), "changed").unwrap();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-am", "feat: accept a|b in filters"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "test commit must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool
+            .execute(json!({"operation": "log", "limit": 1}))
+            .await
+            .unwrap();
+        assert!(result.success, "log failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["commits"][0]["message"], "feat: accept a|b in filters",
+            "commit subject must not be cut at the first '|': {parsed}"
+        );
+    }
+
+    #[tokio::test]
     async fn git_stash_list_reads_from_configured_read_only_root() {
         let workspace = TempDir::new().unwrap();
         let read_only_root = TempDir::new().unwrap();
@@ -7027,6 +7163,72 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_status_reports_changed_and_renamed_paths() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["tracked.txt", "old name.txt"]).await;
+        std::fs::write(tmp.path().join("tracked.txt"), "modified").unwrap();
+        let mv = std::process::Command::new("git")
+            .args(["mv", "old name.txt", "new name.txt"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(mv.status.success(), "test rename must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "status"})).await.unwrap();
+        assert!(result.success, "status failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(
+            parsed["unstaged"],
+            json!([{"path": "tracked.txt", "status": "M"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["staged"],
+            json!([{"path": "new name.txt", "status": "R"}]),
+            "{parsed}"
+        );
+        assert_eq!(parsed["clean"], json!(false), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn git_status_reports_non_ascii_paths_unquoted() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["caf\u{e9}.txt", "old name.txt"]).await;
+        std::fs::write(tmp.path().join("caf\u{e9}.txt"), "modified").unwrap();
+        std::fs::write(tmp.path().join("new \u{fc}ber.txt"), "new").unwrap();
+        let mv = std::process::Command::new("git")
+            .args(["mv", "old name.txt", "r\u{e9}sum\u{e9} final.txt"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(mv.status.success(), "test rename must succeed");
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "status"})).await.unwrap();
+        assert!(result.success, "status failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        assert_eq!(parsed["branch"], json!("master"), "{parsed}");
+        assert_eq!(
+            parsed["unstaged"],
+            json!([{"path": "caf\u{e9}.txt", "status": "M"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["staged"],
+            json!([{"path": "r\u{e9}sum\u{e9} final.txt", "status": "R"}]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["untracked"],
+            json!(["new \u{fc}ber.txt"]),
+            "{parsed}"
+        );
     }
 
     #[tokio::test]
@@ -8092,7 +8294,7 @@ mod tests {
                 "worktree",
                 "add",
                 "--",
-                root.join("wt-a").to_str().unwrap(),
+                clean_verbatim_path(&root.join("wt-a")).to_str().unwrap(),
                 "topic",
             ],
         );
@@ -8159,7 +8361,7 @@ mod tests {
                 "worktree",
                 "add",
                 "--",
-                root.join("wt-a").to_str().unwrap(),
+                clean_verbatim_path(&root.join("wt-a")).to_str().unwrap(),
                 "topic",
             ],
         );
@@ -8739,6 +8941,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_diff_reports_full_path_for_files_with_spaces() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["release notes.txt"]).await;
+        std::fs::write(tmp.path().join("release notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(tmp.path());
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "release notes.txt", "{parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_diff_decodes_quoted_file_names() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt", "r\u{e9}sum\u{e9} v2.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "core.quotePath", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+        std::fs::write(root.join("r\u{e9}sum\u{e9} v2.txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let mut files: Vec<&str> = parsed["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hunk| hunk["file"].as_str().unwrap())
+            .collect();
+        files.dedup();
+        assert_eq!(files, ["notes.txt", "r\u{e9}sum\u{e9} v2.txt"], "{parsed}");
+    }
+
+    // Names with a literal `"` can't be created on Windows, so the escaped
+    // quote and control-character cases are checked against the header
+    // parser directly instead of through a real repository.
+    #[test]
+    fn diff_git_header_path_decodes_escaped_quotes_and_controls() {
+        let cases = [
+            (
+                r#"diff --git "a/say \"hi\".txt" "b/say \"hi\".txt""#,
+                "say \"hi\".txt",
+            ),
+            (
+                r#"diff --git "a/r\303\251sum\303\251 \"v2\".txt" "b/r\303\251sum\303\251 \"v2\".txt""#,
+                "r\u{e9}sum\u{e9} \"v2\".txt",
+            ),
+            (r#"diff --git "a/tab\there" "b/tab\there""#, "tab\there"),
+            (
+                r#"diff --git "a/back\\slash" "b/back\\slash""#,
+                "back\\slash",
+            ),
+            (
+                r#"diff --git a/plain.txt "b/re\"named\".txt""#,
+                "re\"named\".txt",
+            ),
+            (r#"diff --git "a/was\"quoted\"" b/plain.txt"#, "plain.txt"),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                GitOperationsTool::diff_git_header_path(line).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_diff_keeps_file_names_when_repository_disables_prefixes() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["config", "diff.noprefix", "true"]);
+        std::fs::write(root.join("notes.txt"), "changed").unwrap();
+
+        let tool = test_tool(&root);
+        let result = tool.execute(json!({"operation": "diff"})).await.unwrap();
+        assert!(result.success, "diff failed: {:?}", result.error);
+
+        let parsed: serde_json::Value = serde_json::from_str(&result.output.to_string()).unwrap();
+        let hunks = parsed["hunks"].as_array().unwrap();
+        assert!(!hunks.is_empty(), "{parsed}");
+        for hunk in hunks {
+            assert_eq!(hunk["file"], "notes.txt", "{parsed}");
+        }
+    }
+
+    #[tokio::test]
     async fn stash_push_rejected_when_it_would_revert_a_denied_file() {
         let tmp = TempDir::new().unwrap();
         bootstrap_repo(tmp.path(), &[".env"]).await;
@@ -9040,6 +9338,8 @@ mod tests {
     // authorizes a DIFFERENT pathname than Git acts on. These pin the exact
     // identity rule across every preflight surface.
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stash_push_rejected_when_a_newline_named_denied_file_would_revert() {
         // A file literally named "a\nb.txt" sits under deny_write. The old
@@ -9074,6 +9374,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn checkout_rejected_when_a_newline_named_denied_file_would_overwrite() {
         let newline_name = "a\nb.txt";
@@ -9121,6 +9423,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn quoted_and_non_ascii_names_round_trip_exactly_through_the_diff_preflight() {
         // Characters Git C-quotes in line output (quote, backslash) plus
@@ -9236,6 +9540,8 @@ mod tests {
         );
     }
 
+    // Windows does not allow this file name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stash_pop_rejected_when_a_newline_named_untracked_file_is_denied() {
         // Stash-pop identity: the entry's untracked half carries a
@@ -9677,11 +9983,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         std::fs::write(wt.join("protected.txt"), "keep me").unwrap();
 
         let security = Arc::new(SecurityPolicy {
@@ -9718,11 +10030,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
 
         let security = Arc::new(SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
@@ -10730,11 +11048,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         // Remove the worktree directory by hand (not via `worktree remove`)
         // so Git considers its admin entry stale and prunable.
         std::fs::remove_dir_all(&wt).unwrap();
@@ -10780,11 +11104,17 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let wt = root.join("wt");
 
-        std::process::Command::new("git")
-            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "side"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
+        // Git for Windows cannot create a worktree at a `\\?\` path.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                clean_verbatim_path(&wt).to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         std::fs::remove_dir_all(&wt).unwrap();
         let admin_dir = root.join(".git").join("worktrees").join("wt");
 

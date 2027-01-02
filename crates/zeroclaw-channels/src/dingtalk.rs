@@ -9,7 +9,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendDelivery, SendMessage};
 use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
@@ -111,6 +111,15 @@ fn bare_recipient(recipient: &str) -> &str {
 }
 
 fn fallback_target(entry: Option<&SessionWebhook>, recipient: &str) -> FallbackTarget {
+    // An explicit `user:`/`group:` prefix is binding: it wins over
+    // any remembered session, even a cached session whose id matches
+    // the bare recipient. `user:<groupId>` (operator mistake) must
+    // attempt private delivery and fail safely, never post to the
+    // group; symmetrically `group:<staffId>` must never route to a
+    // cached private session.
+    if recipient.starts_with("user:") || recipient.starts_with("group:") {
+        return classify_recipient(recipient);
+    }
     // A remembered session only routes the send when the recipient
     // actually identifies that session: group sessions by their
     // conversation id, private sessions by the sender staff id. A
@@ -130,6 +139,33 @@ fn fallback_target(entry: Option<&SessionWebhook>, recipient: &str) -> FallbackT
             FallbackTarget::Oto(entry.sender_staff_id.clone())
         }
         _ => classify_recipient(recipient),
+    }
+}
+
+/// Whether a remembered session may serve as the webhook fallback
+/// for `target`: session type and identity must both match the
+/// (possibly explicitly prefixed) destination. A conflicting session
+/// — e.g. a cached group under the id named by `user:<groupId>` —
+/// is ignored, so the fallback can never post to the group webhook
+/// when private delivery fails (and vice versa).
+fn session_matches_target(
+    entry: &SessionWebhook,
+    target: &FallbackTarget,
+    bare_recipient: &str,
+) -> bool {
+    // The entry was looked up by `bare_recipient`, so a type match
+    // plus either identity match or the lookup key naming the target
+    // is the same conversation. A type mismatch (cached group for a
+    // `user:` destination, cached private for `group:`) never matches.
+    match target {
+        FallbackTarget::Oto(staff_id) => {
+            entry.conversation_type != "2"
+                && (&entry.sender_staff_id == staff_id || bare_recipient == staff_id)
+        }
+        FallbackTarget::Group(conversation_id) => {
+            entry.conversation_type == "2"
+                && (&entry.conversation_id == conversation_id || bare_recipient == conversation_id)
+        }
     }
 }
 
@@ -698,9 +734,19 @@ impl DingTalkChannel {
     /// Text of a robot callback. Plain messages carry it in `text.content`;
     /// text sent together with an inline picture arrives as msgtype
     /// `richText`, whose `content.richText` list holds the text segments
-    /// alongside the picture items.
+    /// alongside the picture items. A voice message arrives as msgtype
+    /// `audio` with DingTalk's speech-to-text result in `content.recognition`.
     fn extract_text(data: &serde_json::Value) -> String {
-        if data.get("msgtype").and_then(|t| t.as_str()) == Some("richText") {
+        let msgtype = data.get("msgtype").and_then(|t| t.as_str());
+        if msgtype == Some("audio") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("recognition"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if msgtype == Some("richText") {
             return data
                 .get("content")
                 .and_then(|c| c.get("richText"))
@@ -792,6 +838,10 @@ impl Channel for DingTalkChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.send_with_delivery(message).await.map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
         let result = async {
             let title = message.subject.as_deref().unwrap_or("ZeroClaw");
             let entry = {
@@ -811,7 +861,7 @@ impl Channel for DingTalkChannel {
                 .send_via_open_api(&target, title, &message.content)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(SendDelivery::Text),
                 Err(e) => e,
             };
             // 2) Session webhook fallback, while it is still fresh
@@ -828,7 +878,13 @@ impl Channel for DingTalkChannel {
                 "dingtalk: open api send failed, falling back to session webhook"
             );
             let webhook_error = match &entry {
-                Some(entry) if !entry.is_expired(now_unix()) => {
+                Some(entry)
+                    if session_matches_target(
+                        entry,
+                        &target,
+                        bare_recipient(&message.recipient),
+                    ) && !entry.is_expired(now_unix()) =>
+                {
                     let body = serde_json::json!({
                         "msgtype": "markdown",
                         "markdown": {"title": title, "text": message.content}
@@ -853,11 +909,14 @@ impl Channel for DingTalkChannel {
                         // {"errcode":0,"errmsg":"ok"}. A body that cannot
                         // be read means the reply's outcome is unknown, so
                         // it is a failed send; a readable body that is not
-                        // JSON or has no `errcode` is still delivered.
+                        // JSON or has no `errcode` is still accepted, but
+                        // cannot confirm delivery.
                         let text = resp.text().await.map_err(reqwest::Error::without_url)?;
                         let result: serde_json::Value =
                             serde_json::from_str(&text).unwrap_or_default();
-                        let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let Some(errcode) = result.get("errcode").and_then(|v| v.as_i64()) else {
+                            return Ok(SendDelivery::Unconfirmed);
+                        };
                         if errcode != 0 {
                             let errmsg = result
                                 .get("errmsg")
@@ -867,16 +926,24 @@ impl Channel for DingTalkChannel {
                                 "DingTalk webhook reply error (errcode={errcode}): {errmsg}"
                             );
                         }
-                        Ok(())
+                        Ok(SendDelivery::Text)
                     }
                     .await;
                     match attempt {
-                        Ok(_) => return Ok(()),
+                        Ok(delivery) => return Ok(delivery),
                         Err(e) => e,
                     }
                 }
-                Some(_) => anyhow::Error::msg("session webhook expired"),
-                None => anyhow::Error::msg("no session webhook for recipient"),
+                Some(entry)
+                    if session_matches_target(
+                        entry,
+                        &target,
+                        bare_recipient(&message.recipient),
+                    ) =>
+                {
+                    anyhow::Error::msg("session webhook expired")
+                }
+                _ => anyhow::Error::msg("no session webhook for recipient"),
             };
             ::zeroclaw_log::record!(
                 WARN,
@@ -911,6 +978,11 @@ impl Channel for DingTalkChannel {
     /// `error_notice` swaps to ❌Error instead.
     async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.send(message).await?;
+        self.spawn_completion_reaction(message, EMOTION_DONE).await;
+        Ok(())
+    }
+
+    async fn complete_final_reply(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.spawn_completion_reaction(message, EMOTION_DONE).await;
         Ok(())
     }
@@ -1420,6 +1492,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_final_reply_consumes_thinking_targets_without_sending() {
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+        }
+        let reply = SendMessage::new("already delivered", "chat")
+            .in_reply_to(Some("inbound-1".into()))
+            .merged_in_reply_to(vec!["inbound-2".into()]);
+        ch.complete_final_reply(&reply).await.unwrap();
+        assert!(
+            ch.reaction_targets.read().await.is_empty(),
+            "a skipped final reply must still resolve Thinking on the answered messages"
+        );
+    }
+
+    #[tokio::test]
     async fn ack_reactions_resolver_reads_live_setting() {
         // The resolver reads canonical config at reaction time: flipping
         // the setting after construction changes behavior with no restart.
@@ -1632,7 +1722,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1654,7 +1744,12 @@ mod tests {
             },
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Unconfirmed
+        );
     }
 
     #[tokio::test]
@@ -1665,7 +1760,7 @@ mod tests {
                 "errcode": 0,
                 "errmsg": "ok",
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let ch = DingTalkChannel::new(
@@ -1687,7 +1782,12 @@ mod tests {
             },
         );
 
-        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
+        let message = SendMessage::new("hello", "chat-1");
+        ch.send(&message).await.unwrap();
+        assert_eq!(
+            ch.send_with_delivery(&message).await.unwrap(),
+            SendDelivery::Text
+        );
     }
 
     #[test]
@@ -1799,6 +1899,26 @@ client_secret = "secret"
         assert_eq!(
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
+        );
+    }
+
+    #[test]
+    fn extract_text_reads_speech_recognition_of_an_audio_message() {
+        // Shape from DingTalk's robot message callback: a voice message
+        // arrives as msgtype `audio` with DingTalk's transcript in
+        // `content.recognition`.
+        let data = serde_json::json!({
+            "msgtype": "audio",
+            "content": {
+                "duration": 4000,
+                "downloadCode": "dl-1",
+                "recognition": "what is the weather today"
+            },
+            "senderStaffId": "staff-1",
+        });
+        assert_eq!(
+            DingTalkChannel::extract_text(&data),
+            "what is the weather today"
         );
     }
 
@@ -2069,6 +2189,173 @@ client_secret = "secret"
         assert!(
             paths.contains(&"/hook"),
             "webhook fallback must run, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_prefix_overrides_cached_conflicting_session() {
+        // Cached group session, destination explicitly private with
+        // the same id: explicit type wins, target stays oTo.
+        let group = fake_session("2", u64::MAX);
+        assert_eq!(
+            fallback_target(Some(&group), "user:cid-9"),
+            FallbackTarget::Oto("cid-9".into())
+        );
+        assert!(!session_matches_target(
+            &group,
+            &FallbackTarget::Oto("cid-9".into()),
+            "cid-9"
+        ));
+        // Symmetric: cached private session, destination explicitly
+        // group with the staff id.
+        let private = fake_session("1", u64::MAX);
+        assert_eq!(
+            fallback_target(Some(&private), "group:12345678901234567890"),
+            FallbackTarget::Group("12345678901234567890".into())
+        );
+        assert!(!session_matches_target(
+            &private,
+            &FallbackTarget::Group("12345678901234567890".into()),
+            "12345678901234567890"
+        ));
+        // Matching sessions still serve as fallback.
+        assert!(session_matches_target(
+            &group,
+            &FallbackTarget::Group("cid-9".into()),
+            "cid-9"
+        ));
+        assert!(session_matches_target(
+            &private,
+            &FallbackTarget::Oto("12345678901234567890".into()),
+            "12345678901234567890"
+        ));
+    }
+
+    /// Maintainer blocking case end to end: cached group session +
+    /// `user:<groupId>` destination. Private Open API delivery
+    /// fails; neither the group endpoint nor the group session
+    /// webhook may receive the message — the send fails safely.
+    #[tokio::test]
+    async fn explicit_user_prefix_never_reaches_cached_group() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/oauth2/accessToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "tok", "expireIn": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(
+                "/v1.0/robot/oToMessages/batchSend",
+            ))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/robot/groupMessages/send"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut ch = DingTalkChannel::new(
+            "robot-code".into(),
+            "secret".into(),
+            "test",
+            Arc::new(Vec::new),
+        );
+        ch.api_base = Some(server.uri());
+        let mut entry = fake_session("2", now_unix() + 3600);
+        entry.session_webhook = format!("{}/hook", server.uri());
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("cid-9".to_string(), entry);
+        ch.send(&SendMessage::new("private reminder", "user:cid-9"))
+            .await
+            .expect_err("private delivery fails safely");
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        assert!(
+            paths.contains(&"/v1.0/robot/oToMessages/batchSend"),
+            "private endpoint attempted, got {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/v1.0/robot/groupMessages/send"),
+            "group endpoint must not receive it, got {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/hook"),
+            "group webhook must not receive it, got {paths:?}"
+        );
+    }
+
+    /// Symmetric end to end: cached private session +
+    /// `group:<staffId>` destination; group delivery fails and the
+    /// private webhook must not receive the message.
+    #[tokio::test]
+    async fn explicit_group_prefix_never_reaches_cached_private() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/oauth2/accessToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessToken": "tok", "expireIn": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1.0/robot/groupMessages/send"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(
+                "/v1.0/robot/oToMessages/batchSend",
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut ch = DingTalkChannel::new(
+            "robot-code".into(),
+            "secret".into(),
+            "test",
+            Arc::new(Vec::new),
+        );
+        ch.api_base = Some(server.uri());
+        let mut entry = fake_session("1", now_unix() + 3600);
+        entry.session_webhook = format!("{}/hook", server.uri());
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("12345678901234567890".to_string(), entry);
+        ch.send(&SendMessage::new(
+            "group reminder",
+            "group:12345678901234567890",
+        ))
+        .await
+        .expect_err("group delivery fails safely");
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        assert!(
+            paths.contains(&"/v1.0/robot/groupMessages/send"),
+            "group endpoint attempted, got {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/v1.0/robot/oToMessages/batchSend"),
+            "private endpoint must not receive it, got {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/hook"),
+            "private webhook must not receive it, got {paths:?}"
         );
     }
 

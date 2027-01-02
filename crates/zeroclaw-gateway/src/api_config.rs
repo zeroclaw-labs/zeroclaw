@@ -4045,13 +4045,14 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            // Keep the large config preparation future off the handler's
+            // stack, as in preflight_reload.
+            let prepare = zeroclaw_config::schema::Config::prepare_from_migrated_toml(
                 &new_content,
                 &config_path,
                 &data_dir,
-            )
-            .await
-            {
+            );
+            let mut prepared = match Box::pin(prepare).await {
                 Ok(config) => config,
                 Err(e) => {
                     return error_response(ConfigApiError::new(
@@ -4090,6 +4091,7 @@ pub async fn handle_migrate(
             // dropped request cannot leave a replaced file without its
             // publication.
             let replace_config_path = config_path.clone();
+            #[cfg(unix)]
             let replace_parent = parent.clone();
             let response_backup_path = backup_path.display().to_string();
             let pending_reload = Arc::clone(&state.pending_reload);
@@ -4481,6 +4483,9 @@ mod tests {
             config: authority.live_handle(),
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider),
             model: "test-model".into(),
             temperature: None,
@@ -5850,8 +5855,26 @@ mod tests {
     /// validation, which for migration acceptance is stricter than
     /// resilient boot. The original file, backup state, and published
     /// pair must all remain unchanged.
-    #[tokio::test]
-    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+    #[test]
+    fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner() {
         // A valid, unencrypted v1 body; migration acceptance is tested,
         // not secret hydration.
         let v1 = zeroclaw_config::migration::generate(
@@ -5876,8 +5899,10 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // `Config` grows with every provider slot. Boxing the handler future
+        // keeps it off the default test-thread stack in unoptimized builds.
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
@@ -7955,14 +7980,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
 
         // Persist failed -> error response, not a clean rename.
@@ -8024,14 +8049,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(resp.status().is_success(), "a clean rename returns success");
 
@@ -8111,14 +8136,14 @@ mod tests {
         // Re-issue the SAME rename. Beforethis returned 404 (from absent in
         // the committed config); now it resumes and re-runs the lagging effects.
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(
             resp.status().is_success(),
@@ -8749,6 +8774,11 @@ mod tests {
         const SECRET: &str = "gw-live-8d2c4f1a-DISTINCTIVE-6b9e3a70";
         const SENTINEL: &str = "api_config test: end of drift";
 
+        if crate::ran_capture_test_in_child(
+            "api_config::tests::compute_drift_keeps_an_unparseable_line_out_of_the_log",
+        ) {
+            return;
+        }
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   EMPTY_ACTIVE_ROUTE,
   EMPTY_LIVE_USAGE,
+  cacheMetrics,
   computeCacheHitPercent,
   formatModelSpendSummary,
   formatUsd,
@@ -82,6 +83,19 @@ test('cache hit percent is null without input and clamped otherwise', () => {
   assert.equal(computeCacheHitPercent(200, 50), 25);
   assert.equal(computeCacheHitPercent(100, 150), 100);
   assert.equal(computeCacheHitPercent(100, -5), 0);
+});
+
+test('cache hit uses reported input, coverage uses all input', () => {
+  assert.deepEqual(cacheMetrics(400, 20, 100), { hit: 20, coverage: 25 });
+  assert.deepEqual(cacheMetrics(400, 0, 400), { hit: 0, coverage: 100 });
+  assert.deepEqual(cacheMetrics(400, 0, 0), { hit: null, coverage: 0 });
+});
+
+test('unknown or inconsistent counters do not imply zero or perfect cache use', () => {
+  for (const result of [cacheMetrics(0, 0, 0), cacheMetrics(100, 25), cacheMetrics(100, 25, 20),
+    cacheMetrics(100, 25, 101), cacheMetrics(100, 0, NaN), cacheMetrics(100, -1, 100)]) {
+    assert.deepEqual(result, { hit: null, coverage: null });
+  }
 });
 
 test('formatUsd keeps sub-cent amounts visible', () => {

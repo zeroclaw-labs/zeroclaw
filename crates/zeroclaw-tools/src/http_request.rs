@@ -3852,58 +3852,47 @@ api_token = "Bearer from-secret"
 
     #[tokio::test]
     async fn ipv6_end_to_end_real_request_over_loopback() {
+        use rustix::io::Errno;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const BODY: &str = "hello from ipv6!";
         let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
-        let listener = match tokio::net::TcpListener::bind("[::1]:0").await {
-            Ok(l) => l,
-            Err(_) => return, // IPv6 not available in this environment
+        let listener = match std::net::TcpListener::bind("[::1]:0") {
+            Ok(listener) => listener,
+            Err(err) => match Errno::from_io_error(&err) {
+                Some(Errno::ADDRNOTAVAIL | Errno::AFNOSUPPORT | Errno::PROTONOSUPPORT) => {
+                    eprintln!("Skipping IPv6 loopback test: {err}");
+                    return;
+                }
+                _ => panic!("Failed to bind IPv6 loopback listener: {err}"),
+            },
         };
-        let port = listener.local_addr().unwrap().port();
+        let server = MockServer::builder().listener(listener).start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BODY))
+            .expect(1)
+            .mount(&server)
+            .await;
 
-        // Spawn a minimal HTTP server that responds with a known body.
-        let server_handle = zeroclaw_spawn::spawn!(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::AsyncWriteExt;
-                let response = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhello from ipv6!";
-                let _ = stream.write_all(response).await;
-                let _ = stream.flush().await;
-            }
-        });
-
-        let url = format!("http://[::1]:{port}/");
-
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let tool = HttpRequestTool::new(
-            security,
-            vec!["::1".to_string()],
-            1_000_000, // max_response_size
-            5,         // timeout_secs
-            true,      // allow_private_hosts
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-
+        let tool = test_tool_with_private(vec!["::1"], true);
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            tool.execute(json!({
-                "url": url,
-                "method": "GET"
-            })),
+            tool.execute(json!({ "url": server.uri(), "method": "GET" })),
         )
-        .await;
+        .await
+        .expect("IPv6 loopback request timed out")
+        .expect("IPv6 loopback request failed");
 
-        // Abort the server task regardless of outcome.
-        server_handle.abort();
-
-        match result {
-            Ok(Ok(r)) if r.success && r.output.contains("hello from ipv6!") => {}
-            Ok(Ok(_)) => {} // request completed but response didn't match — acceptable
-            Ok(Err(_)) => {} // validation/network error — acceptable
-            Err(_) => {}    // timeout — IPv6 connectivity may be unavailable
-        }
+        assert!(result.success, "IPv6 loopback error: {:?}", result.error);
+        let data = result.output.data().expect("structured HTTP response");
+        assert_eq!(data["status"], 200);
+        assert_eq!(data["body"], BODY);
+        assert!(
+            result.output.contains(BODY),
+            "got {}",
+            result.output.as_str()
+        );
     }
 
     /// A globally-classified NAT64 prefix, the shape a real deployment uses.

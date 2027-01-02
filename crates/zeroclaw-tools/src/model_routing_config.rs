@@ -2434,6 +2434,25 @@ mod tests {
             .await;
     }
 
+    /// Debug builds on Windows need more than the 2 MiB test thread stack for
+    /// the probe tests.
+    fn block_on_large_stack<F: std::future::Future<Output = ()>>(
+        test: impl FnOnce() -> F + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(test());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     async fn env_override_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
         use std::sync::OnceLock;
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -4212,8 +4231,15 @@ mod tests {
     /// resolve at boot: that stale credential is not what the runtime will
     /// send, and constructing or dispatching with it can fail the update over a
     /// key that was never going to be used.
-    #[tokio::test]
-    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+    #[test]
+    fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+        block_on_large_stack(
+            set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body,
+        );
+    }
+
+    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body()
+     {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4441,31 +4467,31 @@ mod tests {
     /// The composed unavailable-model boundary the linked issue calls for: a
     /// realistic `model_not_found` rejection from the endpoint must reach the
     /// operator as an unsuccessful result and restore the persisted alias.
-    #[tokio::test]
-    async fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found() {
+    #[test]
+    fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found() {
+        block_on_large_stack(
+            set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found_inner,
+        );
+    }
+
+    async fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found_inner()
+    {
         use wiremock::MockServer;
 
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_unavailable_model_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
         let before = read_saved_provider_entry(&cfg_path, "openai", ALIAS)
             .expect("precondition: the alias exists before set_default updates it");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",
@@ -4821,33 +4847,30 @@ mod tests {
     /// When the environment overrides the alias model, the probe validates the
     /// environment-effective model, so a failure must name that model rather
     /// than the one just written to disk.
-    #[tokio::test]
-    async fn set_default_failure_names_the_environment_effective_model() {
+    #[test]
+    fn set_default_failure_names_the_environment_effective_model() {
+        block_on_large_stack(set_default_failure_names_the_environment_effective_model_inner);
+    }
+
+    async fn set_default_failure_names_the_environment_effective_model_inner() {
         use wiremock::MockServer;
 
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_env_model_diagnostic_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-env-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
 
         let model_var =
             "ZEROCLAW_providers__models__openai__probe_env_model_diagnostic_case__model";
         let _model = TestEnvVar::set(&_env_guard, model_var, "gpt-env-missing");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",
