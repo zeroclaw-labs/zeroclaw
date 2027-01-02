@@ -128,6 +128,8 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay
     && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
     && echo "fn main() {}" > xtask/src/bin/fluent.rs \
     && echo "fn main() {}" > xtask/src/bin/web.rs \
+    && mkdir -p crates/zeroclaw-infra/benches \
+    && echo "fn main() {}" > crates/zeroclaw-infra/benches/session_sqlite.rs \
     && mkdir -p crates/zeroclaw-hardware/examples \
     && echo "fn main() {}" > crates/zeroclaw-hardware/examples/esp32_sim.rs \
     && mkdir -p crates/zeroclaw-plugins/examples \
