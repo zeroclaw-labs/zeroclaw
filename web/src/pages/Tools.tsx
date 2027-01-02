@@ -23,7 +23,7 @@ import {
 } from '@/lib/api';
 import { loadAgentPickerSummaries, type AgentPickerSummary } from '@/lib/agents';
 import { t } from '@/lib/i18n';
-import { Badge, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Card, PageHeader } from '@/components/ui';
 import {
   applyToolAccessPatch,
   buildToolAccessPatch,
@@ -233,11 +233,11 @@ export default function Tools() {
 
   if (error) {
     return (
-      <div className="p-6">
+      <PageContainer>
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
           {t('tools.load_error')}: {error}
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -250,7 +250,7 @@ export default function Tools() {
   }
 
   return (
-    <div className="p-6 space-y-6">
+    <PageContainer className="space-y-6">
       <PageHeader
         title={t('tools.title')}
         description={
@@ -438,7 +438,7 @@ export default function Tools() {
           </div>
         </section>
       )}
-    </div>
+    </PageContainer>
   );
 }
 

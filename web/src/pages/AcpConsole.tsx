@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { Badge, Button, Card, PageHeader, type BadgeTone } from '@/components/ui';
+import { PageContainer, Badge, Button, Card, PageHeader, type BadgeTone } from '@/components/ui';
 import { loadAgentPickerSummaries, type AgentPickerSummary } from '@/lib/agents';
 import {
   AcpWebSocketClient,
@@ -517,7 +517,7 @@ export default function AcpConsole() {
       : 'error';
 
   return (
-    <div className="p-6 max-w-7xl mx-auto h-full flex flex-col gap-4">
+    <PageContainer className="h-full flex flex-col gap-4">
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2.5">
@@ -750,7 +750,7 @@ export default function AcpConsole() {
           </Card>
         </aside>
       </main>
-    </div>
+    </PageContainer>
   );
 }
 

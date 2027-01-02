@@ -178,7 +178,7 @@ import EntityEnabledToggle from "@/components/EntityEnabledToggle";
 import { useSSE } from "@/hooks/useSSE";
 import { usePolling } from "@/hooks/usePolling";
 import { t, type TranslationKey } from "@/lib/i18n";
-import { StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
+import { PageContainer, StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
 
 type TabId =
   | "overview"
@@ -1878,7 +1878,7 @@ export default function Dashboard() {
 
   if (error) {
     return (
-      <div className="p-6 animate-fade-in">
+      <PageContainer className="animate-fade-in">
         <div
           className="rounded-2xl border p-4"
           style={{
@@ -1889,7 +1889,7 @@ export default function Dashboard() {
         >
           {t("dashboard.load_error")}: {error}
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -1908,7 +1908,7 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <AgentsSection />
 
       {/* Global system stats — tab navigation. Scrolls horizontally when the
@@ -1978,7 +1978,7 @@ export default function Dashboard() {
           onWindowChange={setCostWindow}
         />
       )}
-    </div>
+    </PageContainer>
   );
 }
 

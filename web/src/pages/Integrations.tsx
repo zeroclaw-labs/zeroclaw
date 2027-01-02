@@ -4,7 +4,7 @@ import { Puzzle, Check, Zap, ArrowRight } from 'lucide-react';
 import type { Integration } from '@/types/api';
 import { getIntegrations } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
-import { Badge, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Card, PageHeader } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
 import { configHref } from '@/pages/integrations.logic';
 
@@ -87,11 +87,11 @@ export default function Integrations() {
 
   if (error) {
     return (
-      <div className="p-6">
+      <PageContainer>
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
           {t('integrations.load_error')}: {error}
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -104,7 +104,7 @@ export default function Integrations() {
   }
 
   return (
-    <div className="p-6 space-y-6">
+    <PageContainer className="space-y-6">
       <PageHeader
         title={t('integrations.title')}
         description={t('integrations.subtitle')}
@@ -207,6 +207,6 @@ export default function Integrations() {
           </div>
         ))
       )}
-    </div>
+    </PageContainer>
   );
 }

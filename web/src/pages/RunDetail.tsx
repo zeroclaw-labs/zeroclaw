@@ -19,7 +19,7 @@ import {
 } from '@/lib/sops';
 import { useRunOverlay } from '@/hooks/useRunOverlay';
 import { t } from '@/lib/i18n';
-import { Badge, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Card, PageHeader } from '@/components/ui';
 import SopStepList from '@/components/SopStepList';
 import RunLogsPanel from '@/components/RunLogsPanel';
 import SopCanvas from './SopCanvas';
@@ -144,7 +144,7 @@ export default function RunDetail() {
   const error = loadError ?? overlayError;
 
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <PageHeader
         title={sop}
         description={runId}
@@ -264,6 +264,6 @@ export default function RunDetail() {
           active={overlay ? !isTerminalRunStatus(overlay.status) : false}
         />
       ) : null}
-    </div>
+    </PageContainer>
   );
 }

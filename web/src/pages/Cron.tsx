@@ -19,7 +19,7 @@ import {
   isValidCronExpression,
 } from '@/lib/cron';
 import { t } from '@/lib/i18n';
-import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Button, Card, PageHeader } from '@/components/ui';
 import CronFieldsInput from '@/components/CronFieldsInput';
 import ToolPicker from '@/components/ToolPicker';
 import type { CronJob, CronRun } from '@/types/api';
@@ -591,11 +591,11 @@ export default function Cron() {
 
   if (loadError) {
     return (
-      <div className="p-6">
+      <PageContainer>
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
           {t('cron.load_error')}: {loadError}
         </div>
-      </div>
+      </PageContainer>
     );
   }
 
@@ -608,7 +608,7 @@ export default function Cron() {
   }
 
   return (
-    <div className="flex flex-col h-full p-6 gap-6 overflow-hidden">
+    <PageContainer className="flex flex-col h-full gap-6 overflow-hidden">
       <PageHeader
         title={t('cron.scheduled_tasks')}
         actions={
@@ -1256,6 +1256,6 @@ export default function Cron() {
           </table>
         </Card>
       )}
-    </div>
+    </PageContainer>
   );
 }

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { DiagResult } from '@/types/api';
 import { runDoctor } from '@/lib/api';
-import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Button, Card, PageHeader } from '@/components/ui';
 import ReloadDaemonButton from '@/components/sections/ReloadDaemonButton';
 import DoctorFixModal from '@/components/DoctorFixModal';
 import { t } from '@/lib/i18n';
@@ -205,7 +205,7 @@ export default function Doctor() {
   }, {});
 
   return (
-    <div className="p-6 space-y-6">
+    <PageContainer className="space-y-6">
       <PageHeader
         title={t('doctor.diagnostics_title')}
         description={t('doctor.system_diagnostics')}
@@ -367,6 +367,6 @@ export default function Doctor() {
           <p className="text-sm text-pc-text-muted">{t('doctor.empty_hint')}</p>
         </Card>
       )}
-    </div>
+    </PageContainer>
   );
 }

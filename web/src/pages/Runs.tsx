@@ -7,7 +7,7 @@ import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
 import { formatRelative } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import { Badge, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Card, PageHeader } from '@/components/ui';
 import { confirmsCancellation, runsStreamEffect } from './runs.logic';
 
 type RunsFrame =
@@ -164,7 +164,7 @@ export default function Runs() {
   }, []);
 
   return (
-    <div className="space-y-4">
+    <PageContainer className="space-y-4">
       <PageHeader
         title={t('runs.title')}
         description={t('runs.subtitle')}
@@ -274,6 +274,6 @@ export default function Runs() {
           </table>
         </Card>
       )}
-    </div>
+    </PageContainer>
   );
 }

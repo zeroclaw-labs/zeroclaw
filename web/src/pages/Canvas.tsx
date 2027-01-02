@@ -5,7 +5,7 @@ import { apiFetch } from '@/lib/api';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
-import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Button, Card, PageHeader } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { canvasHtmlDocument } from './canvasHtmlDocument';
 
@@ -288,7 +288,7 @@ export default function Canvas() {
   };
 
   return (
-    <div className="p-6 space-y-4 h-full flex flex-col">
+    <PageContainer className="space-y-4 h-full flex flex-col">
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2.5">
@@ -462,6 +462,6 @@ export default function Canvas() {
           <span>{new Date(currentFrame.timestamp).toLocaleString()}</span>
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

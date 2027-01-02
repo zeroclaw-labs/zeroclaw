@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Bot, Plus, AlertCircle, MessageSquare, Power } from 'lucide-react';
 import AgentCard from '@/components/AgentCard';
 import AgentDrawer from '@/components/AgentDrawer';
-import { Badge, Button, PageHeader } from '@/components/ui';
+import { PageContainer, Badge, Button, PageHeader } from '@/components/ui';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
 import { loadAgentSummaries, toggleAgentEnabled, type AgentSummary } from '@/lib/agents';
@@ -27,7 +27,7 @@ export default function AgentsList() {
 function AvailableAgentsList() {
   const { loading, agents, error, retry } = useAvailableAgents(true);
   return (
-    <div className="p-6 max-w-6xl mx-auto">
+    <PageContainer>
       <PageHeader
         className="mb-6"
         title={t('nav.agents')}
@@ -99,7 +99,7 @@ function AvailableAgentsList() {
           })}
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }
 
@@ -177,7 +177,7 @@ function OperatorAgentsList() {
       : state.agents.find((a) => a.alias === selectedAlias) ?? null;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto">
+    <PageContainer>
       <PageHeader
         className="mb-6"
         title={t('nav.agents')}
@@ -229,7 +229,7 @@ function OperatorAgentsList() {
         onToggle={toggleEnabled}
         toggling={selectedAgent ? toggling.has(selectedAgent.alias) : false}
       />
-    </div>
+    </PageContainer>
   );
 }
 

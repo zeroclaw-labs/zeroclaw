@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, XCircle, Loader2, Plus, Save, Trash2, X } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Badge, Card, PageHeader, HelpTip } from '@/components/ui';
+import { PageContainer, Badge, Card, PageHeader, HelpTip } from '@/components/ui';
 import SopCanvas from './SopCanvas';
 import { planSopSave, sopErrorText } from './sopSavePlan';
 import { blankStep } from './sopSteps.logic';
@@ -1661,7 +1661,7 @@ export function SopsList() {
   }, []);
 
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <PageHeader
         title={t('sops.title')}
         description={t('sops.subtitle')}
@@ -1705,7 +1705,7 @@ export function SopsList() {
           </ul>
         </Card>
       )}
-    </div>
+    </PageContainer>
   );
 }
 
@@ -1753,7 +1753,7 @@ export function SopView() {
   }, [name, navigate]);
 
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <PageHeader
         title={name}
         description={viewSop?.description || t('sops.subtitle')}
@@ -1825,7 +1825,7 @@ export function SopView() {
           </>
         ) : null}
       </div>
-    </div>
+    </PageContainer>
   );
 }
 
@@ -2195,16 +2195,16 @@ export function SopEditor() {
 
   if (!draft || !editorHandlers) {
     return (
-      <div className="p-6">
+      <PageContainer>
         <Card>
           <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
         </Card>
-      </div>
+      </PageContainer>
     );
   }
 
   return (
-    <div className="p-6 space-y-6 animate-fade-in">
+    <PageContainer className="space-y-6 animate-fade-in">
       <PageHeader title={t('sops.editor_title')} description={t('sops.subtitle')} />
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)]">
         <DraftSidebar
@@ -2260,6 +2260,6 @@ export function SopEditor() {
           ) : null}
         </div>
       </div>
-    </div>
+    </PageContainer>
   );
 }

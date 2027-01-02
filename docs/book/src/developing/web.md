@@ -37,6 +37,10 @@ cargo web install       # npm ci --ignore-scripts in web/
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.
 
+## Page layout
+
+Use `PageContainer` from `@/components/ui` as the outer wrapper for ordinary dashboard pages. It applies the standard page gutter. Preserve page-specific spacing and flex/height requirements through `className`; constrain inner panels when needed rather than centering the whole page. Full-bleed chat and logs, the Config split pane, and the centered Quickstart wizard keep their specialized layouts.
+
 ## Logic tests
 
 Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:
