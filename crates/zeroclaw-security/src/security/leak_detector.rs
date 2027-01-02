@@ -175,6 +175,14 @@ impl LeakDetector {
                     Regex::new(r"sk-[a-zA-Z0-9]{48,}").unwrap(),
                     "OpenAI-style API key",
                 ),
+                // Project, service-account and admin keys carry a typed
+                // prefix and use the URL-safe base64 alphabet (`-`/`_`), so
+                // neither legacy pattern above matches them.
+                (
+                    Regex::new(r"sk-(?:proj|svcacct|admin)-[a-zA-Z0-9_-]{40,}")
+                        .expect("static OpenAI project key regex must compile"),
+                    "OpenAI API key",
+                ),
                 // Anthropic
                 (
                     Regex::new(r"sk-ant-[a-zA-Z0-9-_]{32,}").unwrap(),
@@ -1411,6 +1419,68 @@ MIIEowIBAAKCAQEA0ZPr5JeyVDonXsKhfq...
             detector.scan("xoxe.example.com"),
             LeakResult::Clean
         ));
+    }
+
+    #[test]
+    fn detects_openai_project_service_account_and_admin_keys() {
+        // High-entropy scanning is off so the OpenAI pattern itself has to
+        // catch these keys, as it does for legacy `sk-` keys.
+        let detector = LeakDetector::with_config(&LeakDetectionConfig {
+            high_entropy_tokens: false,
+            ..LeakDetectionConfig::default()
+        });
+        // Assembled at runtime so push protection does not mistake the
+        // synthetic fixture for a live OpenAI key.
+        let body = [
+            "AbC123dEf456GhI789jKl012MnO345pQr678StU901vWx234",
+            "T3Blbk",
+            "FJ",
+            "yZa567-BcD890_eFg123HiJ456kLm789NoP012qRs345TuV",
+        ]
+        .concat();
+
+        for prefix in ["sk-proj-", "sk-svcacct-", "sk-admin-"] {
+            let key = format!("{prefix}{body}");
+            let content = format!("Use this key: {key} for the request");
+            match detector.scan(&content) {
+                LeakResult::Detected { patterns, redacted } => {
+                    assert!(
+                        patterns.iter().any(|p| p.contains("OpenAI")),
+                        "{prefix}: expected an OpenAI pattern, got {patterns:?}"
+                    );
+                    assert!(
+                        !redacted.contains(&body),
+                        "{prefix}: key survived redaction in `{redacted}`"
+                    );
+                    assert!(redacted.contains("[REDACTED_API_KEY]"));
+                }
+                LeakResult::Clean => panic!("{prefix}: OpenAI key not detected"),
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_openai_project_key_inside_a_url_with_default_config() {
+        // URLs are exempt from the high-entropy pass, so only the OpenAI
+        // pattern can catch a project key passed as a query parameter.
+        let detector = LeakDetector::new();
+        let key = [
+            "sk-proj-AbC123dEf456GhI789jKl012MnO345pQr678StU901vWx234",
+            "T3Blbk",
+            "FJyZa567-BcD890_eFg123HiJ456kLm789NoP012qRs345TuV",
+        ]
+        .concat();
+        let content = format!("Open https://proxy.example.com/v1/models?key={key} to check");
+        match detector.scan(&content) {
+            LeakResult::Detected { patterns, redacted } => {
+                assert!(
+                    patterns.iter().any(|p| p.contains("OpenAI")),
+                    "expected an OpenAI pattern, got {patterns:?}"
+                );
+                assert!(!redacted.contains(&key), "key survived in `{redacted}`");
+            }
+            LeakResult::Clean => panic!("OpenAI project key in a URL was not detected"),
+        }
     }
 
     #[test]
