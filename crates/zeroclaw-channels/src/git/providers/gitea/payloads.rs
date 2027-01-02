@@ -106,7 +106,9 @@ pub struct GiteaRelease {
     pub author: GiteaUser,
     #[serde(default)]
     pub draft: bool,
-    #[serde(default, alias = "created_at")]
+    /// Gitea and Forgejo send `created_at` next to this field, so it is not
+    /// an alias here: serde would reject every release as a duplicate field.
+    #[serde(default)]
     pub published_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub html_url: String,

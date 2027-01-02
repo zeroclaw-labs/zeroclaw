@@ -519,4 +519,47 @@ mod tests {
             "cursor must advance to the merge time, not created_at"
         );
     }
+
+    // Regression: a real Gitea/Forgejo release carries both `created_at` and
+    // `published_at`. Parsing must not fail with "duplicate field", or every
+    // Releases poll errors and no release is ever delivered.
+    #[tokio::test]
+    async fn gitea_release_with_created_and_published_at_is_delivered() {
+        let server = MockServer::start().await;
+        let now = chrono::Utc::now();
+        let created = now - chrono::Duration::minutes(10);
+        let published = now - chrono::Duration::minutes(5);
+        let release = serde_json::json!({
+            "id": 42,
+            "tag_name": "v1.2.0",
+            "name": "v1.2.0",
+            "body": "notes",
+            "draft": false,
+            "prerelease": false,
+            "created_at": created.to_rfc3339(),
+            "published_at": published.to_rfc3339(),
+            "author": {"id": 1, "login": "alice", "username": "alice"},
+            "html_url": "https://git.example.org/octo/repo/releases/tag/v1.2.0",
+        });
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/repo/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![release]))
+            .mount(&server)
+            .await;
+
+        let provider = GiteaProvider::new(server.uri(), "t".into(), None);
+        let repo = RepoRef::parse("octo/repo").unwrap();
+        let page = provider
+            .fetch(
+                &repo,
+                PollStream::Releases,
+                now - chrono::Duration::hours(1),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_type(), "release.published");
+        assert_eq!(page.advance_to, Some(published));
+    }
 }
