@@ -81,7 +81,7 @@ boundaries because they add platform, dependency, network, or UI surface area.
 
 | Tool(s) | Boundary | Classification |
 |---|---|---|
-| `browser`, `browser_open`, `browser_delegate`, `text_browser` | Config-gated and runtime-dependent. | Keep first-party, but continue tightening feature/config gates because browser automation is a large trusted surface. |
+| `browser`, `browser_open`, `browser_delegate`, `text_browser`, `capability_status` | Config-gated and runtime-dependent. `capability_status` stays available when browser automation is disabled so the agent can read readiness without gaining execution authority. | Keep first-party, but continue tightening feature/config gates because browser automation is a large trusted surface. |
 | `http_request`, `web_fetch`, `web_search_tool` | Config-gated network access. | Keep first-party while SSRF, allowlist, provider routing, and receipt behavior remain ZeroClaw-owned. Revisit only after MCP/plugin replacements can express the same network policy. |
 | SOP tools (`sop_list`, `sop_execute`, `sop_advance`, `sop_approve`, `sop_status`, and conditional `sop_workshop`) | Runtime-handle gated; `sop_workshop` also requires procedural memory. | Keep first-party; SOP lifecycle, approvals, procedural memory, and audit records are runtime state, not a generic external integration. |
 | WASM plugin tools | Compile-feature and config-gated host bridge. | Keep the host bridge first-party; individual plugin capabilities should live outside core. |
@@ -244,7 +244,7 @@ application-owned tool source and for an optional-tools feature (proposed as
 | Family | Tools | Registered on a default config |
 |---|---|---|
 | Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info`, `read_image` | Always |
-| Browser | `browser_open`, `browser`, `browser_delegate`, `text_browser` | `browser_open` yes, because the browser section is enabled by default; the others no |
+| Browser | `browser_open`, `browser`, `browser_delegate`, `text_browser`, `capability_status` | `browser_open` and `capability_status` yes; the others no |
 | Network | `http_request`, `web_search_tool` | Yes, both default to enabled |
 | SaaS integrations | `notion`, `jira`, `linkedin`, `composio`, `google_workspace`, `microsoft365` | No |
 | Reporting | `project_intel`, `report_template` | No |
@@ -257,11 +257,11 @@ application-owned tool source and for an optional-tools feature (proposed as
 Registration on a default config follows the config defaults:
 `[browser].enabled`, `[http_request].enabled`, `[web_search].enabled`, and
 `[backup].enabled` default to true, while `[browser].automation_enabled` and
-every other gate in this table is off or unset. Ten tier 3 tools therefore
+every other gate in this table is off or unset. Eleven tier 3 tools therefore
 register on a default config: `calculator`, `weather`, `pushover`,
-`screenshot`, `image_info`, `read_image`, `browser_open`, `http_request`,
-`web_search_tool`, and `backup`. Existing configs receive these ten tools
-without opting in, so any later gating must first migrate them.
+`screenshot`, `image_info`, `read_image`, `browser_open`, `capability_status`,
+`http_request`, `web_search_tool`, and `backup`. Existing configs receive these
+eleven tools without opting in, so any later gating must first migrate them.
 
 ### Deviation from the FND-001 baseline
 
