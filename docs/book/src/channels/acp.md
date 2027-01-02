@@ -262,6 +262,10 @@ What is persisted:
 
 Standalone `zeroclaw acp` and gateway WebSocket ACP persist terminal turn state. They do not write the in-progress checkpoints described below, so a process exit during a turn can retain only history that was finalized before the exit.
 
+ACP stores failures and cancellations as distinct transcript roles. A successful answer that quotes an old failure marker keeps its attachments. A tool call that matches the old cancellation marker stays a tool call. On reload, clients see the failure notice in the current language and the original attachment. The next provider request omits rejected media and client cancellation notices. Text the model wrote before cancellation stays intact.
+
+The first open of an unversioned database recognizes the old marker shapes once. Older rows cannot distinguish an exact imitation from a real event, so those rows keep their previous interpretation. Back up the database before upgrading if you may need to roll back. Older versions do not recognize the new roles.
+
 Sessions survive process restarts. A session created in one `zeroclaw acp` invocation can be loaded or resumed in a later one, as long as the same `workspace_dir` is in use (and therefore the same `acp-sessions.db` file).
 
 Sessions are not automatically deleted. `session/close` removes the live owner but retains ACP history so the session can be loaded or resumed.

@@ -19,11 +19,11 @@ use zeroclaw_api::jsonrpc::error_codes::*;
 use zeroclaw_api::jsonrpc::{
     ACP_PROTOCOL_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
 };
-use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
+use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
 use zeroclaw_api::plan::PlanEntry;
 use zeroclaw_config::schema::{Config, ResolvedContextLimits};
 use zeroclaw_infra::acp_session_store::{
-    AcpSessionData, AcpSessionRestore, AcpSessionStore, FAILURE_TURN_SENTINEL,
+    AcpSessionData, AcpSessionRestore, AcpSessionStore, AcpTurnBoundary,
 };
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::SafeguardFallbackNotice;
@@ -39,21 +39,6 @@ use zeroclaw_runtime::tools::CanvasStore;
 use super::acp_embedded;
 use super::consolidation::build_consolidation_model;
 use crate::acp_channel::AcpChannel;
-
-/// Tool name of the structured, replay-only cancellation event a client-cancel
-/// leaves in a persisted transcript. It is a sentinel — recognised structurally
-/// (never by localized text) so `session/load` can exclude it from provider
-/// history and replay it as the live client-cancel update.
-const CANCELLATION_EVENT_TOOL_NAME: &str = "turn-cancelled";
-/// Reserved tool-call id for the cancellation sentinel. Namespaced so it cannot
-/// collide with a real native/custom/MCP tool call: recognition keys off this id
-/// plus the full sentinel shape (see [`AcpServer::is_cancellation_event`]), so an
-/// ordinary tool call merely named `turn-cancelled` is never treated as a cancel.
-const CANCELLATION_EVENT_TOOL_ID: &str = "zeroclaw.acp.turn-cancelled.v1";
-/// Argument payload the cancellation sentinel always carries. Part of the
-/// discriminator so a real tool call with the reserved name but genuine
-/// arguments is not misclassified.
-const CANCELLATION_EVENT_TOOL_ARGS: &str = "{}";
 
 /// One provider-seed row paired with the index of the stored client row it
 /// came from. The single derived view `session/load` uses to align client
@@ -235,7 +220,16 @@ impl AcpSessionPolicy {
 
 // ── Session state ────────────────────────────────────────────────
 
+/// Only rows whose terminal write failed remain here between turns. The
+/// session lock owns retry order, including a cut that has yet to commit.
+#[derive(Default)]
+struct PendingTranscript {
+    rows: Arc<Vec<ConversationMessage>>,
+    replace: bool,
+}
+
 struct Session {
+    pending_transcript: PendingTranscript,
     consolidation_memory: Option<Arc<dyn Memory>>,
     agent: Agent,
     _lifecycle_lease: zeroclaw_runtime::live_config_authority::AgentSessionLease,
@@ -1607,6 +1601,7 @@ impl AcpServer {
                             .and_then(|mp| mp.model.clone())
                             .unwrap_or_default(),
                         workspace_dir: workspace_dir.clone(),
+                        pending_transcript: PendingTranscript::default(),
                         plan_write_failure_notified: false,
                     },
                 ),
@@ -1936,6 +1931,12 @@ impl AcpServer {
         // synthetic marker counts as a real turn.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
         let restore_trim_event = agent.seed_conversation_history_with_event(seed_messages);
+        let replay_from = Self::retained_replay_start(
+            &seed_pairs,
+            data.trim_breadcrumb,
+            restore_trim_event.as_ref(),
+            stored_messages.len(),
+        );
         if restore_trim_event.is_some() {
             // Seed-time trim only fires when the restored history exceeded
             // the structured cap, so it dropped rows, not just relabeled
@@ -1950,7 +1951,7 @@ impl AcpServer {
             if let Err(e) = Self::replace_transcript(
                 self.store.clone(),
                 session_id.clone(),
-                agent.history().to_vec(),
+                Self::trimmed_transcript(agent.history(), &stored_messages[replay_from..]),
                 agent.history_has_trim_breadcrumb(),
             )
             .await
@@ -1963,41 +1964,6 @@ impl AcpServer {
                 });
             }
         }
-        let dropped_messages = match &restore_trim_event {
-            Some(TurnEvent::HistoryTrimmed {
-                dropped_messages, ..
-            }) => *dropped_messages,
-            _ => 0,
-        };
-        // Whole-turn trimming drops a prefix of the provider seed. Map that
-        // boundary back to the original stored index so client replay starts
-        // at the same retained turn even though repair may have removed seed
-        // rows the stored transcript still contains.
-        //
-        // `dropped_messages` counts only real messages: a leading persisted
-        // synthetic breadcrumb is excluded by the crumb-aware trim but is
-        // still present in `seed_pairs`, so the seed-vector offset is the
-        // dropped count plus the leading crumb row.
-        let seed_crumbs = if data.trim_breadcrumb
-            && seed_pairs.first().is_some_and(|(message, _)| {
-                if let ConversationMessage::Chat(chat) = message {
-                    chat.role == "user"
-                        && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
-                            &chat.content,
-                        )
-                } else {
-                    false
-                }
-            }) {
-            1
-        } else {
-            0
-        };
-        let replay_from = seed_pairs
-            .get(dropped_messages + seed_crumbs)
-            .map(|(_, original_index)| *original_index)
-            .unwrap_or(stored_messages.len());
-
         let acp_channel = Arc::new(AcpChannel::new(
             "acp",
             session_id.clone(),
@@ -2051,6 +2017,7 @@ impl AcpServer {
                             .and_then(|mp| mp.model.clone())
                             .unwrap_or_default(),
                         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                        pending_transcript: PendingTranscript::default(),
                         plan_write_failure_notified: false,
                     },
                 ),
@@ -2258,7 +2225,7 @@ impl AcpServer {
         // sentinel, otherwise the next native-provider prompt would receive the
         // unmatched tool call / re-entered cancellation the repair prevents.
         let message_count = data.messages.len();
-        let (_stored_messages, seed_pairs, repaired_tool_calls) =
+        let (stored_messages, seed_pairs, repaired_tool_calls) =
             Self::sanitize_restored_history(data.messages);
         let seed_messages: Vec<ConversationMessage> = seed_pairs
             .iter()
@@ -2282,6 +2249,12 @@ impl AcpServer {
         // seeding: seed-time trim reads the flag.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
         let restore_trim_event = agent.seed_conversation_history_with_event(seed_messages);
+        let replay_from = Self::retained_replay_start(
+            &seed_pairs,
+            data.trim_breadcrumb,
+            restore_trim_event.as_ref(),
+            stored_messages.len(),
+        );
         if restore_trim_event.is_some() {
             // See the matching `session/load` comment above: seed-time trim
             // must be persisted back the same way the terminal path does, or
@@ -2294,7 +2267,7 @@ impl AcpServer {
             if let Err(e) = Self::replace_transcript(
                 self.store.clone(),
                 session_id.clone(),
-                agent.history().to_vec(),
+                Self::trimmed_transcript(agent.history(), &stored_messages[replay_from..]),
                 agent.history_has_trim_breadcrumb(),
             )
             .await
@@ -2361,6 +2334,7 @@ impl AcpServer {
                             .and_then(|mp| mp.model.clone())
                             .unwrap_or_default(),
                         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                        pending_transcript: PendingTranscript::default(),
                         plan_write_failure_notified: false,
                     },
                 ),
@@ -3088,11 +3062,12 @@ impl AcpServer {
                         cost_context,
                         session
                             .agent
-                            .turn_streamed_with_steering_state(
+                            .turn_streamed_for_acp(
                                 &prompt,
                                 event_tx,
                                 Some(cancel_token),
                                 Some(&mut steering_rx),
+                                false,
                             )
                             .instrument(span),
                     ),
@@ -3116,35 +3091,16 @@ impl AcpServer {
             // close/stop/load observes the committed rows.
             // The match is the task's return value; its guard (`session`) drops
             // only after this — i.e. after terminal persistence has committed.
+            // The agent determines which turns survived. Its history is a
+            // provider projection, so it cannot supply prior client rows.
+            let trimmed = session.agent.history_trim_generation() != history_trim_generation_before_turn;
             match result {
                 Ok(success) => {
-                    // Successful turns keep best-effort persistence: the client
-                    // already has the response, so a persist failure is logged
-                    // but not surfaced. When this turn actually dropped older
-                    // history, replace the whole durable transcript from the
-                    // agent's own authoritative post-turn history, so the trim
-                    // is reflected durably too; otherwise append the delta, so
-                    // any earlier content only durable storage still
-                    // remembers (e.g. a degraded-away attachment marker) is
-                    // preserved.
-                    let has_store = persist_store.is_some();
-                    let transcript_persisted =
-                        if session.agent.history_trim_generation() != history_trim_generation_before_turn {
-
-                        let full_history = session.agent.history().to_vec();
-                        let trim_breadcrumb = session.agent.history_has_trim_breadcrumb();
-                        Self::replace_transcript(
-                            persist_store,
-                            persist_session_id,
-                            full_history,
-                            trim_breadcrumb,
-                        )
-                        .await.is_ok()
-                    } else {
-                        let has_messages = !success.new_messages.is_empty();
-                        Self::append_transcript(persist_store, persist_session_id, success.new_messages)
-                            .await.is_ok() && has_messages
-                    } && has_store;
+                    let has_messages = !success.new_messages.is_empty() || trimmed;
+                    let transcript_persisted = persist_store.is_some() && has_messages &&
+                        Self::persist_terminal_turn(
+                            &mut session, persist_store, persist_session_id, success.new_messages, trimmed,
+                        ).await.is_ok();
                     let (_, live_provider_ref, live_model) = session.agent.attribution_fields();
                     let fallback_limits = success.final_context_limits.is_none().then(|| {
                         session
@@ -3170,38 +3126,13 @@ impl AcpServer {
                     // The failed/cancelled durability contract is the whole point
                     // of this change, so retain a persistence failure and surface
                     // it to the caller instead of reporting a clean cancellation.
-                    let trimmed_this_turn =
-                        session.agent.history_trim_generation() != history_trim_generation_before_turn;
-                    let persist_error = if trimmed_this_turn {
-                        // Build the persisted transcript from the agent's own
-                        // authoritative history (including the trim that
-                        // happened this turn), not just this turn's delta.
-                        let full_history = session.agent.history().to_vec();
-                        let trim_breadcrumb = session.agent.history_has_trim_breadcrumb();
-                        Self::replace_transcript(
-                            persist_store,
-                            persist_session_id,
-                            Self::cancelled_turn_transcript(full_history),
-                            trim_breadcrumb,
-                        )
-                        .await
-                        .err()
-                    } else {
-                        Self::append_transcript(
-                            persist_store,
-                            persist_session_id,
-                            Self::cancelled_turn_transcript(failure.new_messages),
-                        )
-                        .await
-                        .err()
-                    };
-                    // Reconcile the LIVE agent history to match the durable
-                    // projection: the tool loop appended a generic
-                    // `turn-interrupted-by-user` marker, but ACP records
-                    // cancellation as a structured, replay-only event. Drop the
-                    // live marker so the next prompt on this still-active session
-                    // does not re-send "[interrupted by user]" to the provider.
-                    session.agent.strip_trailing_interruption_marker();
+                    let persist_error = Self::persist_terminal_turn(
+                        &mut session,
+                        persist_store,
+                        persist_session_id,
+                        Self::cancelled_turn_transcript(failure.new_messages),
+                        trimmed,
+                    ).await.err();
                     TerminalOutcome::Cancelled { persist_error }
                 }
                 Err(failure) => {
@@ -3215,19 +3146,8 @@ impl AcpServer {
                     let persist_error = if failure.new_messages.is_empty() {
                         None
                     } else {
-                        let trimmed_this_turn = session.agent.history_trim_generation()
-                            != history_trim_generation_before_turn;
-                        // The failed turn is the trailing span of the live
-                        // history (its prompt is the last user message and
-                        // nothing appends after a failure). Snapshot it, with
-                        // this turn's trim state, BEFORE degrading media: the
-                        // durable transcript keeps the original attachment for
-                        // client replay, while the LIVE agent copy below is
-                        // degraded so a vision-capable provider does not
-                        // re-attach the same rejected media to the very next
-                        // prompt of this still-active session.
-                        let full_history = session.agent.history().to_vec();
-                        let trim_breadcrumb = session.agent.history_has_trim_breadcrumb();
+                        // Snapshot and delta still contain the original media.
+                        // Only the live provider copy should omit rejected media.
                         let degraded = session.agent.degrade_trailing_turn_media();
                         if degraded > 0 {
                             ::zeroclaw_log::record!(
@@ -3241,28 +3161,13 @@ impl AcpServer {
                                 "Degraded rejected attachments in live ACP history after a failed turn"
                             );
                         }
-                        if trimmed_this_turn {
-                            Self::replace_transcript(
-                                persist_store,
-                                persist_session_id,
-                                Self::failed_turn_transcript(full_history),
-                                trim_breadcrumb,
-                            )
-                            .await
-                        } else {
-                            // Not the full authoritative history: the
-                            // pre-degrade delta this turn produced, so
-                            // existing durable content (which may itself hold
-                            // an earlier degraded-away attachment marker)
-                            // stays untouched.
-                            Self::append_transcript(
-                                persist_store,
-                                persist_session_id,
-                                Self::failed_turn_transcript(failure.new_messages),
-                            )
-                            .await
-                        }
-                        .err()
+                        Self::persist_terminal_turn(
+                            &mut session,
+                            persist_store,
+                            persist_session_id,
+                            Self::failed_turn_transcript(failure.new_messages),
+                            trimmed,
+                        ).await.err()
                     };
                     TerminalOutcome::Failed {
                         error,
@@ -4027,35 +3932,53 @@ impl AcpServer {
         }
     }
 
-    /// Assemble the persisted transcript for a failed turn: the messages the
-    /// turn produced before the error (user prompt, completed tool activity,
-    /// any partial assistant text) plus a trailing failure boundary so the
-    /// reloaded transcript explains why the turn stopped.
-    ///
-    /// The boundary is the reserved [`FAILURE_TURN_SENTINEL`], not the localized
-    /// marker: restore paths must recognize a failed turn no matter which locale
-    /// was active when it was persisted (or when it is restored). Localized text
-    /// is projected from the sentinel at the two projection boundaries —
-    /// provider seed (`project_failure_sentinels`) and client replay
-    /// (`history_notifications_for_message`) — never stored.
+    fn retained_replay_start(
+        seed_pairs: &[SeededMessage],
+        trim_breadcrumb: bool,
+        restore_trim_event: Option<&TurnEvent>,
+        stored_len: usize,
+    ) -> usize {
+        let dropped_messages = match restore_trim_event {
+            Some(TurnEvent::HistoryTrimmed {
+                dropped_messages, ..
+            }) => *dropped_messages,
+            _ => 0,
+        };
+        // Whole-turn trimming drops a prefix of the provider seed. Map that
+        // boundary back to the original stored index so client replay starts
+        // at the same retained turn even though repair may have removed seed
+        // rows the stored transcript still contains.
+        //
+        // `dropped_messages` counts only real messages: a leading persisted
+        // synthetic breadcrumb is excluded by the crumb-aware trim but is
+        // still present in `seed_pairs`, so the seed-vector offset is the
+        // dropped count plus the leading crumb row.
+        // The slot can hold a summary or client context as well as the
+        // omission notice. Its provenance is the stored flag, never its text.
+        let seed_crumbs = usize::from(trim_breadcrumb);
+        seed_pairs
+            .get(dropped_messages + seed_crumbs)
+            .map(|(_, original_index)| *original_index)
+            .unwrap_or(stored_len)
+    }
+
+    /// Only the new breadcrumb comes from the provider seed. Persist the
+    /// retained client rows with their original media and typed boundaries.
+    fn trimmed_transcript(
+        history: &[ConversationMessage],
+        retained: &[ConversationMessage],
+    ) -> Vec<ConversationMessage> {
+        history.iter().find(|message| !matches!(message, ConversationMessage::Chat(chat) if chat.role == "system"))
+            .into_iter().chain(retained).cloned().collect()
+    }
+
     fn failed_turn_transcript(mut messages: Vec<ConversationMessage>) -> Vec<ConversationMessage> {
-        messages.push(ConversationMessage::Chat(ChatMessage::assistant(
-            FAILURE_TURN_SENTINEL.to_string(),
-        )));
+        messages.push(AcpTurnBoundary::Failed.message());
         messages
     }
 
-    /// A restored message is the durable failed-turn boundary exactly when it
-    /// is an assistant message carrying the reserved, locale-independent
-    /// [`FAILURE_TURN_SENTINEL`]. Structural, never a localized comparison: the
-    /// sentinel is written by this module alone and reads back identically
-    /// under every locale.
-    fn is_failure_sentinel(message: &ConversationMessage) -> bool {
-        matches!(
-            message,
-            ConversationMessage::Chat(chat)
-                if chat.role == "assistant" && chat.content == FAILURE_TURN_SENTINEL
-        )
+    fn is_failure_boundary(message: &ConversationMessage) -> bool {
+        AcpTurnBoundary::from_message(message) == Some(AcpTurnBoundary::Failed)
     }
 
     /// Project durable failed-turn boundaries to their localized marker for the
@@ -4065,89 +3988,26 @@ impl AcpServer {
     /// localized `[turn failed]` marker, exactly as it did when the boundary was
     /// persisted inline. The stored transcript keeps the sentinel; client
     /// replay projects it separately (`history_notifications_for_message`).
-    fn project_failure_sentinels(seed: &mut [SeededMessage]) {
+    fn project_failure_boundaries(seed: &mut [SeededMessage]) {
         let localized = zeroclaw_runtime::i18n::get_required_cli_string("turn-failed");
         for (message, _) in seed {
-            if Self::is_failure_sentinel(message) {
+            if Self::is_failure_boundary(message) {
                 *message = ConversationMessage::Chat(ChatMessage::assistant(localized.clone()));
             }
         }
     }
 
-    /// Build the persisted transcript for a client-cancelled turn. The runtime
-    /// tags a cancelled turn with a generic `turn-interrupted-by-user` assistant
-    /// marker, but on ACP the actor is unverified and live cancellation reports
-    /// the distinct client-channel event instead. So drop that generic marker
-    /// (it must never seed provider history or replay as a user interruption)
-    /// and append a structured, replay-only cancellation event that
-    /// `session/load` renders through the same client-cancel update shape the
-    /// live turn produced (see `turn_cancelled_notification` /
-    /// `is_cancellation_event`). The visible transcript — prompt, completed tool
-    /// activity, partial assistant text — is preserved.
+    /// ACP receives the model partial without the runtime's generic marker.
+    /// The cancellation notice is replay-only and carries no actor attribution.
     fn cancelled_turn_transcript(
         mut messages: Vec<ConversationMessage>,
     ) -> Vec<ConversationMessage> {
-        let interrupted =
-            zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
-        if let Some(ConversationMessage::Chat(chat)) = messages.last_mut()
-            && chat.role == "assistant"
-        {
-            if chat.content == interrupted {
-                messages.pop();
-            } else if let Some(prefix) = chat.content.strip_suffix(&format!("\n\n{interrupted}")) {
-                chat.content = prefix.to_string();
-            }
-        }
-        messages.push(Self::cancellation_event());
+        messages.push(AcpTurnBoundary::Cancelled.message());
         messages
     }
 
-    /// Structured ACP cancellation event. Carried inside the existing
-    /// `AssistantToolCalls` variant as a single sentinel tool call so it
-    /// round-trips through the store without a new schema, is recognisable by
-    /// tool name (not by localized text), is excluded from provider history at
-    /// the `session/load` seed boundary, and replays as the client-cancel
-    /// `turn-cancelled` update.
-    fn cancellation_event() -> ConversationMessage {
-        ConversationMessage::AssistantToolCalls {
-            text: None,
-            tool_calls: vec![ToolCall {
-                id: CANCELLATION_EVENT_TOOL_ID.to_string(),
-                name: CANCELLATION_EVENT_TOOL_NAME.to_string(),
-                arguments: CANCELLATION_EVENT_TOOL_ARGS.to_string(),
-                extra_content: None,
-            }],
-            reasoning_content: None,
-        }
-    }
-
-    /// A restored message is the structured ACP cancellation event only when it
-    /// matches the sentinel's *full* shape: an `AssistantToolCalls` with no text
-    /// or reasoning carrying exactly one tool call whose reserved id, name, empty
-    /// arguments and absent extra content all match [`Self::cancellation_event`].
-    ///
-    /// Matching on the reserved id (not the name alone) keeps a real native,
-    /// custom or MCP tool call that merely shares the `turn-cancelled` name from
-    /// being stripped out of provider history and replayed as a client cancel.
     fn is_cancellation_event(message: &ConversationMessage) -> bool {
-        let ConversationMessage::AssistantToolCalls {
-            text,
-            tool_calls,
-            reasoning_content,
-        } = message
-        else {
-            return false;
-        };
-        if text.is_some() || reasoning_content.is_some() {
-            return false;
-        }
-        let [call] = tool_calls.as_slice() else {
-            return false;
-        };
-        call.id == CANCELLATION_EVENT_TOOL_ID
-            && call.name == CANCELLATION_EVENT_TOOL_NAME
-            && call.arguments == CANCELLATION_EVENT_TOOL_ARGS
-            && call.extra_content.is_none()
+        AcpTurnBoundary::from_message(message) == Some(AcpTurnBoundary::Cancelled)
     }
 
     /// Prepare a restored transcript (loaded from the store) for provider
@@ -4187,7 +4047,7 @@ impl AcpServer {
         Self::degrade_failed_turn_media(&mut seed);
         // Runs after the degradation because the failure sentinel is what
         // delimits the failed-turn spans the degradation repairs.
-        Self::project_failure_sentinels(&mut seed);
+        Self::project_failure_boundaries(&mut seed);
         (stored, seed, repaired)
     }
 
@@ -4205,11 +4065,11 @@ impl AcpServer {
     /// The opening prompt is found with the shared turn-opening predicate, so
     /// a prompt-mode `[Tool results]` carrier between the prompt and the
     /// failure does not cut the span short and leave the prompt's attachment
-    /// in the seed. Recognition is structural (`is_failure_sentinel`), so a
+    /// in the seed. Recognition is structural (`is_failure_boundary`), so a
     /// transcript persisted under one locale degrades correctly after a
     /// restart under another. Only the provider seed is touched; the stored
     /// transcript still retains the original attachment for the client. Each sentinel is then
-    /// projected to its localized marker by `project_failure_sentinels` before
+    /// projected to its localized marker by `project_failure_boundaries` before
     /// the seed reaches the agent.
     fn degrade_failed_turn_media(seed: &mut [SeededMessage]) {
         let is_turn_opening = zeroclaw_runtime::agent::is_turn_opening_user_message;
@@ -4217,7 +4077,7 @@ impl AcpServer {
         let failure_marks: Vec<usize> = seed
             .iter()
             .enumerate()
-            .filter(|(_, (message, _))| Self::is_failure_sentinel(message))
+            .filter(|(_, (message, _))| Self::is_failure_boundary(message))
             .map(|(index, _)| index)
             .collect();
 
@@ -4260,13 +4120,6 @@ impl AcpServer {
         let mut repaired = 0usize;
         let mut i = 0;
         while i < messages.len() {
-            if Self::is_cancellation_event(&messages[i].0) {
-                // The structured cancellation sentinel is intentionally an
-                // unpaired call; it is replay-only and excluded from provider
-                // history elsewhere, so leave it intact here.
-                i += 1;
-                continue;
-            }
             let ConversationMessage::AssistantToolCalls {
                 text, tool_calls, ..
             } = &mut messages[i].0
@@ -4305,27 +4158,291 @@ impl AcpServer {
         repaired
     }
 
-    /// Durably append a turn's new messages to the ACP session store. Safe
-    /// exactly when the turn did not change the agent's history generation:
-    /// the existing durable rows are still the live agent's own
-    /// unmodified prefix (possibly with in-place content rewrites this
-    /// append does not touch), so appending the delta cannot resurrect
-    /// anything the agent actually dropped. Best-effort: an empty slice is a
-    /// no-op, and a store error is logged while the live session continues in
-    /// memory.
-    async fn append_transcript(
+    /// A failed write leaves its client-only rows on this session. Never
+    /// infer which turn failed from prompt equality: retries may be identical.
+    async fn persist_terminal_turn(
+        session: &mut Session,
         store: Option<Arc<AcpSessionStore>>,
         session_id: String,
-        messages: Vec<ConversationMessage>,
+        delta: Vec<ConversationMessage>,
+        trimmed: bool,
     ) -> Result<(), String> {
-        let Some(store) = store else {
-            return Ok(());
-        };
-        if messages.is_empty() {
-            return Ok(());
+        let Some(store) = store else { return Ok(()) };
+        let pending = &mut session.pending_transcript;
+        pending.replace |= trimmed;
+        let rows = Arc::make_mut(&mut pending.rows);
+        rows.extend(delta);
+        let window = pending.replace.then(|| {
+            let mut live = session.agent.history().iter().filter(|message| {
+                !matches!(message, ConversationMessage::Chat(chat) if chat.role == "system")
+            });
+            let crumb = if session.agent.history_has_trim_breadcrumb() {
+                live.next().cloned()
+            } else {
+                None
+            };
+            let live_messages: Vec<_> = live.cloned().collect();
+            // Drop pending turns the live agent no longer holds, including a
+            // middle turn removed after a failed write.
+            *rows = Self::retain_live_pending_turns(rows, &live_messages);
+            (crumb, live_messages)
+        });
+        let delta = Arc::clone(&pending.rows);
+        let persisted = tokio::task::spawn_blocking(move || {
+            let Some((crumb, live_messages)) = window else {
+                return store.append_turn(&session_id, &delta);
+            };
+            let breadcrumb = crumb.is_some();
+            let project = |stored: Vec<ConversationMessage>| {
+                Self::project_retained_transcript(crumb.clone(), stored, &live_messages, &delta)
+            };
+            if live_messages.is_empty() {
+                store.replace_messages_and_breadcrumb(
+                    &session_id,
+                    &project(Vec::new())?,
+                    breadcrumb,
+                )
+            } else {
+                store.replace_trimmed_transcript(&session_id, breadcrumb, project)
+            }
+        })
+        .await;
+        let result = Self::persist_result(persisted);
+        if result.is_ok() {
+            *pending = PendingTranscript::default();
+        } else {
+            pending.rows = Arc::new(AcpSessionStore::bounded_transcript_messages(&pending.rows));
         }
-        let persisted =
-            tokio::task::spawn_blocking(move || store.append_turn(&session_id, &messages)).await;
+        result
+    }
+
+    fn same_prompt(a: &ConversationMessage, b: &ConversationMessage) -> bool {
+        matches!((a, b), (ConversationMessage::Chat(a), ConversationMessage::Chat(b)) if a.content == b.content)
+    }
+
+    fn transcript_body(
+        messages: &[ConversationMessage],
+        crumb_present: bool,
+    ) -> &[ConversationMessage] {
+        let mut body = messages;
+        if matches!(
+            body.first(),
+            Some(ConversationMessage::Chat(chat)) if chat.role == "system"
+        ) {
+            body = &body[1..];
+        }
+        if crumb_present
+            && body.first().is_some_and(|message| {
+                matches!(
+                    message,
+                    ConversationMessage::Chat(chat)
+                        if chat.role == "user"
+                            && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                                &chat.content
+                            )
+                )
+            })
+        {
+            body = &body[1..];
+        }
+        body
+    }
+
+    fn split_turns(messages: &[ConversationMessage]) -> Vec<&[ConversationMessage]> {
+        let mut turns = Vec::new();
+        let mut start = None;
+        for (index, message) in messages.iter().enumerate() {
+            if zeroclaw_runtime::agent::is_turn_opening_user_message(message) {
+                if let Some(turn_start) = start {
+                    turns.push(&messages[turn_start..index]);
+                }
+                start = Some(index);
+            }
+        }
+        if let Some(turn_start) = start {
+            turns.push(&messages[turn_start..]);
+        }
+        turns
+    }
+
+    fn prompt_matches_live(client: &ConversationMessage, live: &ConversationMessage) -> bool {
+        if Self::same_prompt(client, live) {
+            return true;
+        }
+        let mut projected = client.clone();
+        zeroclaw_runtime::agent::degrade_media_in_message(&mut projected);
+        Self::same_prompt(&projected, live)
+    }
+
+    fn turn_answer(turn: &[ConversationMessage]) -> Option<&str> {
+        turn.iter().rev().find_map(|message| match message {
+            ConversationMessage::Chat(chat) if chat.role == "assistant" => {
+                Some(chat.content.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    fn turn_tool_call_ids(turn: &[ConversationMessage]) -> Vec<&str> {
+        let mut ids = Vec::new();
+        for message in turn {
+            if let ConversationMessage::AssistantToolCalls { tool_calls, .. } = message {
+                ids.extend(tool_calls.iter().map(|call| call.id.as_str()));
+            }
+        }
+        ids
+    }
+
+    fn live_tools_match_client(
+        live: &[ConversationMessage],
+        client: &[ConversationMessage],
+    ) -> bool {
+        Self::turn_tool_call_ids(live) == Self::turn_tool_call_ids(client)
+    }
+
+    fn turn_failed(turn: &[ConversationMessage]) -> bool {
+        turn.iter().any(Self::is_failure_boundary)
+    }
+
+    fn prompt_matches_turn(live: &[ConversationMessage], client: &[ConversationMessage]) -> bool {
+        match (live.first(), client.first()) {
+            (Some(live_opening), Some(client_opening)) => {
+                Self::prompt_matches_live(client_opening, live_opening)
+            }
+            _ => false,
+        }
+    }
+
+    fn answers_compatible(live: &[ConversationMessage], client: &[ConversationMessage]) -> bool {
+        match (Self::turn_answer(live), Self::turn_answer(client)) {
+            (Some(live_answer), Some(client_answer)) if live_answer == client_answer => true,
+            (Some(live_answer), _)
+                if Self::turn_failed(client)
+                    && live_answer
+                        == zeroclaw_runtime::i18n::get_required_cli_string("turn-failed") =>
+            {
+                true
+            }
+            (Some(_), Some(_)) => false,
+            _ => true,
+        }
+    }
+
+    fn live_prompt_is_unique(
+        live_turns: &[&[ConversationMessage]],
+        live_turn: &[ConversationMessage],
+    ) -> bool {
+        live_turns
+            .iter()
+            .filter(|other| Self::prompt_matches_turn(other, live_turn))
+            .count()
+            == 1
+    }
+
+    fn matching_client_turn(
+        live_turn: &[ConversationMessage],
+        candidates: &[&[ConversationMessage]],
+        require_answer: bool,
+    ) -> Option<usize> {
+        let prompt_matches: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| Self::prompt_matches_turn(live_turn, candidate))
+            .map(|(index, _)| index)
+            .collect();
+        // Same-second retries can share a prompt and final answer. Prefer an
+        // exact tool-call match, including a direct answer with no calls.
+        // Fall back to prompt matches only when live history no longer carries
+        // the tool rows that the stored client turn still has.
+        let tool_matches: Vec<usize> = prompt_matches
+            .iter()
+            .copied()
+            .filter(|&index| Self::live_tools_match_client(live_turn, candidates[index]))
+            .collect();
+        let eligible = if tool_matches.is_empty() {
+            prompt_matches
+        } else {
+            tool_matches
+        };
+        if eligible.len() == 1 && !require_answer {
+            return eligible.first().copied();
+        }
+        eligible
+            .iter()
+            .copied()
+            .find(|&index| {
+                matches!(
+                    (
+                        Self::turn_answer(live_turn),
+                        Self::turn_answer(candidates[index])
+                    ),
+                    (Some(live_answer), Some(client_answer)) if live_answer == client_answer
+                )
+            })
+            .or_else(|| {
+                eligible
+                    .iter()
+                    .copied()
+                    .find(|&index| Self::answers_compatible(live_turn, candidates[index]))
+            })
+    }
+
+    fn retain_live_pending_turns(
+        pending: &[ConversationMessage],
+        live_messages: &[ConversationMessage],
+    ) -> Vec<ConversationMessage> {
+        let live_turns = Self::split_turns(live_messages);
+        let pending_turns = Self::split_turns(pending);
+        pending_turns
+            .iter()
+            .copied()
+            .filter(|pending_turn| {
+                live_turns.iter().any(|live_turn| {
+                    if !Self::prompt_matches_turn(live_turn, pending_turn) {
+                        return false;
+                    }
+                    let exact_tools = Self::live_tools_match_client(live_turn, pending_turn);
+                    let any_exact = pending_turns.iter().any(|other| {
+                        Self::prompt_matches_turn(live_turn, other)
+                            && Self::live_tools_match_client(live_turn, other)
+                    });
+                    (exact_tools || !any_exact)
+                        && (Self::live_prompt_is_unique(&live_turns, live_turn)
+                            || Self::answers_compatible(live_turn, pending_turn))
+                })
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn project_retained_transcript(
+        crumb: Option<ConversationMessage>,
+        stored: Vec<ConversationMessage>,
+        live_messages: &[ConversationMessage],
+        pending: &[ConversationMessage],
+    ) -> anyhow::Result<Vec<ConversationMessage>> {
+        let stored_turns = Self::split_turns(Self::transcript_body(&stored, crumb.is_some()));
+        let pending_turns = Self::split_turns(pending);
+        let mut candidates = stored_turns
+            .into_iter()
+            .chain(pending_turns)
+            .collect::<Vec<_>>();
+        let mut kept = Vec::new();
+        let live_turns = Self::split_turns(live_messages);
+        for live_turn in &live_turns {
+            let require_answer = !Self::live_prompt_is_unique(&live_turns, live_turn);
+            let index = Self::matching_client_turn(live_turn, &candidates, require_answer)
+                .ok_or_else(|| anyhow::Error::msg("incomplete retained ACP transcript"))?;
+            kept.extend(candidates[index].iter().cloned());
+            candidates.drain(..=index);
+        }
+        Ok(crumb.into_iter().chain(kept).collect())
+    }
+
+    fn persist_result(
+        persisted: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    ) -> Result<(), String> {
         let error = match persisted {
             Ok(Ok(())) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -4385,27 +4502,7 @@ impl AcpServer {
             store.replace_messages_and_breadcrumb(&session_id, &full_history, trim_breadcrumb)
         })
         .await;
-        let error = match persisted {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e.to_string()),
-            Err(join) => Some(join.to_string()),
-        };
-        match error {
-            None => Ok(()),
-            Some(detail) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_category(::zeroclaw_log::EventCategory::Channel)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "error": detail,
-                        })),
-                    "Failed to persist turn; session continues in memory"
-                );
-                Err(detail)
-            }
-        }
+        Self::persist_result(persisted)
     }
 
     fn prompt_result(session_id: String, stop_reason: &'static str, text: String) -> Value {
@@ -5507,10 +5604,10 @@ fn history_notifications_for_message(
         ConversationMessage::Chat(chat) => {
             // The durable failed-turn boundary projects to its localized
             // marker here, at the client replay boundary: the stored row is
-            // the reserved sentinel, so a transcript persisted under one
+            // a typed boundary, so a transcript persisted under one
             // locale replays with the current locale's `[turn failed]` text
             // instead of leaking the raw sentinel to the client.
-            if AcpServer::is_failure_sentinel(msg) {
+            if AcpServer::is_failure_boundary(msg) {
                 let localized = zeroclaw_runtime::i18n::get_required_cli_string("turn-failed");
                 return vec![JsonRpcNotification {
                     jsonrpc: "2.0",
@@ -5748,6 +5845,8 @@ type RpcResult = std::result::Result<Value, RpcError>;
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use zeroclaw_api::model_provider::ToolCall;
+    use zeroclaw_infra::acp_session_store::FAILURE_TURN_SENTINEL;
 
     fn valid_1x1_png() -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -9295,9 +9394,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let crumb = ConversationMessage::Chat(ChatMessage::user(
-            zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL.to_string(),
-        ));
+        let summary = "Earlier conversation\n\n<summary>\nprior context\n</summary>";
+        let crumb = ConversationMessage::Chat(ChatMessage::user(summary));
         store
             .append_turn(session_id, std::slice::from_ref(&crumb))
             .unwrap();
@@ -9369,6 +9467,21 @@ mod tests {
                 .any(|text| text.contains("old request") || text.contains("old answer")),
             "rows from the dropped turn must not be replayed"
         );
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .unwrap();
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .unwrap();
+        let stored = store.load_session(session_id).unwrap().unwrap();
+        assert!(stored.trim_breadcrumb);
+        assert!(matches!(&stored.messages[..], [
+            ConversationMessage::Chat(crumb),
+            ConversationMessage::Chat(prompt),
+            ConversationMessage::Chat(answer),
+        ] if crumb.content == summary && prompt.content == "new request" && answer.content == "new answer"));
     }
 
     #[tokio::test]
@@ -9457,24 +9570,10 @@ mod tests {
                 .any(|m| matches!(m, ConversationMessage::ToolResults(_))),
             "failed turn must retain the tool result"
         );
-        // Failure boundary appended as the final message. The stored row is
-        // the reserved, locale-independent sentinel — NOT the localized
-        // marker — so restore recognizes the failed turn under any locale.
-        match data.messages.last() {
-            Some(ConversationMessage::Chat(chat)) => {
-                assert_eq!(chat.role, "assistant");
-                assert_eq!(
-                    chat.content, FAILURE_TURN_SENTINEL,
-                    "trailing message must be the durable failure sentinel"
-                );
-                assert_ne!(
-                    chat.content,
-                    zeroclaw_runtime::i18n::get_required_cli_string("turn-failed"),
-                    "the durable boundary must not be the localized rendering"
-                );
-            }
-            other => panic!("expected trailing failure sentinel, got {other:?}"),
-        }
+        assert_eq!(
+            data.messages.last().and_then(AcpTurnBoundary::from_message),
+            Some(AcpTurnBoundary::Failed)
+        );
 
         // The dashboard binds replayed thinking to the final assistant reply.
         // The failure boundary must stay in ACP storage and out of that view.
@@ -9781,7 +9880,7 @@ mod tests {
         assert!(
             matches!(
                 data.messages.last(),
-                Some(ConversationMessage::Chat(chat)) if chat.content == FAILURE_TURN_SENTINEL
+                Some(message) if AcpServer::is_failure_boundary(message)
             ),
             "failed turn must end with the durable failure sentinel: {:?}",
             data.messages
@@ -9902,6 +10001,638 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_write_retry_preserves_uncommitted_turn_across_identical_prompts() {
+        use zeroclaw_runtime::agent::prompt::strip_user_message_timestamp;
+
+        let now = chrono::Local::now();
+        let repeat = format!(
+            "[CURRENT DATE & TIME: {}]\n\nrepeat",
+            now.format("%Y-%m-%d %H:%M:%S %Z")
+        );
+        for trim_again in [true, false] {
+            let cwd = tempfile::tempdir().unwrap();
+            let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+            let sid = "retry-terminal-write";
+            store
+                .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+                .unwrap();
+            store
+                .append_turn(
+                    sid,
+                    &[
+                        ConversationMessage::Chat(ChatMessage::user("A")),
+                        ConversationMessage::Chat(ChatMessage::assistant("old A")),
+                        ConversationMessage::Chat(ChatMessage::user(repeat.clone())),
+                        ConversationMessage::Chat(ChatMessage::assistant("old B")),
+                    ],
+                )
+                .unwrap();
+            let mut config = make_test_config(cwd.path());
+            config
+                .runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_history_messages = Some(2);
+            let server = Arc::new(AcpServer::new_with_store(
+                config,
+                AcpServerConfig::default(),
+                Arc::clone(&store),
+            ));
+            server
+                .handle_session_load(&serde_json::json!({"sessionId": sid}))
+                .await
+                .unwrap();
+            let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+            session
+                .session
+                .lock()
+                .await
+                .agent
+                .set_turn_datetime_for_test(move || now);
+            session
+                .session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(RecordingNativeProvider {
+                    requests: Arc::default(),
+                }));
+            let db =
+                rusqlite::Connection::open(cwd.path().join("sessions/acp-sessions.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_write BEFORE INSERT ON acp_messages
+                              BEGIN SELECT RAISE(ABORT, 'transient write failure'); END;",
+            )
+            .unwrap();
+            if trim_again {
+                let result = server
+                    .handle_session_prompt(
+                        &serde_json::json!({"sessionId": sid, "prompt": "repeat"}),
+                        &serde_json::json!(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result["_meta"]["zeroclaw"]["transcriptPersisted"], false);
+            } else {
+                // Model a deeper compaction that retains only C. Adding D
+                // then fits the cap, so only the failed cut requires replacement.
+                let mut live = session.session.lock().await;
+                let c = vec![
+                    ConversationMessage::Chat(ChatMessage::user(repeat.clone())),
+                    ConversationMessage::Chat(ChatMessage::assistant("recovered")),
+                ];
+                live.agent.clear_history();
+                live.agent.set_history_has_trim_breadcrumb(true);
+                live.agent.seed_conversation_history(
+                    std::iter::once(ConversationMessage::Chat(ChatMessage::user(
+                        zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+                    )))
+                    .chain(c.iter().cloned())
+                    .collect(),
+                );
+                AcpServer::persist_terminal_turn(
+                    &mut live,
+                    Some(Arc::clone(&store)),
+                    sid.into(),
+                    c,
+                    true,
+                )
+                .await
+                .unwrap_err();
+            }
+            assert_eq!(store.load_session(sid).unwrap().unwrap().messages.len(), 4);
+            db.execute_batch("DROP TRIGGER reject_write").unwrap();
+            let before = session.session.lock().await.agent.history_trim_generation();
+            let result = server
+                .handle_session_prompt(
+                    &serde_json::json!({"sessionId": sid, "prompt": "D"}),
+                    &serde_json::json!(2),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["_meta"]["zeroclaw"]["transcriptPersisted"], true);
+            assert_eq!(
+                before != session.session.lock().await.agent.history_trim_generation(),
+                trim_again
+            );
+            server
+                .handle_session_close(&serde_json::json!({"sessionId": sid}))
+                .await
+                .unwrap();
+            let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+            let stored = reopened.load_session(sid).unwrap().unwrap();
+            assert!(stored.trim_breadcrumb);
+            assert!(
+                matches!(&stored.messages[..], [
+                _, ConversationMessage::Chat(c), ConversationMessage::Chat(c_answer),
+                ConversationMessage::Chat(d), ConversationMessage::Chat(d_answer)
+            ] if c.content == repeat && c_answer.content == "recovered" &&
+                strip_user_message_timestamp(&d.content) == "D" && d_answer.content == "recovered"),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    async fn assert_failed_write_retry_keeps_protected_opening(
+        sid: &str,
+        prompt_a: &str,
+        prompt_b: &str,
+        prompt_c: &str,
+        prompt_d: &str,
+    ) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        store
+            .append_turn(
+                sid,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user(prompt_a)),
+                    ConversationMessage::Chat(ChatMessage::assistant("old A")),
+                    ConversationMessage::Chat(ChatMessage::user(prompt_b)),
+                    ConversationMessage::Chat(ChatMessage::assistant("old B")),
+                ],
+            )
+            .unwrap();
+        let config = make_test_config(cwd.path());
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        let db = rusqlite::Connection::open(cwd.path().join("sessions/acp-sessions.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON acp_messages
+                          BEGIN SELECT RAISE(ABORT, 'transient write failure'); END;",
+        )
+        .unwrap();
+        let c = vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt_c)),
+            ConversationMessage::Chat(ChatMessage::assistant("failed C")),
+        ];
+        {
+            let mut live = session.session.lock().await;
+            live.agent.seed_conversation_history(c.clone());
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                c,
+                false,
+            )
+            .await
+            .unwrap_err();
+        }
+        db.execute_batch("DROP TRIGGER reject_write").unwrap();
+        let d = vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt_d)),
+            ConversationMessage::Chat(ChatMessage::assistant("new D")),
+        ];
+        {
+            let mut live = session.session.lock().await;
+            // Model protected-opening compaction: A stays, B and C leave, D arrives.
+            live.agent.clear_history();
+            live.agent.set_history_has_trim_breadcrumb(true);
+            live.agent.seed_conversation_history(vec![
+                ConversationMessage::Chat(ChatMessage::user(
+                    zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+                )),
+                ConversationMessage::Chat(ChatMessage::user(prompt_a)),
+                ConversationMessage::Chat(ChatMessage::assistant("old A")),
+                ConversationMessage::Chat(ChatMessage::user(prompt_d)),
+                ConversationMessage::Chat(ChatMessage::assistant("new D")),
+            ]);
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                d,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let stored = reopened.load_session(sid).unwrap().unwrap();
+        assert!(stored.trim_breadcrumb);
+        assert!(
+            matches!(&stored.messages[..], [
+                _,
+                ConversationMessage::Chat(a),
+                ConversationMessage::Chat(a_answer),
+                ConversationMessage::Chat(d_prompt),
+                ConversationMessage::Chat(d_answer)
+            ] if a.content == prompt_a
+                && a_answer.content == "old A"
+                && d_prompt.content == prompt_d
+                && d_answer.content == "new D"),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::Chat(chat)
+                    if chat.content == "old B" || chat.content == "failed C"
+            )),
+            "{:?}",
+            stored.messages
+        );
+        if prompt_a != prompt_b {
+            assert!(
+                !stored.messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat)
+                        if chat.content == prompt_b || chat.content == prompt_c
+                )),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_write_retry_keeps_protected_opening_after_middle_compaction() {
+        assert_failed_write_retry_keeps_protected_opening(
+            "retry-middle-compaction",
+            "A",
+            "B",
+            "C",
+            "D",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_write_retry_keeps_protected_opening_when_prompts_repeat() {
+        assert_failed_write_retry_keeps_protected_opening(
+            "retry-middle-compaction-repeat",
+            "same",
+            "same",
+            "same",
+            "same",
+        )
+        .await;
+    }
+
+    fn same_second_status_turn(
+        prompt: &str,
+        call_id: &str,
+        result: &str,
+    ) -> Vec<ConversationMessage> {
+        use zeroclaw_api::model_provider::ToolResultMessage;
+
+        vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt)),
+            ConversationMessage::AssistantToolCalls {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: call_id.to_string(),
+                    name: "shell".to_string(),
+                    arguments: "{}".to_string(),
+                    extra_content: None,
+                }],
+                reasoning_content: None,
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
+                tool_call_id: call_id.to_string(),
+                content: result.to_string(),
+                tool_name: "shell".to_string(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::assistant("OK")),
+        ]
+    }
+
+    fn stored_tool_ids(messages: &[ConversationMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| match message {
+                ConversationMessage::AssistantToolCalls { tool_calls, .. } => tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    async fn assert_trim_keeps_surviving_same_second_status_turn(sid: &str, keep_opening: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        let prompt = "[CURRENT DATE & TIME: 2027-01-01 12:00:00 UTC]\n\nstatus";
+        let opening = [
+            ConversationMessage::Chat(ChatMessage::user("opening")),
+            ConversationMessage::Chat(ChatMessage::assistant("opened")),
+        ];
+        let old_turn = same_second_status_turn(prompt, "old-call", "old-result");
+        let new_turn = same_second_status_turn(prompt, "new-call", "new-result");
+        let mut stored = Vec::new();
+        if keep_opening {
+            stored.extend(opening.iter().cloned());
+        }
+        stored.extend(old_turn.iter().cloned());
+        store.append_turn(sid, &stored).unwrap();
+
+        let config = make_test_config(cwd.path());
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        {
+            let mut live = session.session.lock().await;
+            live.agent.clear_history();
+            live.agent.set_history_has_trim_breadcrumb(true);
+            let mut retained = vec![ConversationMessage::Chat(ChatMessage::user(
+                zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+            ))];
+            if keep_opening {
+                retained.extend(opening.iter().cloned());
+            }
+            retained.extend(new_turn.iter().cloned());
+            live.agent.seed_conversation_history(retained);
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                new_turn,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let stored = reopened.load_session(sid).unwrap().unwrap();
+        assert_eq!(
+            stored_tool_ids(&stored.messages),
+            ["new-call"],
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content == "new-result")
+            )),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content == "old-result")
+            )),
+            "{:?}",
+            stored.messages
+        );
+        if keep_opening {
+            assert!(
+                stored.messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat) if chat.content == "opening"
+                )),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_turn_trim_keeps_surviving_same_second_status_tool_result() {
+        assert_trim_keeps_surviving_same_second_status_turn("same-second-status-trim", false).await;
+    }
+
+    #[tokio::test]
+    async fn protected_opening_trim_keeps_surviving_same_second_status_tool_result() {
+        assert_trim_keeps_surviving_same_second_status_turn(
+            "same-second-status-protected-opening",
+            true,
+        )
+        .await;
+    }
+
+    fn same_second_direct_status_turn(prompt: &str) -> Vec<ConversationMessage> {
+        vec![
+            ConversationMessage::Chat(ChatMessage::user(prompt)),
+            ConversationMessage::Chat(ChatMessage::assistant("OK")),
+        ]
+    }
+
+    async fn assert_trim_keeps_surviving_same_second_direct_answer(sid: &str, keep_opening: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        let prompt = "[CURRENT DATE & TIME: 2027-01-01 12:00:00 UTC]\n\nstatus";
+        let opening = [
+            ConversationMessage::Chat(ChatMessage::user("opening")),
+            ConversationMessage::Chat(ChatMessage::assistant("opened")),
+        ];
+        let old_turn = same_second_status_turn(prompt, "old-call", "old-result");
+        let new_turn = same_second_direct_status_turn(prompt);
+        let mut stored = Vec::new();
+        if keep_opening {
+            stored.extend(opening.iter().cloned());
+        }
+        stored.extend(old_turn.iter().cloned());
+        store.append_turn(sid, &stored).unwrap();
+
+        let config = make_test_config(cwd.path());
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        {
+            let mut live = session.session.lock().await;
+            live.agent.clear_history();
+            live.agent.set_history_has_trim_breadcrumb(true);
+            let mut retained = vec![ConversationMessage::Chat(ChatMessage::user(
+                zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+            ))];
+            if keep_opening {
+                retained.extend(opening.iter().cloned());
+            }
+            retained.extend(new_turn.iter().cloned());
+            live.agent.seed_conversation_history(retained);
+            AcpServer::persist_terminal_turn(
+                &mut live,
+                Some(Arc::clone(&store)),
+                sid.into(),
+                new_turn,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let stored = reopened.load_session(sid).unwrap().unwrap();
+        assert!(
+            stored_tool_ids(&stored.messages).is_empty(),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content == "old-result")
+            )),
+            "{:?}",
+            stored.messages
+        );
+        assert!(
+            stored.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::Chat(chat) if chat.role == "assistant" && chat.content == "OK"
+            )),
+            "{:?}",
+            stored.messages
+        );
+        if keep_opening {
+            assert!(
+                stored.messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat) if chat.content == "opening"
+                )),
+                "{:?}",
+                stored.messages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_turn_trim_keeps_surviving_same_second_direct_answer() {
+        assert_trim_keeps_surviving_same_second_direct_answer("same-second-direct-trim", false)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn protected_opening_trim_keeps_surviving_same_second_direct_answer() {
+        assert_trim_keeps_surviving_same_second_direct_answer(
+            "same-second-direct-protected-opening",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_trim_after_restore_keeps_original_terminal_rows_on_reopen() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let sid = "live-terminal-trim";
+        store
+            .create_session(sid, "test-agent", &cwd.path().to_string_lossy(), None)
+            .unwrap();
+        let rejected = "failed [IMAGE:/tmp/rejected.png]";
+        store
+            .append_turn(
+                sid,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user("evicted")),
+                    ConversationMessage::Chat(ChatMessage::assistant("old answer")),
+                    ConversationMessage::Chat(ChatMessage::user(rejected)),
+                    AcpTurnBoundary::Failed.message(),
+                    ConversationMessage::Chat(ChatMessage::user("cancelled")),
+                    AcpTurnBoundary::Cancelled.message(),
+                ],
+            )
+            .unwrap();
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(3);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            store,
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let session = server.sessions.lock().await.get(sid).cloned().unwrap();
+        session
+            .session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::default(),
+            }));
+        let response = server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId": sid, "prompt": "follow up"}),
+                &serde_json::json!(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["_meta"]["zeroclaw"]["transcriptPersisted"], true);
+        server
+            .handle_session_close(&serde_json::json!({"sessionId": sid}))
+            .await
+            .unwrap();
+        let reopened = AcpSessionStore::new(cwd.path()).unwrap();
+        let messages = reopened.load_session(sid).unwrap().unwrap().messages;
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(AcpTurnBoundary::from_message)
+                .collect::<Vec<_>>(),
+            [AcpTurnBoundary::Failed, AcpTurnBoundary::Cancelled]
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::Chat(chat) if chat.content == rejected))
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::Chat(chat) if chat.content == "evicted"))
+        );
+    }
+
+    #[tokio::test]
     async fn session_load_persists_a_restore_time_trim_before_going_live() {
         // An over-cap restored transcript trims in memory as soon as it is
         // seeded (`seed_conversation_history_with_event`), before the
@@ -9925,9 +10656,9 @@ mod tests {
             ConversationMessage::Chat(ChatMessage::user("turn one request")),
             ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
             ConversationMessage::Chat(ChatMessage::user("turn two request")),
-            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            AcpTurnBoundary::Cancelled.message(),
             ConversationMessage::Chat(ChatMessage::user("turn three request")),
-            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+            AcpTurnBoundary::Failed.message(),
         ];
         store
             .replace_messages_and_breadcrumb(session_id, &over_cap, false)
@@ -9956,6 +10687,14 @@ mod tests {
             .load_session(session_id)
             .unwrap()
             .expect("session record must still exist");
+        assert_eq!(
+            stored
+                .messages
+                .iter()
+                .filter_map(AcpTurnBoundary::from_message)
+                .collect::<Vec<_>>(),
+            [AcpTurnBoundary::Cancelled, AcpTurnBoundary::Failed]
+        );
         assert!(
             stored.trim_breadcrumb,
             "restore-time trim must persist the corrected breadcrumb"
@@ -10099,9 +10838,9 @@ mod tests {
             ConversationMessage::Chat(ChatMessage::user("turn one request")),
             ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
             ConversationMessage::Chat(ChatMessage::user("turn two request")),
-            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            AcpTurnBoundary::Cancelled.message(),
             ConversationMessage::Chat(ChatMessage::user("turn three request")),
-            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+            AcpTurnBoundary::Failed.message(),
         ];
         store
             .replace_messages_and_breadcrumb(session_id, &over_cap, false)
@@ -10133,6 +10872,14 @@ mod tests {
             .load_session(session_id)
             .unwrap()
             .expect("session record must still exist");
+        assert_eq!(
+            stored
+                .messages
+                .iter()
+                .filter_map(AcpTurnBoundary::from_message)
+                .collect::<Vec<_>>(),
+            [AcpTurnBoundary::Cancelled, AcpTurnBoundary::Failed]
+        );
         assert!(
             stored.trim_breadcrumb,
             "restore-time trim must persist the corrected breadcrumb"
@@ -10442,10 +11189,9 @@ mod tests {
         store
             .append_turn(
                 session_id,
-                &AcpServer::cancelled_turn_transcript(vec![
-                    ConversationMessage::Chat(ChatMessage::user("do a thing")),
-                    ConversationMessage::Chat(ChatMessage::assistant(interrupted.clone())),
-                ]),
+                &AcpServer::cancelled_turn_transcript(vec![ConversationMessage::Chat(
+                    ChatMessage::user("do a thing"),
+                )]),
             )
             .unwrap();
 
@@ -10493,7 +11239,7 @@ mod tests {
             assert!(
                 !message.content.contains("toolu_incomplete")
                     && !message.content.contains(&interrupted)
-                    && !message.content.contains(CANCELLATION_EVENT_TOOL_NAME),
+                    && !message.content.contains("turn-cancelled"),
                 "resumed provider history leaked an unmatched call / cancellation: {message:?}"
             );
         }
@@ -10701,7 +11447,7 @@ mod tests {
 
         // A failed image turn is persisted through the production boundary and
         // reloaded by a process that did not render its marker. Durable
-        // identity is the reserved sentinel, not the localized `[turn failed]`
+        // identity is the terminal role, independent of the localized `[turn failed]`
         // text, so recognition cannot depend on the locale: the provider seed
         // omits the rejected attachment while the client replay keeps the
         // attachment and renders the marker localized at projection time.
@@ -10721,6 +11467,20 @@ mod tests {
                 None,
             )
             .unwrap();
+        let accepted = cwd.path().join("accepted.png");
+        std::fs::write(&accepted, valid_1x1_png()).unwrap();
+        store
+            .append_turn(
+                session_id,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user(format!(
+                        "accepted [IMAGE:{}]",
+                        accepted.display()
+                    ))),
+                    ConversationMessage::Chat(ChatMessage::assistant(FAILURE_TURN_SENTINEL)),
+                ],
+            )
+            .unwrap();
         store
             .append_turn(
                 session_id,
@@ -10730,28 +11490,15 @@ mod tests {
             )
             .unwrap();
 
-        // The whole invariant: the durable boundary reads back as the
-        // sentinel, not as whichever rendering the active locale produces.
-        // Persisting the localized string instead would make a transcript
-        // saved under one locale unrecognizable after a restart under another.
-        let stored_marker = match store
-            .load_session(session_id)
-            .unwrap()
-            .expect("session record exists")
-            .messages
-            .pop()
-        {
-            Some(ConversationMessage::Chat(chat)) => chat.content,
-            other => panic!("expected a trailing chat message, got {other:?}"),
-        };
+        drop(store);
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let stored = store.load_session(session_id).unwrap().unwrap();
         assert_eq!(
-            stored_marker, FAILURE_TURN_SENTINEL,
-            "the durable failure boundary must be the locale-independent sentinel"
-        );
-        assert_ne!(
-            stored_marker,
-            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed"),
-            "the durable boundary must not be the active locale's rendering"
+            stored
+                .messages
+                .last()
+                .and_then(AcpTurnBoundary::from_message),
+            Some(AcpTurnBoundary::Failed)
         );
 
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -10782,11 +11529,13 @@ mod tests {
             notifications.iter().any(|n| n.contains(&localized)),
             "the client must see the failure marker localized at projection time: {notifications:?}"
         );
-        assert!(
-            !notifications
+        assert_eq!(
+            notifications
                 .iter()
-                .any(|n| n.contains(FAILURE_TURN_SENTINEL)),
-            "the raw durable sentinel must never reach the client: {notifications:?}"
+                .filter(|n| n.contains(FAILURE_TURN_SENTINEL))
+                .count(),
+            1,
+            "only the model-authored literal should reach the client"
         );
 
         // Vision-capable: historical image markers are retained, not stripped,
@@ -10817,12 +11566,22 @@ mod tests {
 
         let requests = requests.lock();
         assert_eq!(requests.len(), 1, "expected exactly one provider request");
-        for message in &requests[0] {
-            assert!(
-                !message.content.contains("data:image"),
-                "the rejected attachment must not be re-attached to the provider request: {message:?}"
-            );
-        }
+        assert!(
+            requests[0]
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == FAILURE_TURN_SENTINEL)
+        );
+        assert!(
+            requests[0]
+                .iter()
+                .any(|m| m.content.contains("accepted") && m.content.contains("data:image")),
+            "a successful answer that matches the old sentinel must keep its image"
+        );
+        assert!(
+            !requests[0]
+                .iter()
+                .any(|m| m.content.contains("look at this") && m.content.contains("data:image"))
+        );
         let omitted =
             zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
         assert!(
@@ -12985,103 +13744,18 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_turn_transcript_swaps_generic_marker_for_structured_event() {
-        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
-
-        let interrupted =
-            zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
-
-        // The runtime tags a cancelled turn with a standalone generic marker.
-        let standalone = AcpServer::cancelled_turn_transcript(vec![
-            ConversationMessage::Chat(ChatMessage::user("do the thing")),
-            ConversationMessage::Chat(ChatMessage::assistant(interrupted.clone())),
-        ]);
-        // Generic marker gone; a structured cancellation event took its place.
-        assert!(
-            !standalone.iter().any(|m| matches!(
-                m,
-                ConversationMessage::Chat(c) if c.content == interrupted
-            )),
-            "generic interruption marker must not be persisted: {standalone:?}"
-        );
-        assert!(
-            AcpServer::is_cancellation_event(standalone.last().unwrap()),
-            "transcript must end with the structured cancellation event"
-        );
-
-        // When the marker is folded onto partial assistant text, only the marker
-        // suffix is stripped; the partial text is preserved.
-        let folded = AcpServer::cancelled_turn_transcript(vec![ConversationMessage::Chat(
-            ChatMessage::assistant(format!("partial answer\n\n{interrupted}")),
-        )]);
-        match &folded[0] {
-            ConversationMessage::Chat(chat) => assert_eq!(chat.content, "partial answer"),
-            other => panic!("expected preserved partial text, got {other:?}"),
+    fn cancelled_turn_transcript_preserves_model_authored_interruption_marker() {
+        let marker = zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
+        for authored in [marker.clone(), format!("partial answer\n\n{marker}")] {
+            let transcript = AcpServer::cancelled_turn_transcript(vec![ConversationMessage::Chat(
+                ChatMessage::assistant(&authored),
+            )]);
+            let (stored, seed, _) = AcpServer::sanitize_restored_history(transcript);
+            assert!(AcpServer::is_cancellation_event(stored.last().unwrap()));
+            assert!(
+                matches!(seed.as_slice(), [(ConversationMessage::Chat(chat), 0)] if chat.content == authored)
+            );
         }
-        assert!(AcpServer::is_cancellation_event(folded.last().unwrap()));
-    }
-
-    #[test]
-    fn is_cancellation_event_ignores_real_tool_call_sharing_the_sentinel_name() {
-        use zeroclaw_api::model_provider::{ConversationMessage, ToolCall};
-
-        // The genuine sentinel is still recognised.
-        assert!(
-            AcpServer::is_cancellation_event(&AcpServer::cancellation_event()),
-            "the structured cancellation event must be recognised"
-        );
-
-        // A real native/custom/MCP tool call that merely shares the reserved
-        // name — but carries a genuine call id and real arguments — must NOT be
-        // classified as a cancellation, so it is never stripped from provider
-        // history and replayed as a client cancel.
-        let real_call = ConversationMessage::AssistantToolCalls {
-            text: None,
-            tool_calls: vec![ToolCall {
-                id: "call_abc123".to_string(),
-                name: CANCELLATION_EVENT_TOOL_NAME.to_string(),
-                arguments: r#"{"target":"prod"}"#.to_string(),
-                extra_content: None,
-            }],
-            reasoning_content: None,
-        };
-        assert!(
-            !AcpServer::is_cancellation_event(&real_call),
-            "an ordinary tool call named turn-cancelled must remain a tool call"
-        );
-
-        // Even with the reserved id and empty args, accompanying assistant text
-        // means it is not the bare sentinel shape.
-        let with_text = ConversationMessage::AssistantToolCalls {
-            text: Some("here you go".to_string()),
-            tool_calls: vec![ToolCall {
-                id: CANCELLATION_EVENT_TOOL_ID.to_string(),
-                name: CANCELLATION_EVENT_TOOL_NAME.to_string(),
-                arguments: CANCELLATION_EVENT_TOOL_ARGS.to_string(),
-                extra_content: None,
-            }],
-            reasoning_content: None,
-        };
-        assert!(
-            !AcpServer::is_cancellation_event(&with_text),
-            "a tool call with surrounding assistant text is not the sentinel"
-        );
-
-        // The restore seed excludes the true sentinel but keeps the real
-        // same-named call, so it survives into provider history.
-        let seed: Vec<_> = [real_call, AcpServer::cancellation_event()]
-            .into_iter()
-            .filter(|message| !AcpServer::is_cancellation_event(message))
-            .collect();
-        assert_eq!(
-            seed.len(),
-            1,
-            "only the true sentinel is filtered from provider history"
-        );
-        assert!(
-            !AcpServer::is_cancellation_event(&seed[0]),
-            "the real same-named tool call survives into provider history"
-        );
     }
 
     #[tokio::test]
@@ -13216,10 +13890,9 @@ mod tests {
         store
             .append_turn(
                 session_id,
-                &AcpServer::cancelled_turn_transcript(vec![
-                    ConversationMessage::Chat(ChatMessage::user("summarize the repo")),
-                    ConversationMessage::Chat(ChatMessage::assistant(interrupted.clone())),
-                ]),
+                &AcpServer::cancelled_turn_transcript(vec![ConversationMessage::Chat(
+                    ChatMessage::user("summarize the repo"),
+                )]),
             )
             .unwrap();
 
@@ -13289,7 +13962,7 @@ mod tests {
             assert!(
                 !message.content.contains(&interrupted)
                     && !message.content.contains(&client_cancel)
-                    && !message.content.contains(CANCELLATION_EVENT_TOOL_NAME),
+                    && !message.content.contains("turn-cancelled"),
                 "provider history leaked a cancellation marker/sentinel: {message:?}"
             );
         }

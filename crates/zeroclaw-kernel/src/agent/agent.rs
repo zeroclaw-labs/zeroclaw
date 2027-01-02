@@ -768,6 +768,15 @@ pub struct StreamedTurnSuccess {
     pub safeguard_fallback: Option<zeroclaw_providers::SafeguardFallbackNotice>,
 }
 
+/// ACP surfaces project their own neutral cancellation event. Keep the
+/// generic runtime interruption out of both the live and durable histories.
+#[derive(Clone, Copy)]
+enum StreamedTurnProfile {
+    Direct,
+    Bridge,
+    Acp { bridge: bool },
+}
+
 #[derive(Debug)]
 pub struct StreamedTurnError {
     pub error: anyhow::Error,
@@ -1691,49 +1700,6 @@ impl Agent {
                 .collect(),
             breadcrumb: self.history_has_trim_breadcrumb,
         }
-    }
-
-    /// Remove the trailing assistant interruption marker
-    /// (`turn-interrupted-by-user`) the tool loop appends to live history when a
-    /// turn is cancelled, returning whether one was removed. When cancellation
-    /// folds the marker into a partial assistant response, preserve the partial
-    /// response and remove only the runtime-owned marker suffix.
-    ///
-    /// External surfaces that project cancellation differently on their durable
-    /// transcript (the ACP channel records a structured, replay-only cancellation
-    /// event instead) call this so the generic marker is not re-sent to the
-    /// provider on the next turn of the same still-active session. The marker
-    /// string stays owned by the runtime here rather than being re-derived and
-    /// content-matched at the call site.
-    pub fn strip_trailing_interruption_marker(&mut self) -> bool {
-        Self::strip_interruption_marker_from(&mut self.history)
-    }
-
-    #[doc(hidden)]
-    pub fn strip_interruption_marker_from(history: &mut Vec<ConversationMessage>) -> bool {
-        let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-        let is_marker = matches!(
-            history.last(),
-            Some(ConversationMessage::Chat(message))
-                if message.role == "assistant" && message.content == marker
-        );
-        if is_marker {
-            history.pop();
-            return true;
-        }
-
-        let folded_suffix = format!("\n\n{marker}");
-        let Some(ConversationMessage::Chat(message)) = history.last_mut() else {
-            return false;
-        };
-        if message.role != "assistant" || !message.content.ends_with(&folded_suffix) {
-            return false;
-        }
-
-        message
-            .content
-            .truncate(message.content.len() - folded_suffix.len());
-        true
     }
 
     /// Degrade attachment references in the trailing turn of live history.
@@ -5501,7 +5467,7 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 None,
-                false,
+                StreamedTurnProfile::Direct,
             )
             .await
             .map_err(|err| err.error)?;
@@ -5542,7 +5508,7 @@ impl Agent {
             event_tx,
             cancel_token,
             steering_rx,
-            false,
+            StreamedTurnProfile::Direct,
         )
         .await
     }
@@ -5561,7 +5527,27 @@ impl Agent {
             event_tx,
             cancel_token,
             steering_rx,
-            true,
+            StreamedTurnProfile::Bridge,
+        )
+        .await
+    }
+
+    /// Run standalone or daemon ACP with the caller's existing bridge controls.
+    pub async fn turn_streamed_for_acp(
+        &mut self,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge: bool,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_and_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+            steering_rx,
+            StreamedTurnProfile::Acp { bridge },
         )
         .await
     }
@@ -5573,7 +5559,7 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
-        bridge_turn: bool,
+        profile: StreamedTurnProfile,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         // One logical turn owns SSH across every SteeringPending re-entry.
@@ -5610,7 +5596,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     steering.0.as_deref_mut(),
-                    bridge_turn,
+                    profile,
                 ));
                 outcome = Some(
                     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
@@ -5654,8 +5640,13 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
-        bridge_turn: bool,
+        profile: StreamedTurnProfile,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let bridge_turn = matches!(
+            profile,
+            StreamedTurnProfile::Bridge | StreamedTurnProfile::Acp { bridge: true }
+        );
+        let acp = matches!(profile, StreamedTurnProfile::Acp { .. });
         // Consume the admission pin even if this stream is refused or cancelled.
         let generation_pinned = std::mem::take(&mut self.stream_generation_pin).strong_count() > 0
             || (bridge_turn && Self::bridge_has_prompt_budget());
@@ -5936,17 +5927,17 @@ impl Agent {
                 .as_ref()
                 .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
             {
-                let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-                let interruption =
-                    ConversationMessage::Chat(ChatMessage::assistant(marker.clone()));
-                new_msgs.push(interruption.clone());
-                self.history.push(interruption);
-                committed_response.push_str(&marker);
+                if !acp {
+                    let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
+                    committed_response.push_str(&marker);
+                    let interruption =
+                        ConversationMessage::Chat(ChatMessage::assistant(marker.clone()));
+                    new_msgs.push(interruption.clone());
+                    self.history.push(interruption);
+                }
                 let mut notice = self.trim_history(Some(&turn_id));
-                if let Some(notice) = notice.as_mut() {
-                    Self::strip_interruption_marker_from(
-                        &mut notice.retained_context.retained_messages,
-                    );
+                if !acp && let Some(notice) = notice.as_mut() {
+                    notice.retained_context.retained_messages.pop();
                 }
                 forward_history_trim_notice(&event_tx, notice).await;
                 return Err(StreamedTurnError {
@@ -6415,71 +6406,83 @@ impl Agent {
                         selected_route = self.model_route_resolver.resolve(&effective_model);
                         continue;
                     }
-                    // Rebuild the committed text from the failed round's plain
-                    // assistant output (e.g. a persisted stream partial) when
-                    // no prior round committed anything.
-                    if committed_response.is_empty() {
-                        for replayed in Self::replay_loop_messages(&round_added, None) {
+                    let cancelled = crate::agent::loop_::is_tool_loop_cancelled(&error);
+                    let partial = error
+                        .downcast_ref::<crate::agent::loop_::StreamCancelledAfterOutput>()
+                        .map(|cancelled| cancelled.partial_text.as_str())
+                        .filter(|text| !text.is_empty());
+                    // StreamCancelledAfterOutput owns the partial. The loop
+                    // appended one decorated copy to both buffers. Keep the
+                    // original bytes for ACP, including any literal suffix.
+                    if acp && let Some(text) = partial {
+                        for messages in [&mut new_msgs, &mut self.history] {
+                            if let Some(last) = messages.last_mut() {
+                                *last = ConversationMessage::Chat(ChatMessage::assistant(text));
+                            }
+                        }
+                    }
+                    let rebuild_response = committed_response.is_empty();
+                    if rebuild_response {
+                        let prior = if acp && partial.is_some() {
+                            &round_added[..round_added.len().saturating_sub(1)]
+                        } else {
+                            &round_added
+                        };
+                        for replayed in Self::replay_loop_messages(prior, None) {
                             if let ConversationMessage::Chat(message) = &replayed
                                 && message.role == "assistant"
                             {
                                 committed_response.push_str(&message.content);
                             }
                         }
+                        if acp && let Some(text) = partial {
+                            committed_response.push_str(text);
+                        }
                     }
-                    let error = if crate::agent::loop_::is_tool_loop_cancelled(&error) {
-                        // When the cancel arrived after event-visible
-                        // streamed text, the error itself carries the
-                        // partial the loop persisted (replayed into
-                        // history/new_msgs above, and into
-                        // committed_response by the empty-committed
-                        // rebuild). Provenance, not content sniffing:
-                        // model-authored text can end with the marker
-                        // literal, so suffix-matching round_added would
-                        // misfire. Synthesize the bare marker only when no
-                        // interruption text was persisted this round.
-                        let marker =
-                            crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-                        let persisted_interruption = error
-                            .downcast_ref::<crate::agent::loop_::StreamCancelledAfterOutput>()
-                            .map(|cancelled| format!("{}\n\n{marker}", cancelled.partial_text));
-                        match persisted_interruption {
-                            Some(text) => {
-                                if !committed_response.ends_with(&marker) {
-                                    if !committed_response.is_empty() {
-                                        committed_response.push_str("\n\n");
-                                    }
-                                    committed_response.push_str(&text);
+                    if cancelled {
+                        if let Some(text) = partial {
+                            if !rebuild_response {
+                                committed_response.push_str("\n\n");
+                                committed_response.push_str(text);
+                                if !acp {
+                                    committed_response.push_str("\n\n");
+                                    committed_response.push_str(
+                                        &crate::i18n::get_required_cli_string(
+                                            "turn-interrupted-by-user",
+                                        ),
+                                    );
                                 }
                             }
-                            None => {
-                                committed_response.push_str(&marker);
-                                let interruption = ConversationMessage::Chat(
-                                    ChatMessage::assistant(marker.clone()),
-                                );
-                                new_msgs.push(interruption.clone());
-                                self.history.push(interruption);
-                            }
+                        } else if !acp {
+                            let marker =
+                                crate::i18n::get_required_cli_string("turn-interrupted-by-user");
+                            committed_response.push_str(&marker);
+                            let interruption =
+                                ConversationMessage::Chat(ChatMessage::assistant(marker));
+                            new_msgs.push(interruption.clone());
+                            self.history.push(interruption);
                         }
-                        crate::agent::loop_::ToolLoopCancelled.into()
-                    } else {
-                        // Mark the interruption only when nothing was committed —
-                        // prior-round text must round-trip unmodified.
-                        if committed_response.is_empty() {
-                            committed_response.push_str(&crate::i18n::get_required_cli_string(
-                                "turn-stream-interrupted",
-                            ));
-                        }
-                        error
-                    };
+                    } else if committed_response.is_empty() {
+                        committed_response.push_str(&crate::i18n::get_required_cli_string(
+                            "turn-stream-interrupted",
+                        ));
+                    }
                     let mut notice = self.trim_history(Some(&turn_id));
-                    if crate::agent::loop_::is_tool_loop_cancelled(&error)
+                    if cancelled
+                        && !acp
                         && let Some(notice) = notice.as_mut()
                     {
-                        Self::strip_interruption_marker_from(
-                            &mut notice.retained_context.retained_messages,
-                        );
+                        let retained = &mut notice.retained_context.retained_messages;
+                        retained.pop();
+                        if let Some(text) = partial {
+                            retained.push(ConversationMessage::Chat(ChatMessage::assistant(text)));
+                        }
                     }
+                    let error = if cancelled {
+                        crate::agent::loop_::ToolLoopCancelled.into()
+                    } else {
+                        error
+                    };
                     forward_history_trim_notice(&event_tx, notice).await;
                     return Err(StreamedTurnError {
                         error,
@@ -24361,62 +24364,6 @@ model_provider = "custom.only"
                 .and_then(|p| p.base.context_window),
             Some(8_000),
             "the provider-rebuild snapshot must follow the same published generation"
-        );
-    }
-
-    #[test]
-    fn strip_trailing_interruption_marker_preserves_folded_partial_response() {
-        let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
-        let marker = crate::i18n::get_required_cli_string("turn-interrupted-by-user");
-        agent.history = vec![
-            ConversationMessage::Chat(ChatMessage::user("prompt")),
-            ConversationMessage::Chat(ChatMessage::assistant(format!("partial text\n\n{marker}"))),
-        ];
-
-        assert!(agent.strip_trailing_interruption_marker());
-        assert!(matches!(
-            agent.history.last(),
-            Some(ConversationMessage::Chat(message))
-                if message.role == "assistant" && message.content == "partial text"
-        ));
-
-        agent
-            .history
-            .push(ConversationMessage::Chat(ChatMessage::assistant(
-                "ordinary assistant text",
-            )));
-        assert!(!agent.strip_trailing_interruption_marker());
-        assert!(matches!(
-            agent.history.last(),
-            Some(ConversationMessage::Chat(message))
-                if message.content == "ordinary assistant text"
-        ));
-        agent
-            .history
-            .push(ConversationMessage::Chat(ChatMessage::assistant(marker)));
-        let mut snapshot = agent.retained_context_snapshot();
-        assert!(Agent::strip_interruption_marker_from(
-            &mut snapshot.retained_messages
-        ));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        store
-            .create_session("bare-cancel", "agent", "/tmp", None)
-            .unwrap();
-        store
-            .persist_retained_context_seed("bare-cancel", &snapshot.retained_messages, false)
-            .unwrap();
-        drop(store);
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        let restored = store
-            .load_session("bare-cancel")
-            .unwrap()
-            .unwrap()
-            .retained_context
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(restored).unwrap(),
-            serde_json::to_value(snapshot.retained_messages).unwrap()
         );
     }
 
