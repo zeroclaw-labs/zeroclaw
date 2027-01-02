@@ -131,6 +131,11 @@ pub struct DiscordSlashCommandSpec {
 
 pub type DiscordSlashCommandResolver = Arc<dyn Fn() -> Vec<DiscordSlashCommandSpec> + Send + Sync>;
 
+/// Resolves whether READY should register the built-in `/ask`. Production
+/// wiring reads `channels.discord.<alias>.slash_builtin_ask` from live config
+/// on each call so a published change is visible without rebuilding the channel.
+pub type DiscordSlashBuiltinAskResolver = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlashScope {
     Global,
