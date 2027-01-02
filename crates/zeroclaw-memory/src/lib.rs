@@ -1224,9 +1224,7 @@ impl AgentMemorySource {
             | Backend::Postgres
             | Backend::Mariadb
             | Backend::Qdrant
-            | Backend::Hindsight => {
-                Self::InstallWide
-            }
+            | Backend::Hindsight => Self::InstallWide,
         }
     }
 }

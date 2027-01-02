@@ -659,10 +659,10 @@ pub async fn render_memory_context(
                 )
                 .await
             } else {
-                mem.recall_for_prompt(&recall_query, want, *session_id).await
+                mem.recall_for_prompt(&recall_query, want, *session_id)
+                    .await
             };
-            match recalled_result
-            {
+            match recalled_result {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -734,9 +734,7 @@ pub async fn render_memory_context(
 
     let is_hindsight = matches!(
         mem.role(),
-        zeroclaw_api::attribution::Role::Memory(
-            zeroclaw_api::attribution::MemoryKind::Hindsight
-        )
+        zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::Hindsight)
     );
 
     if skip_recall {
