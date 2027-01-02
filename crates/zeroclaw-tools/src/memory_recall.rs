@@ -439,10 +439,11 @@ mod tests {
         assert!(enum_values.contains(&json!("bm25")));
         assert!(enum_values.contains(&json!("embedding")));
         assert!(enum_values.contains(&json!("hybrid")));
-        let description = search_mode["description"].as_str().unwrap_or_default();
-        assert!(
-            description.contains("configured embedding provider"),
-            "search_mode must warn that embedding or hybrid can send the query to the embedding provider: {description}"
+        let description = crate::i18n::get_tool_string("tool-memory-recall-search-mode")
+            .expect("search_mode description must exist in the active catalogue");
+        assert_eq!(
+            search_mode["description"].as_str(),
+            Some(description.as_str())
         );
     }
 
