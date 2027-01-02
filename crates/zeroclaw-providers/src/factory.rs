@@ -1118,7 +1118,7 @@ impl CompatFamilySpec for LeptonModelProviderConfig {
 }
 impl CompatFamilySpec for ManifestModelProviderConfig {
     const DISPLAY: &'static str = "Manifest";
-    const DEFAULT_URL: &'static str = "https://app.manifest.build/v1";
+    const DEFAULT_URL: &'static str = "http://localhost:2099/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for MorphModelProviderConfig {
