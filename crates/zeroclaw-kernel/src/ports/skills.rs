@@ -777,3 +777,172 @@ mod tests {
         );
     }
 }
+
+/// A skills port for tests that need to see which workspace a prompt's skills were
+/// loaded from. It answers only for workspaces under the armed root and behaves as the
+/// no-op port for every other path, so tests that do not arm it are unaffected.
+#[cfg(test)]
+pub(crate) mod skill_probe {
+    use super::*;
+    use std::sync::Mutex;
+
+    const PROBE_SKILL: &str = "probe-skill";
+    static ARMED_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static LOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+
+    fn probe_skill() -> Skill {
+        Skill {
+            name: PROBE_SKILL.to_string(),
+            description: "skill the probe port serves".to_string(),
+            description_localizations: BTreeMap::new(),
+            version: "0.0.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        }
+    }
+
+    /// Install the probe port (once per process) and answer skill loads under `root`.
+    pub(crate) fn arm(root: &Path) {
+        let installed = *INSTALLED.get_or_init(|| register_skill_port(Arc::new(ProbeSkillPort)));
+        assert!(
+            installed,
+            "another skills port was installed before the probe"
+        );
+        *ARMED_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
+        LOADS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The workspaces the probe was asked to load skills from since `arm`.
+    pub(crate) fn loads() -> Vec<PathBuf> {
+        LOADS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[derive(Debug, Default)]
+    struct ProbeSkillPort;
+
+    #[async_trait]
+    impl SkillRuntimePort for ProbeSkillPort {
+        fn load_skills_for_agent(&self, _config: &Config, _agent_alias: &str) -> Vec<Skill> {
+            Vec::new()
+        }
+
+        fn load_skills_from_workspace(
+            &self,
+            workspace_dir: &Path,
+            _bundle_dirs: &[PathBuf],
+        ) -> Vec<Skill> {
+            let armed = ARMED_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+            match armed.as_deref() {
+                Some(root) if workspace_dir.starts_with(root) => {
+                    LOADS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(workspace_dir.to_path_buf());
+                    vec![probe_skill()]
+                }
+                _ => Vec::new(),
+            }
+        }
+
+        fn skills_require_read_tool(
+            &self,
+            _skills: &[Skill],
+            _mode: SkillsPromptInjectionMode,
+        ) -> bool {
+            false
+        }
+
+        fn build_read_skill_tool(
+            &self,
+            _config: Arc<Config>,
+            _agent_alias: &str,
+        ) -> Option<Arc<dyn Tool>> {
+            None
+        }
+
+        fn render_skills_prompt(
+            &self,
+            skills: &[Skill],
+            workspace_dir: &Path,
+            _mode: SkillsPromptInjectionMode,
+            _is_tool_available: &dyn Fn(&str) -> bool,
+        ) -> String {
+            if skills.iter().any(|skill| skill.name == PROBE_SKILL) {
+                format!(
+                    "## Skills\n\nprobe-skills-from: `{}`",
+                    workspace_dir.display()
+                )
+            } else {
+                String::new()
+            }
+        }
+
+        fn render_missing_skill_install_suggestion(
+            &self,
+            _prompt: &str,
+            _installed_skills: &[Skill],
+            _installed_runtime_capabilities: &[&str],
+            _workspace_dir: &Path,
+            _extra_registries: &[ExternalRegistry],
+            _enabled: bool,
+        ) -> Option<String> {
+            None
+        }
+
+        fn skills_to_tools(
+            &self,
+            _skills: &[Skill],
+            _security: Arc<SecurityPolicy>,
+            _unfiltered_registry: &[Arc<dyn Tool>],
+            _runtime: Arc<dyn RuntimeAdapter>,
+            _nat64_prefixes: Option<&[Nat64Prefix]>,
+        ) -> Vec<Box<dyn Tool>> {
+            Vec::new()
+        }
+
+        fn prepare_skill_tools(
+            &self,
+            _skills: &[Skill],
+            _security: Arc<SecurityPolicy>,
+            _runtime: Arc<dyn RuntimeAdapter>,
+            _nat64_prefixes: Option<&[Nat64Prefix]>,
+            _resolve_elevation: &mut dyn FnMut(
+                &str,
+                &SkillTool,
+                &str,
+            ) -> Option<PreparedSkillEntry>,
+        ) -> Vec<PreparedSkillEntry> {
+            Vec::new()
+        }
+
+        fn resolve_skill_elevation(
+            &self,
+            _skill_name: &str,
+            _tool: &SkillTool,
+            _kind_label: &str,
+            _resolve_target: &mut dyn FnMut(&str) -> Option<PreparedSkillEntry>,
+        ) -> Option<PreparedSkillEntry> {
+            None
+        }
+
+        fn prepare_elevated_tool(
+            &self,
+            _skill_name: &str,
+            _tool: &SkillTool,
+            _locked_args: HashMap<String, String>,
+            _target: &dyn Tool,
+        ) -> Option<Box<dyn PreparedElevatedTool>> {
+            None
+        }
+
+        async fn maybe_create_skill_from_turn(&self, _request: SkillCreationRequest<'_>) {}
+
+        async fn maybe_review_skills_after_turn(&self, _request: SkillReviewRequest<'_>) {}
+    }
+}
