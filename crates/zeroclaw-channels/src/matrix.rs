@@ -2557,7 +2557,7 @@ mod inbound {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        time::{Duration, SystemTime},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use matrix_sdk::{
@@ -2573,7 +2573,7 @@ mod inbound {
                 relation::Annotation,
                 room::{
                     encrypted::OriginalSyncRoomEncryptedEvent,
-                    member::{MembershipState, StrippedRoomMemberEvent},
+                    member::{MembershipState, RoomMemberEventContent, StrippedRoomMemberEvent},
                     message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                 },
             },
@@ -2588,6 +2588,10 @@ mod inbound {
     use zeroclaw_config::schema::MatrixConfig;
 
     pub(super) const SYNC_LONGPOLL_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Age after which an invite that admission still refuses is rejected.
+    pub(super) const DECLINED_INVITE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    /// How often the declined-invite sweep runs while the sync loop is active.
+    pub(super) const DECLINED_INVITE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
     #[derive(Clone)]
     pub(super) struct HandlerCtx {
@@ -2735,7 +2739,16 @@ mod inbound {
         }
         ctx.initial_sync_done.store(true, Ordering::SeqCst);
         log_effective_gates(&client, &ctx).await;
-        client.sync(sync_settings).await.map_err(|e| {
+        sweep_declined_invites(&client, &ctx).await;
+        let sweep_client = client.clone();
+        let sweep_ctx = ctx.clone();
+        let sweep_task = zeroclaw_spawn::spawn!(async move {
+            loop {
+                tokio::time::sleep(DECLINED_INVITE_SWEEP_INTERVAL).await;
+                sweep_declined_invites(&sweep_client, &sweep_ctx).await;
+            }
+        });
+        let sync_result = client.sync(sync_settings).await.map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2747,7 +2760,9 @@ mod inbound {
                 "matrix: sync loop failed"
             );
             anyhow::Error::msg(format!("matrix sync loop failed: {e}"))
-        })
+        });
+        sweep_task.abort();
+        sync_result
     }
 
     /// Log the isolation gates that will actually run, once, right after the
@@ -2879,6 +2894,116 @@ mod inbound {
             return InviteDecision::WildcardOnly;
         }
         InviteDecision::Accept
+    }
+
+    /// True once an invite created at `invited_at_ms` is older than `grace`
+    /// at `now_ms`. Clock skew toward the future never makes an invite stale.
+    pub(super) fn invite_is_stale(invited_at_ms: u64, now_ms: u64, grace: Duration) -> bool {
+        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        now_ms.saturating_sub(invited_at_ms) >= grace_ms
+    }
+
+    /// Read the bot's stored invite `origin_server_ts` in milliseconds.
+    ///
+    /// Stripped invite state events usually omit the timestamp, but the raw
+    /// event keeps it when the homeserver includes it (for example under
+    /// MSC4319). An invite without a timestamp cannot be aged out safely, so
+    /// the sweep leaves it pending.
+    async fn invite_timestamp_ms(room: &Room, bot_user_id: &UserId) -> Option<u64> {
+        let raw = room
+            .get_state_event_static_for_key::<RoomMemberEventContent, _>(bot_user_id)
+            .await
+            .ok()
+            .flatten()?;
+        let json = match &raw {
+            matrix_sdk::deserialized_responses::RawSyncOrStrippedState::Sync(event) => {
+                event.json().get()
+            }
+            matrix_sdk::deserialized_responses::RawSyncOrStrippedState::Stripped(event) => {
+                event.json().get()
+            }
+        };
+        let value: JsonValue = serde_json::from_str(json).ok()?;
+        value.get("origin_server_ts").and_then(JsonValue::as_u64)
+    }
+
+    /// Re-check pending invites that admission still refuses and reject any
+    /// older than [`DECLINED_INVITE_GRACE`] so they stop accumulating in the
+    /// store. An invite the current config would admit is left pending. A
+    /// failed reject is logged and retried on the next sweep.
+    pub(super) async fn sweep_declined_invites(client: &Client, ctx: &HandlerCtx) {
+        let allowed_peers = (ctx.peer_resolver)();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        for room in client.rooms() {
+            if room.state() != RoomState::Invited {
+                continue;
+            }
+            let room_id = room.room_id().as_str().to_string();
+            let inviter = match room.invite_details().await {
+                Ok(invite) => invite.inviter_id,
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "room": room_id,
+                                "error": format!("{error}"),
+                            })),
+                        "matrix: cannot resolve inviter for room invite sweep"
+                    );
+                    continue;
+                }
+            };
+            let inviter = inviter.as_str();
+            if matches!(
+                invite_admission(&allowed_peers, &ctx.config.allowed_rooms, &room_id, inviter),
+                InviteDecision::Accept
+            ) {
+                continue;
+            }
+            let Some(invited_at_ms) = invite_timestamp_ms(&room, &ctx.bot_user_id).await else {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "inviter": inviter,
+                            "room": room_id,
+                        })),
+                    "matrix: declined invite has no timestamp; leaving it pending"
+                );
+                continue;
+            };
+            if !invite_is_stale(invited_at_ms, now_ms, DECLINED_INVITE_GRACE) {
+                continue;
+            }
+            match room.leave().await {
+                Ok(()) => ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "inviter": inviter,
+                            "room": room_id,
+                            "invited_at_ms": invited_at_ms,
+                        })),
+                    "matrix: rejected stale declined room invite"
+                ),
+                Err(error) => ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "inviter": inviter,
+                            "room": room_id,
+                            "error": format!("{error}"),
+                        })),
+                    "matrix: failed to reject stale declined room invite"
+                ),
+            }
+        }
     }
 
     /// Accept room invites addressed at the bot.
@@ -8542,13 +8667,13 @@ mod tests {
         use std::collections::HashSet;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-        use matrix_sdk::RoomState;
         use matrix_sdk::ruma::events::{AnyStrippedStateEvent, AnySyncTimelineEvent};
         use matrix_sdk::ruma::serde::Raw;
         use matrix_sdk::ruma::{RoomId, room_id, user_id};
         use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk::{Client, Room, RoomState};
         use matrix_sdk_test::{InvitedRoomBuilder, JoinedRoomBuilder};
         use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc, oneshot};
         use wiremock::matchers::{method, path, path_regex};
@@ -8557,7 +8682,8 @@ mod tests {
         use zeroclaw_config::schema::{MatrixConfig, TranscriptionConfig};
 
         use super::super::inbound::{
-            HandlerCtx, InviteDecision, invite_admission, register_event_handlers,
+            DECLINED_INVITE_GRACE, HandlerCtx, InviteDecision, invite_admission, invite_is_stale,
+            register_event_handlers, sweep_declined_invites,
         };
 
         const TRANSCRIPT: &str = "route level transcript of the voice note";
@@ -10344,6 +10470,229 @@ mod tests {
                 deliver_invite(&ctx, event, false).await,
                 (0, RoomState::Invited),
                 "only an `invite` membership for the bot may trigger a join"
+            );
+        }
+
+        fn member_event_with_timestamp(
+            sender: &str,
+            target: &str,
+            membership: &str,
+            origin_server_ts: u64,
+        ) -> Raw<AnyStrippedStateEvent> {
+            Raw::new(&::serde_json::json!({
+                "type": "m.room.member",
+                "sender": sender,
+                "state_key": target,
+                "content": { "membership": membership },
+                "origin_server_ts": origin_server_ts,
+            }))
+            .expect("a static member event serializes")
+            .cast_unchecked()
+        }
+
+        async fn invite_test_client(matrix: &MatrixMockServer) -> Client {
+            matrix
+                .client_builder()
+                .logged_in_with_token(
+                    "token".to_owned(),
+                    user_id!("@bot:localhost").to_owned(),
+                    matrix_sdk::ruma::device_id!("BOTDEVICE").to_owned(),
+                )
+                .build()
+                .await
+        }
+
+        fn current_time_ms() -> u64 {
+            u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock should be after the epoch")
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX)
+        }
+
+        async fn sync_invited_room_with_timestamp(
+            matrix: &MatrixMockServer,
+            client: &Client,
+            inviter: &str,
+            invited_at_ms: u64,
+        ) -> Room {
+            matrix
+                .sync_room(
+                    client,
+                    InvitedRoomBuilder::new(invite_room()).add_state_bulk(vec![
+                        member_event_with_timestamp(
+                            inviter,
+                            "@bot:localhost",
+                            "invite",
+                            invited_at_ms,
+                        ),
+                    ]),
+                )
+                .await
+        }
+
+        async fn leave_request_count(matrix: &MatrixMockServer) -> usize {
+            matrix
+                .server()
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/leave"))
+                .count()
+        }
+
+        #[test]
+        fn invite_is_stale_respects_grace_and_future_timestamps() {
+            let grace = Duration::from_secs(60);
+            assert!(!invite_is_stale(1_000, 60_999, grace));
+            assert!(invite_is_stale(1_000, 61_000, grace));
+            assert!(!invite_is_stale(62_000, 61_000, grace));
+        }
+
+        #[tokio::test]
+        async fn declined_invite_sweep_rejects_stale_invite_once() {
+            let matrix = MatrixMockServer::new().await;
+            let client = invite_test_client(&matrix).await;
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let grace_ms =
+                u64::try_from(DECLINED_INVITE_GRACE.as_millis()).expect("grace fits u64");
+            let stale_at = current_time_ms().saturating_sub(grace_ms + 60_000);
+            let leave_mock = matrix
+                .mock_room_leave()
+                .expect_any_access_token()
+                .respond_with_code_and_json(200, serde_json::json!({}))
+                .named("stale invite leave")
+                .mount_as_scoped()
+                .await;
+            let _forget_mock = matrix
+                .mock_room_forget()
+                .expect_any_access_token()
+                .ok()
+                .named("stale invite forget")
+                .mount_as_scoped()
+                .await;
+            let _room =
+                sync_invited_room_with_timestamp(&matrix, &client, "@evil:localhost", stale_at)
+                    .await;
+
+            sweep_declined_invites(&client, &ctx).await;
+
+            assert_eq!(
+                leave_request_count(&matrix).await,
+                1,
+                "a stale declined invite must be rejected once"
+            );
+            assert!(
+                client
+                    .get_room(invite_room())
+                    .is_none_or(|room| room.state() != RoomState::Invited),
+                "the rejected invite must no longer sit in Invited state"
+            );
+
+            sweep_declined_invites(&client, &ctx).await;
+            assert_eq!(
+                leave_request_count(&matrix).await,
+                1,
+                "a second sweep must not reject the same invite again"
+            );
+            drop(leave_mock);
+        }
+
+        #[tokio::test]
+        async fn declined_invite_sweep_keeps_fresh_invite_pending() {
+            let matrix = MatrixMockServer::new().await;
+            let client = invite_test_client(&matrix).await;
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let fresh_at = current_time_ms().saturating_sub(60_000);
+            let room =
+                sync_invited_room_with_timestamp(&matrix, &client, "@evil:localhost", fresh_at)
+                    .await;
+
+            sweep_declined_invites(&client, &ctx).await;
+
+            assert_eq!(leave_request_count(&matrix).await, 0);
+            assert_eq!(room.state(), RoomState::Invited);
+        }
+
+        #[tokio::test]
+        async fn declined_invite_sweep_keeps_invite_admitted_by_current_config() {
+            let matrix = MatrixMockServer::new().await;
+            let client = invite_test_client(&matrix).await;
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let grace_ms =
+                u64::try_from(DECLINED_INVITE_GRACE.as_millis()).expect("grace fits u64");
+            let stale_at = current_time_ms().saturating_sub(grace_ms + 60_000);
+            let room =
+                sync_invited_room_with_timestamp(&matrix, &client, "@friend:localhost", stale_at)
+                    .await;
+
+            sweep_declined_invites(&client, &ctx).await;
+
+            assert_eq!(
+                leave_request_count(&matrix).await,
+                0,
+                "an invite the current config admits must not be rejected"
+            );
+            assert_eq!(room.state(), RoomState::Invited);
+        }
+
+        #[tokio::test]
+        async fn declined_invite_sweep_retries_a_failed_reject_on_the_next_sweep() {
+            let matrix = MatrixMockServer::new().await;
+            let client = invite_test_client(&matrix).await;
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let grace_ms =
+                u64::try_from(DECLINED_INVITE_GRACE.as_millis()).expect("grace fits u64");
+            let stale_at = current_time_ms().saturating_sub(grace_ms + 60_000);
+            let failing_leave = matrix
+                .mock_room_leave()
+                .expect_any_access_token()
+                .respond_with_code_and_json(
+                    500,
+                    serde_json::json!({"errcode": "M_UNKNOWN", "error": "boom"}),
+                )
+                .named("failing invite leave")
+                .mount_as_scoped()
+                .await;
+            let room =
+                sync_invited_room_with_timestamp(&matrix, &client, "@evil:localhost", stale_at)
+                    .await;
+
+            sweep_declined_invites(&client, &ctx).await;
+
+            assert_eq!(leave_request_count(&matrix).await, 1);
+            assert_eq!(
+                room.state(),
+                RoomState::Invited,
+                "a failed reject must leave the invite pending for retry"
+            );
+
+            drop(failing_leave);
+            let _leave_mock = matrix
+                .mock_room_leave()
+                .expect_any_access_token()
+                .respond_with_code_and_json(200, serde_json::json!({}))
+                .named("retry invite leave")
+                .mount_as_scoped()
+                .await;
+            let _forget_mock = matrix
+                .mock_room_forget()
+                .expect_any_access_token()
+                .ok()
+                .named("retry invite forget")
+                .mount_as_scoped()
+                .await;
+
+            sweep_declined_invites(&client, &ctx).await;
+
+            assert_eq!(leave_request_count(&matrix).await, 2);
+            assert!(
+                client
+                    .get_room(invite_room())
+                    .is_none_or(|room| room.state() != RoomState::Invited)
             );
         }
     }
