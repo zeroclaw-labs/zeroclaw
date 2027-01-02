@@ -2,6 +2,7 @@ import { useContext } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { Button } from '../src/components/ui/Button';
+import { PairingDialog } from '../src/components/auth/SignInScreen';
 import { ThemeContext, ThemeProvider, type AccentColor, type ThemeContextValue } from '../src/contexts/ThemeContext';
 import { colorThemes } from '../src/contexts/colorThemes';
 import '../src/index.css';
@@ -9,14 +10,20 @@ import '../src/index.css';
 const accentChoices: AccentColor[] = ['cyan', 'violet', 'emerald', 'amber', 'rose', 'blue'];
 let applied!: ThemeContextValue;
 let submissions = 0;
+const pairs: string[] = [];
+let finishPair!: () => void;
+const pairing = new Promise<void>((resolve) => { finishPair = resolve; });
 function Fixture() {
   applied = useContext(ThemeContext);
   return (
+    <>
     <form onSubmit={(event) => { event.preventDefault(); submissions++; }}>
       <Button id="primary">Primary</Button>
       <Button id="submit" type="submit">Submit</Button>
       <Button id="disabled" type="submit" disabled>Disabled</Button>
     </form>
+    <PairingDialog onPair={async (code) => { pairs.push(code); await pairing; }} />
+    </>
   );
 }
 
@@ -62,9 +69,22 @@ async function run() {
   document.querySelector<HTMLButtonElement>('#submit')!.click();
   const explicitSubmissions = submissions;
   document.querySelector<HTMLButtonElement>('#disabled')!.click();
+  // The real pairing form owns its submit and pending state. The fixture gateway
+  // supplies a synthetic code; onPair observes calls without contacting a gateway.
+  const pairButton = document.querySelector<HTMLButtonElement>('form button[type="submit"]:not(#submit):not(#disabled)')!;
+  const deadline = performance.now() + 3000;
+  while (pairButton.disabled && performance.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  pairButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const pairingPending = pairButton.disabled;
+  pairButton.click();
+  finishPair();
+  await new Promise((resolve) => setTimeout(resolve, 0));
   await fetch('/__button-contrast-result', {
     method: 'POST',
-    body: JSON.stringify({ results, ordinarySubmissions, explicitSubmissions, afterDisabled: submissions }),
+    body: JSON.stringify({ results, ordinarySubmissions, explicitSubmissions, afterDisabled: submissions, pairs, pairingPending, pairingFinished: !pairButton.disabled }),
   });
 }
 
