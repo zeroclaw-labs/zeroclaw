@@ -1,0 +1,486 @@
+<!DOCTYPE HTML>
+<html lang="zh-CN" class="default-dark sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>定时任务（cron） - ZeroClaw Docs</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="zeroclaw daemon 内部的调度器按计划运行作业。作业要么是 Shell 命令，要么是智能体 prompt，且每个作业都以一个已配置的智能体身份运行：该智能体的风险配置文件决定其 Shell 命令的放行与否，而智能体作业则作为该智能体的一个轮次运行。">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../../_shared/favicon.svg">
+        <link rel="shortcut icon" href="../../../_shared/favicon.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../../../_shared/css/chrome.css">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets (pc-themes.css generated; ordered first) -->
+        <link rel="stylesheet" href="../../../_shared/theme/pc-themes.css">
+        <link rel="stylesheet" href="../../../_shared/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "default-dark";
+            const default_dark_theme = "default-dark";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-f9694a3a.js"></script>
+        <script>
+            // Persist sidebar fold state across navigations. mdBook's toc.js
+            // expands only the active page's ancestor chain on every load,
+            // collapsing every other section the reader opened. Wrap the
+            // scrollbox element's connectedCallback so saved state is applied
+            // synchronously at the end of its own render — same paint, no
+            // flicker — and record state whenever a fold is toggled.
+            (function () {
+                var KEY = 'pc-sidebar-folds';
+                var proto = window.MDBookSidebarScrollbox
+                    && window.MDBookSidebarScrollbox.prototype;
+                var ce = window.customElements
+                    && window.customElements.get('mdbook-sidebar-scrollbox');
+                proto = (ce && ce.prototype) || proto;
+                if (!proto || proto.__pcFolds) { return; }
+                proto.__pcFolds = true;
+
+                function read() {
+                    try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+                    catch (e) { return {}; }
+                }
+                function write(s) {
+                    try { localStorage.setItem(KEY, JSON.stringify(s)); }
+                    catch (e) { /* storage unavailable */ }
+                }
+                function foldables(box) {
+                    return Array.prototype.filter.call(
+                        box.querySelectorAll('li.chapter-item'),
+                        function (li) {
+                            return li.querySelector(':scope > .chapter-link-wrapper > a.chapter-fold-toggle');
+                        }
+                    );
+                }
+                function keyFor(li) {
+                    var wrap = li.querySelector(':scope > .chapter-link-wrapper');
+                    if (!wrap) { return null; }
+                    var link = wrap.querySelector(':scope > a[href]');
+                    if (link) { return 'h:' + link.getAttribute('href'); }
+                    var strong = wrap.querySelector(':scope > span strong, :scope > a strong');
+                    return strong ? 'n:' + strong.textContent.trim() : null;
+                }
+                function applyState(box) {
+                    var state = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k == null || !(k in state)) { return; }
+                        // Never collapse the section holding the active page.
+                        if (!state[k] && li.querySelector('a.active')) { return; }
+                        li.classList.toggle('expanded', !!state[k]);
+                    });
+                }
+                function recordState(box) {
+                    var s = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k != null) { s[k] = li.classList.contains('expanded'); }
+                    });
+                    write(s);
+                }
+
+                var origConnected = proto.connectedCallback;
+                proto.connectedCallback = function () {
+                    if (origConnected) { origConnected.call(this); }
+                    var box = this;
+                    applyState(box);
+                    box.addEventListener('click', function (e) {
+                        if (!e.target.closest('a.chapter-fold-toggle, .chapter-link-wrapper')) {
+                            return;
+                        }
+                        requestAnimationFrame(function () { recordState(box); });
+                    });
+                };
+            })();
+        </script>
+<!-- seo:start -->
+        <link rel="canonical" href="https://docs.zeroclaw.com/master/zh-CN/agents/scheduled-jobs.html">
+        <meta property="og:type" content="article">
+        <meta property="og:site_name" content="ZeroClaw Docs">
+        <meta property="og:title" content="定时任务（cron） - ZeroClaw Docs">
+        <meta property="og:description" content="zeroclaw daemon 内部的调度器按计划运行作业。作业要么是 Shell 命令，要么是智能体 prompt，且每个作业都以一个已配置的智能体身份运行：该智能体的风险配置文件决定其 Shell 命令的放行与否，而智能体作业则作为该智能体的一个轮次运行。">
+        <meta property="og:url" content="https://docs.zeroclaw.com/master/zh-CN/agents/scheduled-jobs.html">
+        <meta name="twitter:card" content="summary">
+        <meta name="twitter:title" content="定时任务（cron） - ZeroClaw Docs">
+        <meta name="twitter:description" content="zeroclaw daemon 内部的调度器按计划运行作业。作业要么是 Shell 命令，要么是智能体 prompt，且每个作业都以一个已配置的智能体身份运行：该智能体的风险配置文件决定其 Shell 命令的放行与否，而智能体作业则作为该智能体的一个轮次运行。">
+        <!-- seo:end -->
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('default-dark')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed.
+             The user's saved preference (mdbook-sidebar) wins at every width so
+             navigating between pages never collapses an open sidebar. Only when
+             no preference is stored do we pick a width-based default, and only a
+             genuinely narrow (phone) viewport defaults to hidden. -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+            if (sidebar !== 'visible' && sidebar !== 'hidden') {
+                sidebar = document.body.clientWidth >= 768 ? 'visible' : 'hidden';
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                sidebar_toggle.checked = false;
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <!-- PC_THEME_LIST_START: generated from themes.json by `cargo xtask mdbook themes`; do not edit between markers -->
+                            <li role="none" class="pc-theme-group">Dark</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0c0e12;--s1:#38bdf8;--s2:#7dd3fc;--s3:#9aa0aa"></span><span class="pc-theme-name">Operator Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-ayu-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e14;--s1:#39bae6;--s2:#d2a6ff;--s3:#ffb454"></span><span class="pc-theme-name">Ayu Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-mocha"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e2e;--s1:#89b4fa;--s2:#cba6f7;--s3:#f9e2af"></span><span class="pc-theme-name">Catppuccin Mocha</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-cobalt2"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#193549;--s1:#ffc600;--s2:#ff9d00;--s3:#80ffbb"></span><span class="pc-theme-name">Cobalt2</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-code-red"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#160a0a;--s1:#ff3b3b;--s2:#ff8a5c;--s3:#ffb454"></span><span class="pc-theme-name">Code Red</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e24;--s1:#22d3ee;--s2:#a78bfa;--s3:#f59e0b"></span><span class="pc-theme-name">Default Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-icy-blue"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#080e18;--s1:#64c8ff;--s2:#b48cff;--s3:#ffdc50"></span><span class="pc-theme-name">Icy Blue</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-dracula"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282a36;--s1:#bd93f9;--s2:#ff79c6;--s3:#50fa7b"></span><span class="pc-theme-name">Dracula</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2d353b;--s1:#a7c080;--s2:#83c092;--s3:#dbbc7f"></span><span class="pc-theme-name">Everforest Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#100f0f;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282828;--s1:#83a598;--s2:#d3869b;--s3:#fabd2f"></span><span class="pc-theme-name">Gruvbox Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hacker-green"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e0a;--s1:#00ff41;--s2:#00cc33;--s3:#008f11"></span><span class="pc-theme-name">Hacker Green</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hazard"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#16140a;--s1:#ffd60a;--s2:#ffb454;--s3:#ff8a5c"></span><span class="pc-theme-name">Hazard</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#ffffff;--s2:#ff00ff;--s3:#ffff00"></span><span class="pc-theme-name">High Contrast Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-dragon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#181616;--s1:#8ba4b0;--s2:#a292a3;--s3:#c4b28a"></span><span class="pc-theme-name">Kanagawa Dragon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-wave"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1f1f28;--s1:#7e9cd8;--s2:#957fb8;--s3:#e6c384"></span><span class="pc-theme-name">Kanagawa Wave</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#212121;--s1:#89ddff;--s2:#c792ea;--s3:#ffcb6b"></span><span class="pc-theme-name">Material Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-monokai"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#272822;--s1:#f92672;--s2:#a6e22e;--s3:#e6db74"></span><span class="pc-theme-name">Monokai</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-night-owl"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#011627;--s1:#82aaff;--s2:#c792ea;--s3:#addb67"></span><span class="pc-theme-name">Night Owl</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2e3440;--s1:#88c0d0;--s2:#81a1c1;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oled-black"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#22d3ee;--s2:#8b5cf6;--s3:#10b981"></span><span class="pc-theme-name">OLED Black</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oxocarbon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#161616;--s1:#3ddbd9;--s2:#78a9ff;--s3:#42be65"></span><span class="pc-theme-name">Oxocarbon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282c34;--s1:#61afef;--s2:#c678dd;--s3:#e5c07b"></span><span class="pc-theme-name">One Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#191724;--s1:#ebbcba;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-moon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#232136;--s1:#ea9a97;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine Moon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#002b36;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1a1b26;--s1:#7aa2f7;--s2:#bb9af7;--s3:#e0af68"></span><span class="pc-theme-name">Tokyo Night</span></button></li>
+                            <li role="none" class="pc-theme-group">Light</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#0284c7;--s2:#0ea5e9;--s3:#475569"></span><span class="pc-theme-name">Operator Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-latte"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eff1f5;--s1:#1e66f5;--s2:#8839ef;--s3:#df8e1d"></span><span class="pc-theme-name">Catppuccin Latte</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f4f4f5;--s1:#22d3ee;--s2:#8b5cf6;--s3:#f59e0b"></span><span class="pc-theme-name">Default Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#8da101;--s2:#35a77c;--s3:#dfa000"></span><span class="pc-theme-name">Everforest Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fffcf0;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fbf1c7;--s1:#076678;--s2:#8f3f71;--s3:#b57614"></span><span class="pc-theme-name">Gruvbox Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-white"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#000000;--s2:#600080;--s3:#806000"></span><span class="pc-theme-name">High Contrast White</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-lotus"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f2ecbc;--s1:#4d699b;--s2:#b35b79;--s3:#836f4a"></span><span class="pc-theme-name">Kanagawa Lotus</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#6182b8;--s2:#7c4dff;--s3:#f76d47"></span><span class="pc-theme-name">Material Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eceff4;--s1:#5e81ac;--s2:#88c0d0;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#4078f2;--s2:#a626a4;--s3:#c18401"></span><span class="pc-theme-name">One Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-dawn"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#faf4ed;--s1:#d7827e;--s2:#907aa9;--s3:#ea9d34"></span><span class="pc-theme-name">Rosé Pine Dawn</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night-day"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#e1e2e7;--s1:#2e7de9;--s2:#9854f1;--s3:#8c6c3e"></span><span class="pc-theme-name">Tokyo Night Day</span></button></li>
+                            <!-- PC_THEME_LIST_END -->
+                        </ul>
+                    </div>
+
+                    <h1 class="menu-title">ZeroClaw Docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="https://github.com/zeroclaw-labs/zeroclaw" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://discord.gg/tQ88WUkPyJ" title="Join our Discord" aria-label="Join our Discord" rel="external noopener" target="_blank">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <aside id="pc-page-toc" class="pc-page-toc" aria-label="On this page"></aside>
+                    <main>
+                        <h1 id="定时任务cron"><a class="header" href="#定时任务cron">定时任务（cron）</a></h1>
+<p><code>zeroclaw daemon</code> 内部的调度器按计划运行作业。作业要么是 Shell 命令，要么是智能体 prompt，且每个作业都以一个已配置的智能体身份运行：该智能体的风险配置文件决定其 Shell 命令的放行与否，而智能体作业则作为该智能体的一个轮次运行。</p>
+<p>SOP 有其自己的 cron 触发器，由 SOP 维护 tick 驱动，而非由本调度器驱动。参见 <a href="../sop/fan-in/cron.html">SOP cron 触发器</a>。</p>
+<h2 id="调度器设置"><a class="header" href="#调度器设置">调度器设置</a></h2>
+<p><code>[scheduler]</code> 部分控制循环本身：</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>字段</th><th style="text-align: right">默认</th><th>效果</th></tr>
+</thead>
+<tbody>
+<tr><td><code>enabled</code></td><td style="text-align: right"><code>true</code></td><td>设为 <code>false</code> 时，调度器不会启动，因此没有任何作业会按计划触发。守护进程在启动或重新加载时读取该设置，因此在运行中的守护进程上修改它，会在下一次重新加载或重启时生效。作业仍可以<a href="#running-a-job-by-hand">手动运行</a>。</td></tr>
+<tr><td><code>max_tasks</code></td><td style="text-align: right"><code>64</code></td><td>单个轮询周期中取用的已存储作业数上限。</td></tr>
+<tr><td><code>max_concurrent</code></td><td style="text-align: right"><code>4</code></td><td>跨轮询周期同时运行的最大作业数。</td></tr>
+<tr><td><code>jitter_secs</code></td><td style="text-align: right"><code>0</code></td><td>定时 cron 启动以及守护进程首次心跳的最大额外延迟（秒）。参见<a href="#spread-scheduled-starts">分散定时启动</a>。</td></tr>
+<tr><td><code>catch_up_on_startup</code></td><td style="text-align: right"><code>true</code></td><td>守护进程停机期间下次运行时间已过的作业，会在启动时触发一次。设为 <code>false</code> 则跳过错过的运行：周期性作业会等待其下一次计划的发生，而时间已过的一次性作业会被禁用并标记为已跳过。</td></tr>
+<tr><td><code>max_run_history</code></td><td style="text-align: right"><code>50</code></td><td>为每个作业保留的运行记录数量。即使设为 <code>0</code>，也至少保留一条。</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="分散定时启动"><a class="header" href="#分散定时启动">分散定时启动</a></h2>
+<p>当多个智能体的作业同时到期时，请给它们一个较小的启动时间窗口。以秒为单位进行设置，然后重启守护进程，使其对两个工作线程都生效。例如，若要将每小时运行的作业分散到调度器发现它们到期之后的前 30 秒内，请使用以下设置。</p>
+<pre><code class="language-toml">[scheduler]
+jitter_secs = 30
+</code></pre>
+<p>省略该设置或设为 <code>0</code>，即保持原始时间。请选择 0 到 300 之间的整数，且小于你最短的 cron 周期。调度器不会从 cron 表达式推断最小间隔。启用心跳时，该窗口必须短于其间隔；在自适应模式下，还必须短于其配置的最小间隔。</p>
+<p>每个作业都会根据安装的数据目录、智能体别名和作业 ID 获得一个稳定的偏移量。输入完全相同的安装可能会选中相同的偏移量。作业在占用运行槽位之前会等待。等待期间的轮询不会重置其截止时间。启动时的补偿运行会在正常轮询开始之前，将符合条件的错过作业分散到一个时间窗口内。Cron 解析、下次运行时间计算、重试退避以及手动运行保持其原有行为。</p>
+<p>守护进程只会移动第一次心跳唤醒。之后的等待仍使用常规的固定或自适应间隔。当 cron 被禁用时，该设置同样适用于心跳。它不适用于交互式轮次或 SOP 触发器。</p>
+<p>在 debug 级别下，查找 <code>Scheduled cron dispatch</code> 和 <code>First daemon heartbeat dispatch</code>。字段 <code>jitter_ms</code> 给出所选的偏移量。字段 <code>elapsed_ms</code> 给出自作业被选中或首次心跳到期以来观察到的延迟。如果所有槽位都已占满，繁忙的调度器可能会比该窗口更晚才启动作业。</p>
+<h2 id="配置中的声明式作业"><a class="header" href="#配置中的声明式作业">配置中的声明式作业</a></h2>
+<p><code>[cron.&lt;id&gt;]</code> 条目在配置中定义一个作业。映射的键就是作业的稳定 ID。智能体通过在其 <code>cron_jobs</code> 中列出该 ID 来认领该作业：</p>
+<pre><code class="language-toml">[cron.morning-digest]
+name = "Morning digest"
+job_type = "agent"
+prompt = "Summarize yesterday's open issues and list the three most urgent."
+schedule = { kind = "cron", expr = "0 9 * * 1-5", tz = "America/New_York" }
+uses_memory = false
+delivery = { mode = "announce", channel = "telegram.ops", to = "-1001234567890" }
+
+[agents.digest]
+cron_jobs = ["morning-digest"]
+# ...the agent's model_provider, risk_profile and other settings
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>字段</th><th>默认</th><th>效果</th></tr>
+</thead>
+<tbody>
+<tr><td><code>job_type</code></td><td><code>"shell"</code></td><td><code>"shell"</code> 运行 <code>command</code>；<code>"agent"</code> 运行 <code>prompt</code>。</td></tr>
+<tr><td><code>schedule</code></td><td>（必填）</td><td><code>{ kind = "cron", expr = "...", tz = "..." }</code> 用于带可选 IANA 时区的五字段 cron 表达式，<code>{ kind = "every", every_ms = 3600000 }</code> 用于固定间隔，<code>{ kind = "at", at = "2030-01-01T09:00:00Z" }</code> 用于在 RFC 3339 时间运行。声明式 <code>at</code> 作业可以在重启后再次运行；参见<a href="#one-time-jobs-in-config">配置中的一次性作业</a>。</td></tr>
+<tr><td><code>command</code></td><td></td><td>Shell 命令。Shell 作业必填。</td></tr>
+<tr><td><code>prompt</code></td><td></td><td>智能体 prompt。智能体作业必填。</td></tr>
+<tr><td><code>name</code></td><td></td><td>供人阅读的名称，显示在仪表板的作业列表中以及智能体 prompt 的前缀中。<code>zeroclaw cron list</code> 不会打印它。</td></tr>
+<tr><td><code>enabled</code></td><td><code>true</code></td><td>已禁用的作业仍然保持定义，但不会按计划运行。它仍然可以<a href="#running-a-job-by-hand">手动运行</a>。</td></tr>
+<tr><td><code>model</code></td><td></td><td>智能体作业的模型覆盖项。参见<a href="#choosing-the-model">选择模型</a>。</td></tr>
+<tr><td><code>allowed_tools</code></td><td></td><td>智能体作业的工具白名单。参见<a href="#tools">工具</a>。</td></tr>
+<tr><td><code>uses_memory</code></td><td><code>true</code></td><td>智能体作业在运行之前是否召回记忆。参见<a href="#memory-and-sessions">记忆与会话</a>。</td></tr>
+<tr><td><code>session_target</code></td><td><code>"isolated"</code></td><td><code>"isolated"</code> 或 <code>"main"</code>。参见<a href="#memory-and-sessions">记忆与会话</a>。</td></tr>
+<tr><td><code>delivery</code></td><td>无</td><td>作业输出的发送位置。参见<a href="#delivery">投递</a>。</td></tr>
+<tr><td><code>shell_output_format</code></td><td><code>"wrapped"</code></td><td>仅适用于 Shell 作业。参见 <a href="#shell-jobs">Shell 作业</a>。</td></tr>
+</tbody>
+</table>
+</div>
+<p>新的声明式作业需要恰好一个已启用的智能体来认领。若某个条目没有已启用的智能体认领，或有两个已启用的智能体认领，则会跳过并给出警告，而不会存储到任意一个智能体名下。</p>
+<p>调度器启动时，会将声明式作业协调到其作业存储中。配置条目优先于已存储的副本，从配置中移除条目会删除该作业及其运行历史。协调过程不会影响运行时创建的作业，但有一个例外：若配置条目的 ID 与某个运行时作业的 ID 相同，则会替换该作业，此后它即为声明式作业。</p>
+<p>已存储的所有者是配置条目优先规则的例外。已存储在作业存储中的作业，只要该智能体仍处于启用状态，就会以其已存储的所有者身份运行，即使其认领已转交给另一个智能体、被移除，或在配置中被第二个智能体重复认领。只有当已存储的所有者被禁用或不再配置时，才会重新读取认领关系。此时，该作业会以认领它的那一个已启用智能体身份运行。若没有这样的智能体，则会被拒绝，调度器会记录该作业没有唯一所有者智能体。</p>
+<h3 id="配置中的一次性作业"><a class="header" href="#配置中的一次性作业">配置中的一次性作业</a></h3>
+<p>声明式的 <code>at</code> 作业在按计划成功运行之后，不会再被记住。其存储的副本会在该次运行后被删除，但其运行历史会保留；下次调度器启动时，协调过程会根据配置条目以相同的时间重新创建它。该时间此时已经过去，因此在默认开启的 <code>catch_up_on_startup</code> 下，该作业会再次运行，即每次守护进程启动都运行一次。作业运行后请从配置中删除该条目，或使用 <code>zeroclaw cron once</code> 或 <code>zeroclaw cron add-at</code> 在运行时创建一次性作业：这些作业没有可再次据以创建的配置条目。</p>
+<h2 id="运行时创建的作业"><a class="header" href="#运行时创建的作业">运行时创建的作业</a></h2>
+<p><code>zeroclaw cron</code> 命令用于创建和管理已存储的作业。创建或更新作业的命令通过 <code>--agent</code> 指定其所属智能体，该参数为必填。若没有 <code>--prompt</code>，作业参数即为 Shell 命令：</p>
+<div class="os-tabs-src">
+<h4 id="sh"><a class="header" href="#sh">sh</a></h4>
+<pre><code class="language-sh">zeroclaw cron add '0 9 * * 1-5' '汇总未关闭的 issue' --agent digest --prompt --tz America/New_York
+zeroclaw cron add-every 3600000 'df -h .' --agent ops
+zeroclaw cron once 30m '检查部署是否已完成' --agent ops --prompt
+zeroclaw cron add-at 2030-01-01T09:00:00Z '发送月度报告' --agent digest --prompt
+zeroclaw cron list
+zeroclaw cron update &lt;id&gt; --agent digest --expression '0 8 * * 1-5'
+zeroclaw cron pause &lt;id&gt;
+zeroclaw cron resume &lt;id&gt;
+zeroclaw cron remove &lt;id&gt;
+</code></pre>
+</div>
+
+<p>在 <code>cron update</code> 中，<code>--agent</code> 也会重新指定运行时创建的作业：它所指定的智能体成为该作业的所有者。指定作业当前的所有者则保持所有权不变。声明式作业不能以这种方式重新指定，若为其指定另一个智能体，则会被拒绝。</p>
+<p>Prompt 作业还接受 <code>--allowed-tool</code>（可重复使用）和 <code>--uses-memory false</code>。<code>--channel</code>、<code>--to</code>、<code>--thread</code> 和 <code>--no-best-effort</code> 用于配置投递。<a href="../reference/cli.html">CLI 参考</a>列出了所有标志。</p>
+<p>智能体可以使用 <code>cron_add</code> 和 <code>cron_update</code> 工具来调度作业；仪表板所使用的网关 <code>POST /api/cron</code> 端点则通过 HTTP 创建作业。这些工具和端点都接受 <code>model</code> 覆盖项。CLI 目前还没有 <code>--model</code> 标志，因此请在配置中、通过工具或使用该端点来设置作业的模型。</p>
+<h2 id="智能体作业"><a class="header" href="#智能体作业">智能体作业</a></h2>
+<p>智能体作业会将其 prompt 作为所属智能体的一个轮次运行。prompt 前会加上 <code>[cron:&lt;id&gt; &lt;name&gt;]</code> 前缀，以便智能体能够区分定时运行与对话。</p>
+<h3 id="选择模型"><a class="header" href="#选择模型">选择模型</a></h3>
+<p>默认情况下，智能体作业使用所属智能体的模型提供方和模型。设置 <code>model</code> 可在另一个模型上运行该作业。普通的模型名称只替换模型，提供方仍为智能体的 <code>model_provider</code>。<code>hint:&lt;name&gt;</code> 值会像其他任何地方一样通过 <code>[[model_routes]]</code> 解析，所匹配的路由可以指定另一个提供方；参见<a href="../providers/routing.html#hint-based-model-routes">基于提示的模型路由</a>。设置 <code>model</code> 还会在该次运行中跳过智能体的自动推理强度路由。</p>
+<p>若要在不经过路由的情况下，于另一提供方上运行作业（例如用一个免费的本地模型生成低优先级摘要），请配置一个小型智能体，使其 <code>model_provider</code> 指向该提供方，并将其设为该作业的所有者。</p>
+<h3 id="工具"><a class="header" href="#工具">工具</a></h3>
+<p>智能体作业会获得该智能体常用的工具，但不包括用于修改或启动作业的调度器工具（<code>cron_add</code>、<code>cron_update</code>、<code>cron_remove</code>、<code>cron_run</code> 和 <code>schedule</code>），因此作业无法为自己重新排期。只读的 <code>cron_list</code> 和 <code>cron_runs</code> 不会被隐藏，但智能体的审批规则与对待其他任何工具一样适用于它们，并且二者在 <code>[scheduler] enabled = false</code> 时都会拒绝。设置 <code>allowed_tools</code> 会将智能体的内置工具和 MCP 工具限制为所列工具。智能体的技能所提供的工具会在该过滤之后添加，无论列表如何设置都保持可用。五个被隐藏的调度器工具之一，只有在 <code>allowed_tools</code> 将其列出，且所属智能体自身的工具策略允许时才可用，因此只有当作业应当管理其他作业时，才列出它。</p>
+<p>传给 <code>cron_add</code> 或 <code>cron_update</code> 的空列表不构成限制。它会清空白名单，作业将重新获得该智能体的常用工具。</p>
+<h3 id="记忆与会话"><a class="header" href="#记忆与会话">记忆与会话</a></h3>
+<p>当 <code>uses_memory = true</code> 时，运行会在开始之前召回记忆上下文。当 <code>uses_memory = false</code> 时，不会从记忆后端召回任何内容，并且会移除记忆工具。对于 prompt 包含工作区 <code>MEMORY.md</code> 的智能体，它不会将该文件从系统提示词中移除。对于无状态的摘要和报告作业，请使用 <code>false</code>。定时运行从不会将其对话自动保存到记忆中。</p>
+<p><code>session_target</code> 设置一次运行的自动记忆召回所限定的会话。<code>"isolated"</code> 使每次运行拥有各自的会话，<code>"main"</code> 则让所有运行共享同一个会话。它不限定一次运行保存的内容：<code>memory_store</code> 工具在存储时不带会话，因此一次运行保存的内容，可能会被之后的运行召回。两个值都不会延续对话：每次运行都从作业的 prompt 开始，并拥有新的历史记录。</p>
+<h2 id="shell-作业"><a class="header" href="#shell-作业">Shell 作业</a></h2>
+<p>Shell 作业会在所属智能体的风险配置文件下运行 <code>command</code>，因此该配置文件不允许的命令会被拒绝。</p>
+<p>除非安全策略拒绝了该命令，否则执行失败的 Shell 作业会再次运行，最多额外重试 <code>[reliability] scheduler_retries</code> 次（默认为 <code>2</code>）。因此，如果某个命令在失败前已产生副作用，它可能会重复该副作用。失败的智能体轮次也会以同样的方式重试。仅因公告无法投递而失败的运行不会重试。</p>
+<p><code>shell_output_format</code> 控制作业的返回内容：</p>
+<ul>
+<li><code>"wrapped"</code>（默认）以 <code>status=... / stdout: / stderr:</code> 信封的形式返回标准输出和标准错误。</li>
+<li><code>"raw"</code> 在进程以零退出时返回裁剪后的标准输出。非零退出时，仍会返回包装后的信封，以便诊断。</li>
+</ul>
+<p>在这两种格式中，任何未到达进程退出的失败（安全策略拒绝、生成失败或超时），都会返回一条普通的错误字符串。在智能体作业上将 <code>shell_output_format</code> 设为 <code>"raw"</code> 属于配置错误。</p>
+<h2 id="投递"><a class="header" href="#投递">投递</a></h2>
+<p>每次运行的输出都会记录在运行历史中，超过 16 KiB 时会被截断。若没有 <code>delivery</code>，或 <code>mode = "none"</code>，则不会发送到渠道。当 <code>mode = "announce"</code> 时，则会发送：</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>字段</th><th>效果</th></tr>
+</thead>
+<tbody>
+<tr><td><code>channel</code></td><td>渠道写作 <code>&lt;type&gt;.&lt;alias&gt;</code>，例如 <code>"telegram.ops"</code>。仅当该类型只有一个实例在运行时，像 <code>"telegram"</code> 这样的裸类型名才会被解析，因此请优先使用带别名的形式。</td></tr>
+<tr><td><code>to</code></td><td>该渠道上的接收方，例如 Telegram 聊天 ID。</td></tr>
+<tr><td><code>thread_id</code></td><td>可选的线程或对话 ID，适用于按其路由的渠道。</td></tr>
+<tr><td><code>best_effort</code></td><td>默认为 <code>true</code>：投递失败不会使作业失败。设为 <code>false</code> 则会在投递失败时将该次运行标记为失败。</td></tr>
+</tbody>
+</table>
+</div>
+<p>有一种情况会在未被要求时自动播报。当智能体在 Telegram、Discord、Slack、Mattermost、Matrix、DingTalk、Lark、Feishu 或 Nostr 的对话中，为智能体作业调用 <code>cron_add</code>，或带有任何非空的 <code>prompt</code> 时，调用中省略的投递字段会默认播报回该聊天或渠道：<code>mode</code> 变为 <code>"announce"</code>，并自动填入 <code>channel</code> 和 <code>to</code>。<code>thread_id</code> 则不会自动填入，因此在线程或话题内创建的作业可能会在其之外发布内容。若要停止播报，请传入 <code>mode = "none"</code>。</p>
+<p><code>delivery</code> 不涵盖仪表板。守护进程会将每次定时运行的结果，以及每次从仪表板或 zerocode 启动的运行的结果，推送给所有已连接的仪表板；打开了聊天的仪表板会在该对话中显示输出，无论它来自哪个智能体或作业。<code>mode = "none"</code> 也无法阻止这一点，因此请勿依赖它来让作业输出不进入仪表板。使用 <code>cron_run</code> 工具启动的运行是例外：其结果不会被推送。</p>
+<p>只包含 <code>NO_REPLY</code>，或以 <code>NO_REPLY:</code> 或 <code>NO_REPLY[INFO]:</code> 开头的结果，会被视为无需报告：它会记录在运行历史中，但既不会播报，也不会推送到仪表板。对于 prompt 作业，仅由 <code>HEARTBEAT_OK</code> 组成的回复同样会保持静默。Shell 作业仍可能报告这段字面文本。</p>
+<h2 id="手动运行作业"><a class="header" href="#手动运行作业">手动运行作业</a></h2>
+<p>作业可以在其计划之外立即运行一次。Web 仪表板的运行操作通过网关的 <code>POST /api/cron/{id}/run</code> 端点完成，zerocode 则通过 RPC 完成。这两条路径都不会读取 <code>[scheduler] enabled</code> 或作业自身的 <code>enabled</code>，因此禁用调度器或作业并不能阻止手动运行。智能体可以使用 <code>cron_run</code> 工具完成同样的操作，但在 <code>[scheduler] enabled = false</code> 时该工具会被拒绝。手动运行不会改变作业下一次按计划运行的时间，也不会消耗一次性作业。</p>
+<h2 id="作业未运行时"><a class="header" href="#作业未运行时">作业未运行时</a></h2>
+<ul>
+<li>确认 <code>zeroclaw daemon</code> 正在运行，并且上次启动或重新加载时 <code>[scheduler] enabled</code> 不是 <code>false</code>。</li>
+<li>对于声明式作业，请确认其所属智能体已启用。新建的作业，或其已存储的所有者已被禁用或不再配置的作业，需要恰好一个<strong>已启用</strong>的智能体在其 <code>cron_jobs</code> 中列出该作业的 ID。守护进程日志会列出因没有唯一所有者而被跳过或拒绝的作业名称。</li>
+<li>确认该作业具有其 <code>job_type</code> 所要求的 <code>command</code> 或 <code>prompt</code>。无效的声明式条目会中止协调过程，调度器会将其记录为警告。</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../agents/operating.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../agents/multi-agent-setup.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+
+                    <footer class="pc-site-footer">
+                        <a href="https://www.zeroclaw.com/">zeroclaw.com</a>
+                    </footer>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../agents/operating.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../agents/multi-agent-setup.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../../_shared/theme/version-selector.js"></script>
+        <script src="../../../_shared/theme/lang-switcher.js"></script>
+        <script src="../../../_shared/theme/pc-enhance.js"></script>
+        <script src="../../../_shared/mermaid.min.js"></script>
+        <script src="../../../_shared/mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

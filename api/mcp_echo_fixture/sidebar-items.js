@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["extract","extract_str","handle","main"]};

@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["zeroclaw_providers",[["impl <a class=\"trait\" href=\"zeroclaw_api/tts/trait.TtsProvider.html\" title=\"trait zeroclaw_api::tts::TtsProvider\">TtsProvider</a> for <a class=\"struct\" href=\"zeroclaw_providers/tts/struct.EdgeTtsProvider.html\" title=\"struct zeroclaw_providers::tts::EdgeTtsProvider\">EdgeTtsProvider</a>",0],["impl <a class=\"trait\" href=\"zeroclaw_api/tts/trait.TtsProvider.html\" title=\"trait zeroclaw_api::tts::TtsProvider\">TtsProvider</a> for <a class=\"struct\" href=\"zeroclaw_providers/tts/struct.ElevenLabsTtsProvider.html\" title=\"struct zeroclaw_providers::tts::ElevenLabsTtsProvider\">ElevenLabsTtsProvider</a>",0],["impl <a class=\"trait\" href=\"zeroclaw_api/tts/trait.TtsProvider.html\" title=\"trait zeroclaw_api::tts::TtsProvider\">TtsProvider</a> for <a class=\"struct\" href=\"zeroclaw_providers/tts/struct.GoogleTtsProvider.html\" title=\"struct zeroclaw_providers::tts::GoogleTtsProvider\">GoogleTtsProvider</a>",0],["impl <a class=\"trait\" href=\"zeroclaw_api/tts/trait.TtsProvider.html\" title=\"trait zeroclaw_api::tts::TtsProvider\">TtsProvider</a> for <a class=\"struct\" href=\"zeroclaw_providers/tts/struct.OpenAiTtsProvider.html\" title=\"struct zeroclaw_providers::tts::OpenAiTtsProvider\">OpenAiTtsProvider</a>",0],["impl <a class=\"trait\" href=\"zeroclaw_api/tts/trait.TtsProvider.html\" title=\"trait zeroclaw_api::tts::TtsProvider\">TtsProvider</a> for <a class=\"struct\" href=\"zeroclaw_providers/tts/struct.PiperTtsProvider.html\" title=\"struct zeroclaw_providers::tts::PiperTtsProvider\">PiperTtsProvider</a>",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[1577]}

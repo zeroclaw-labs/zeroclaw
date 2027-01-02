@@ -1,0 +1,1072 @@
+<!DOCTYPE HTML>
+<html lang="zh-CN" class="default-dark sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>MCP（模型上下文协议） - ZeroClaw Docs</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="ZeroClaw 是一个 MCP 客户端：它连接到外部 Model Context Protocol 服务器，并将其工具暴露给智能体。每个 MCP 工具都以 &lt;server&gt;__&lt;tool&gt; 形式进行命名空间隔离（例如 filesystem__read_file），因此来自不同服务器的工具绝不会发生冲突。">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../../_shared/favicon.svg">
+        <link rel="shortcut icon" href="../../../_shared/favicon.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../../../_shared/css/chrome.css">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets (pc-themes.css generated; ordered first) -->
+        <link rel="stylesheet" href="../../../_shared/theme/pc-themes.css">
+        <link rel="stylesheet" href="../../../_shared/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "default-dark";
+            const default_dark_theme = "default-dark";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-f9694a3a.js"></script>
+        <script>
+            // Persist sidebar fold state across navigations. mdBook's toc.js
+            // expands only the active page's ancestor chain on every load,
+            // collapsing every other section the reader opened. Wrap the
+            // scrollbox element's connectedCallback so saved state is applied
+            // synchronously at the end of its own render — same paint, no
+            // flicker — and record state whenever a fold is toggled.
+            (function () {
+                var KEY = 'pc-sidebar-folds';
+                var proto = window.MDBookSidebarScrollbox
+                    && window.MDBookSidebarScrollbox.prototype;
+                var ce = window.customElements
+                    && window.customElements.get('mdbook-sidebar-scrollbox');
+                proto = (ce && ce.prototype) || proto;
+                if (!proto || proto.__pcFolds) { return; }
+                proto.__pcFolds = true;
+
+                function read() {
+                    try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+                    catch (e) { return {}; }
+                }
+                function write(s) {
+                    try { localStorage.setItem(KEY, JSON.stringify(s)); }
+                    catch (e) { /* storage unavailable */ }
+                }
+                function foldables(box) {
+                    return Array.prototype.filter.call(
+                        box.querySelectorAll('li.chapter-item'),
+                        function (li) {
+                            return li.querySelector(':scope > .chapter-link-wrapper > a.chapter-fold-toggle');
+                        }
+                    );
+                }
+                function keyFor(li) {
+                    var wrap = li.querySelector(':scope > .chapter-link-wrapper');
+                    if (!wrap) { return null; }
+                    var link = wrap.querySelector(':scope > a[href]');
+                    if (link) { return 'h:' + link.getAttribute('href'); }
+                    var strong = wrap.querySelector(':scope > span strong, :scope > a strong');
+                    return strong ? 'n:' + strong.textContent.trim() : null;
+                }
+                function applyState(box) {
+                    var state = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k == null || !(k in state)) { return; }
+                        // Never collapse the section holding the active page.
+                        if (!state[k] && li.querySelector('a.active')) { return; }
+                        li.classList.toggle('expanded', !!state[k]);
+                    });
+                }
+                function recordState(box) {
+                    var s = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k != null) { s[k] = li.classList.contains('expanded'); }
+                    });
+                    write(s);
+                }
+
+                var origConnected = proto.connectedCallback;
+                proto.connectedCallback = function () {
+                    if (origConnected) { origConnected.call(this); }
+                    var box = this;
+                    applyState(box);
+                    box.addEventListener('click', function (e) {
+                        if (!e.target.closest('a.chapter-fold-toggle, .chapter-link-wrapper')) {
+                            return;
+                        }
+                        requestAnimationFrame(function () { recordState(box); });
+                    });
+                };
+            })();
+        </script>
+<!-- seo:start -->
+        <link rel="canonical" href="https://docs.zeroclaw.com/stable/zh-CN/tools/mcp.html">
+        <meta property="og:type" content="article">
+        <meta property="og:site_name" content="ZeroClaw Docs">
+        <meta property="og:title" content="MCP（模型上下文协议） - ZeroClaw Docs">
+        <meta property="og:description" content="ZeroClaw 是一个 MCP 客户端：它连接到外部 Model Context Protocol 服务器，并将其工具暴露给智能体。每个 MCP 工具都以 &lt;server&gt;__&lt;tool&gt; 形式进行命名空间隔离（例如 filesystem__read_file），因此来自不同服务器的工具绝不会发生冲突。">
+        <meta property="og:url" content="https://docs.zeroclaw.com/stable/zh-CN/tools/mcp.html">
+        <meta name="twitter:card" content="summary">
+        <meta name="twitter:title" content="MCP（模型上下文协议） - ZeroClaw Docs">
+        <meta name="twitter:description" content="ZeroClaw 是一个 MCP 客户端：它连接到外部 Model Context Protocol 服务器，并将其工具暴露给智能体。每个 MCP 工具都以 &lt;server&gt;__&lt;tool&gt; 形式进行命名空间隔离（例如 filesystem__read_file），因此来自不同服务器的工具绝不会发生冲突。">
+        <!-- seo:end -->
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('default-dark')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed.
+             The user's saved preference (mdbook-sidebar) wins at every width so
+             navigating between pages never collapses an open sidebar. Only when
+             no preference is stored do we pick a width-based default, and only a
+             genuinely narrow (phone) viewport defaults to hidden. -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+            if (sidebar !== 'visible' && sidebar !== 'hidden') {
+                sidebar = document.body.clientWidth >= 768 ? 'visible' : 'hidden';
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                sidebar_toggle.checked = false;
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <!-- PC_THEME_LIST_START: generated from themes.json by `cargo xtask mdbook themes`; do not edit between markers -->
+                            <li role="none" class="pc-theme-group">Dark</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0c0e12;--s1:#38bdf8;--s2:#7dd3fc;--s3:#9aa0aa"></span><span class="pc-theme-name">Operator Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-ayu-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e14;--s1:#39bae6;--s2:#d2a6ff;--s3:#ffb454"></span><span class="pc-theme-name">Ayu Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-mocha"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e2e;--s1:#89b4fa;--s2:#cba6f7;--s3:#f9e2af"></span><span class="pc-theme-name">Catppuccin Mocha</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-cobalt2"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#193549;--s1:#ffc600;--s2:#ff9d00;--s3:#80ffbb"></span><span class="pc-theme-name">Cobalt2</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-code-red"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#160a0a;--s1:#ff3b3b;--s2:#ff8a5c;--s3:#ffb454"></span><span class="pc-theme-name">Code Red</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e24;--s1:#22d3ee;--s2:#a78bfa;--s3:#f59e0b"></span><span class="pc-theme-name">Default Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-icy-blue"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#080e18;--s1:#64c8ff;--s2:#b48cff;--s3:#ffdc50"></span><span class="pc-theme-name">Icy Blue</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-dracula"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282a36;--s1:#bd93f9;--s2:#ff79c6;--s3:#50fa7b"></span><span class="pc-theme-name">Dracula</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2d353b;--s1:#a7c080;--s2:#83c092;--s3:#dbbc7f"></span><span class="pc-theme-name">Everforest Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#100f0f;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282828;--s1:#83a598;--s2:#d3869b;--s3:#fabd2f"></span><span class="pc-theme-name">Gruvbox Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hacker-green"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e0a;--s1:#00ff41;--s2:#00cc33;--s3:#008f11"></span><span class="pc-theme-name">Hacker Green</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hazard"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#16140a;--s1:#ffd60a;--s2:#ffb454;--s3:#ff8a5c"></span><span class="pc-theme-name">Hazard</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#ffffff;--s2:#ff00ff;--s3:#ffff00"></span><span class="pc-theme-name">High Contrast Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-dragon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#181616;--s1:#8ba4b0;--s2:#a292a3;--s3:#c4b28a"></span><span class="pc-theme-name">Kanagawa Dragon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-wave"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1f1f28;--s1:#7e9cd8;--s2:#957fb8;--s3:#e6c384"></span><span class="pc-theme-name">Kanagawa Wave</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#212121;--s1:#89ddff;--s2:#c792ea;--s3:#ffcb6b"></span><span class="pc-theme-name">Material Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-monokai"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#272822;--s1:#f92672;--s2:#a6e22e;--s3:#e6db74"></span><span class="pc-theme-name">Monokai</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-night-owl"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#011627;--s1:#82aaff;--s2:#c792ea;--s3:#addb67"></span><span class="pc-theme-name">Night Owl</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2e3440;--s1:#88c0d0;--s2:#81a1c1;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oled-black"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#22d3ee;--s2:#8b5cf6;--s3:#10b981"></span><span class="pc-theme-name">OLED Black</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oxocarbon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#161616;--s1:#3ddbd9;--s2:#78a9ff;--s3:#42be65"></span><span class="pc-theme-name">Oxocarbon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282c34;--s1:#61afef;--s2:#c678dd;--s3:#e5c07b"></span><span class="pc-theme-name">One Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#191724;--s1:#ebbcba;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-moon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#232136;--s1:#ea9a97;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine Moon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#002b36;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1a1b26;--s1:#7aa2f7;--s2:#bb9af7;--s3:#e0af68"></span><span class="pc-theme-name">Tokyo Night</span></button></li>
+                            <li role="none" class="pc-theme-group">Light</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#0284c7;--s2:#0ea5e9;--s3:#475569"></span><span class="pc-theme-name">Operator Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-latte"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eff1f5;--s1:#1e66f5;--s2:#8839ef;--s3:#df8e1d"></span><span class="pc-theme-name">Catppuccin Latte</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f4f4f5;--s1:#22d3ee;--s2:#8b5cf6;--s3:#f59e0b"></span><span class="pc-theme-name">Default Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#8da101;--s2:#35a77c;--s3:#dfa000"></span><span class="pc-theme-name">Everforest Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fffcf0;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fbf1c7;--s1:#076678;--s2:#8f3f71;--s3:#b57614"></span><span class="pc-theme-name">Gruvbox Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-white"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#000000;--s2:#600080;--s3:#806000"></span><span class="pc-theme-name">High Contrast White</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-lotus"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f2ecbc;--s1:#4d699b;--s2:#b35b79;--s3:#836f4a"></span><span class="pc-theme-name">Kanagawa Lotus</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#6182b8;--s2:#7c4dff;--s3:#f76d47"></span><span class="pc-theme-name">Material Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eceff4;--s1:#5e81ac;--s2:#88c0d0;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#4078f2;--s2:#a626a4;--s3:#c18401"></span><span class="pc-theme-name">One Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-dawn"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#faf4ed;--s1:#d7827e;--s2:#907aa9;--s3:#ea9d34"></span><span class="pc-theme-name">Rosé Pine Dawn</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night-day"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#e1e2e7;--s1:#2e7de9;--s2:#9854f1;--s3:#8c6c3e"></span><span class="pc-theme-name">Tokyo Night Day</span></button></li>
+                            <!-- PC_THEME_LIST_END -->
+                        </ul>
+                    </div>
+
+                    <h1 class="menu-title">ZeroClaw Docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="https://github.com/zeroclaw-labs/zeroclaw" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://discord.gg/tQ88WUkPyJ" title="Join our Discord" aria-label="Join our Discord" rel="external noopener" target="_blank">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <aside id="pc-page-toc" class="pc-page-toc" aria-label="On this page"></aside>
+                    <main>
+                        <h1 id="mcp"><a class="header" href="#mcp">MCP</a></h1>
+<p>ZeroClaw 是一个 MCP 客户端：它连接到外部 <a href="https://modelcontextprotocol.io">Model Context Protocol</a> 服务器，并将其工具暴露给智能体。每个 MCP 工具都以 <code>&lt;server&gt;__&lt;tool&gt;</code> 形式进行命名空间隔离（例如 <code>filesystem__read_file</code>），因此来自不同服务器的工具绝不会发生冲突。</p>
+<h2 id="配置-mcp"><a class="header" href="#配置-mcp">配置 MCP</a></h2>
+<p>MCP 支持默认已启用，但在 <code>mcp.servers</code> 下至少配置一个服务器，并且通过其 <code>mcp_bundles</code> 将该服务器授予某个代理之前，不会暴露任何外部 MCP 工具（参见下文的按代理服务器作用域）。可通过网关、zerocode 或 <code>zeroclaw config set</code> 配置：</p>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.filesystem.command npx
+</code></pre>
+<p>将 <code>mcp.enabled = false</code> 设置为禁用 MCP 工具加载，无需移除服务器定义。</p>
+<h2 id="按代理划分的服务器作用域mcp_bundles"><a class="header" href="#按代理划分的服务器作用域mcp_bundles">按代理划分的服务器作用域（<code>mcp_bundles</code>）</a></h2>
+<p>一个 <code>[[mcp.servers]]</code> 条目只会 <em>定义</em> 一个服务器。某个 agent 实际连接哪些服务器，由该 agent 的 <code>agents.&lt;alias&gt;.mcp_bundles</code> 决定，而且模型默认是安全的：省略不代表授予。</p>
+<ul>
+<li>即使 <code>mcp.servers</code> 非空，没有 <code>mcp_bundles</code> 的代理也不会连接到任何 MCP 服务器。</li>
+<li>一个 bundle <code>[mcp_bundles.&lt;alias&gt;]</code> 通过其 <code>mcp.servers</code> 的 <code>name</code> 来命名它授予的服务器，并可带有可选的 <code>exclude</code> 列表。某个 agent 的授权是其引用的每个 bundle 所包含服务器的并集，再减去这些 bundle 中任一者排除的任何名称（deny 优先）。</li>
+<li>未知的 bundle 别名，或与任何已配置服务器都不匹配的 bundle 服务器名称，都不会授予任何权限。两者都会按失败即拒绝处理，并且在配置校验中作为非致命警告报告，因此，拼写错误会缩小 agent 的访问范围，而不是扩大它。</li>
+</ul>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "filesystem"
+command = "npx"
+
+[mcp_bundles.files]
+servers = ["filesystem"]
+
+[agents.assistant]
+mcp_bundles = ["files"]   # 连接到 `filesystem`；没有这个的 agent 不会获得任何 MCP servers
+</code></pre>
+<ul>
+<li>捆绑更改会在<strong>会话重启</strong>时生效。解析器（<code>Config::mcp_servers_for_agent</code>）在会话/代理构建时运行；在会话处于活动状态时编辑 <code>[mcp_bundles.*]</code> 或 <code>agents.&lt;alias&gt;.mcp_bundles</code> 不会更改该会话已连接的服务器。结束并重启受影响的会话以获取新的授权。</li>
+</ul>
+<p>这是 <em>connection</em> 边界（也就是代理会与之通信的所有服务器）。下面的 <code>allowed_tools</code> / <code>excluded_tools</code> 控制是在已授权服务器所暴露内容之上的、按工具划分的 <em>capability</em> 边界。</p>
+<h2 id="本地配置控制桥接"><a class="header" href="#本地配置控制桥接">本地配置控制桥接</a></h2>
+<p>可选的 Unix/Python stdio 服务器 <code>scripts/mcp/config_control.py</code> 允许获得明确授权的 Agent 通过现有的网关配置 API 管理本安装。它不增加任何运行时配置写入器：网关仍负责验证、原子提交、加密凭据持久化、发布和重新加载状态。桥接的连接 URL 选择要管理的网关；若网关的地址或路径前缀发生变化，请更新该参数。</p>
+<p>该脚本使用 Python 标准库，无需 pip 包。它与 Cargo 二进制文件是分开的：在配置 MCP 命令之前，请将其复制到稳定的本地应用目录，或保持其检出路径可用。更新检出时，请刷新单独安装的副本；重新构建 Cargo 二进制文件不会更新该副本。</p>
+<p>它提供 <code>list</code>、<code>get</code>、<code>create_alias</code>、<code>set</code>、<code>patch</code> 和 <code>status</code>，并以 MCP 服务器名称作为命名空间。读取使用 API 的已屏蔽属性元数据。变更返回已保存的路径，而非提交的值。<code>patch</code> 接受网关的 <code>add</code>、<code>replace</code>、<code>remove</code> 和 <code>test</code> 操作，使用点分路径或 JSON Pointer。<code>test</code> 操作可以保护读取-修改-写入的更改免受并发编辑者的影响。使用 <code>create_alias</code> 创建命名的 MCP 服务器或其他条目，这类条目在设置其字段之前需要网关显式的映射键操作。请设置叶子属性，例如 <code>mcp.servers.filesystem.command</code> 和 <code>mcp.servers.filesystem.args</code>；服务器别名路径不是可写的整体对象属性。丢失的变更响应会被报告为结果不确定，且绝不会自动重试；在决定如何处理之前，请读取当前值。</p>
+<p>请勿为此桥接使用网关配对令牌。配对令牌会解析为共享的运维人员，这会使每个配置路径都可被模型写入。请配置一个 <code>oidc.&lt;alias&gt;</code> 提供方，以及一个非管理员的权限配置档，其 <code>config_write_paths</code> 仅涵盖该 Agent 可以更改的设置。使用该提供方颁发的令牌对桥接进行认证，并明确指定该提供方；网关会在每个请求上强制执行配置档当前的 Config 授权和路径选择器。有关提供方和 IdP 的要求，请参见 <a href="../security/authentication.html">认证与主体</a>。</p>
+<p>以下示例使用一个 IdP 服务客户端，并允许更新一个由 schema 支持的运行时叶子项。请用运维人员自己的值替换颁发方、受众、客户端 ID 和叶子项；确切路径属于信任边界的一部分。请勿授予 <code>runtime_profiles.assistant.*</code> 前缀：运行时配置档还包含委派限制、操作预算、工具征询、去重豁免以及工具过滤组。</p>
+<pre><code class="language-toml">[oidc.config_control]
+issuer = "https://idp.example.com"
+audience = "https://zeroclaw.example.com"
+service_clients = ["config-control-client"]
+service_profile_map = { "config-control-client" = "mcp_config_writer" }
+
+[permission_profiles.mcp_config_writer]
+admin = false
+grants = { config = ["read", "update"] }
+config_write_paths = ["runtime_profiles.assistant.max_context_tokens"]
+</code></pre>
+<p>从 IdP 为该服务客户端获取访问令牌，并将其存储在仓库之外、仅限所有者访问的普通文件中（模式 <code>0600</code>）。请勿将其粘贴到聊天、命令参数或 MCP 服务器的配置中。</p>
+<p>运维人员必须安排外部令牌刷新器在令牌过期之前替换该文件，并保持相同的所有者和权限。桥接会为每个请求（包括延迟写入）重新读取该文件。若网关返回 HTTP 401，则作业失败。请刷新令牌，并在提交新请求之前检查作业状态。</p>
+<p>配置服务器，并仅将其捆绑包授予预期的 Agent。将该捆绑包合并到任何现有授权中。</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "config_control"
+transport = "stdio"
+deny_delegate_inheritance = true
+command = "python3"
+args = [
+  "/path/to/zeroclaw/scripts/mcp/config_control.py",
+  "--gateway-url", "http://127.0.0.1:42617",
+  "--auth-provider", "oidc.config_control",
+  "--token-file", "/private/config-control.token",
+  "--state-dir", "/private/config-control-state",
+]
+tool_timeout_secs = 60
+
+[mcp_bundles.config_admin]
+servers = ["config_control"]
+
+[agents.assistant]
+mcp_bundles = ["config_admin"]
+</code></pre>
+<p>端点必须使用显式的环回 IP 和端口；代理环境变量和 HTTP 重定向均被禁用。桥接只接受 <code>oidc.&lt;alias&gt;</code> 提供方的选择，通过 <code>X-ZeroClaw-Auth-Provider</code> 发送，并且绝不会回退到原生配对。每次 API 调用都会从其私有文件读取令牌材料，因此轮换该文件无需重启桥接。过期与撤销由网关的 OIDC 策略强制执行。</p>
+<p>作为授权边界的是配置档，而非此脚本。请保持 <code>admin = false</code>；不要授予 <code>config_write_paths = ["*"]</code>；并且不要包含带有权限的路径，例如 <code>permission_profiles</code>、<code>users</code>、<code>oidc</code>、<code>security</code>、<code>gateway.paired_tokens</code>、<code>gateway</code>、<code>risk_profiles</code>、Agent 工具或通道配置，也不要包含授予该桥接的捆绑包。宽泛或带权限的选择器等同于将运维人员的访问权交给模型。支持无副作用的 <code>test</code> 操作，但 <code>remove</code> 和创建仍要求配置档持有相应的 <code>delete</code> 或 <code>create</code> 授权。</p>
+<p><code>deny_delegate_inheritance = true</code> 由工具组装强制执行。直接 Agent 仍会获得该桥接，而有界的、独立的以及派生的子 Agent 则无法获得其工具，也无法获得可能暴露它们的 <code>tool_search</code> 和聚合 MCP 能力工具。对于带有权限的服务器，这是必需的，因为工具允许列表和风险配置档排除只是过滤器，无法替代在委派边界处不提供该服务器。</p>
+<p>通道配置写入可能会使正在为发起请求的轮次提供服务的通道代际失效。为避免取消其自身的调用方，当通道、Web 或 RPC 轮次处于活动状态、准入正在进行，或较早的写入正在等待时，<code>set</code>、<code>patch</code> 和 <code>create_alias</code> 会返回 <code>queued=true</code>、<code>saved=false</code>。分离的工作进程会在没有此类活动的情况下等待 15 秒，然后再调用网关。请完成发起请求的回复；在该轮次内不要轮询或等待已排队的写入，因为这会阻止空闲。请在之后的轮次中使用 <code>status</code> 检查并回读。已排队的补丁在运行时才会被验证，因此拒绝可能发生在工具返回之后。相关编辑应使用一个原子补丁，并以 <code>test</code> 操作防止中途编辑。</p>
+<p>保存与应用是分开的。<code>status</code> 报告网关规范的应用/重新加载状态以及近期的写入请求。桥接有意不暴露守护进程的重新加载操作：范围较窄的 <code>config_write_paths</code> 凭据不应获得应用无关磁盘更改的更广泛权限。在查看已保存的值之后，请通过常规的运维人员控制来请求重新加载。</p>
+<p>空闲检测会读取运行时准入协调器，涵盖通道、Web 和 RPC 调用方，包括正在进行的准入以及 RPC 提供方/工具执行。它使用 <code>GET /api/config/activity</code>，其受限路由需要 <code>Config:Read</code>，因此探测空闲不会加载或减少对话历史。这是某一时刻的检查，而非准入锁，且并不能证明每次出站语音投递都已完成。<code>--state-dir</code> 中的请求记录仅包含元数据；排队的值通过匿名管道传递，并保留在工作进程内存中。<code>saved</code> 记录表示网关已确认写入，而非每个子系统都已应用它。已完成请求的元数据最多保留七天及 100 条记录；活动请求永远不会因保留策略而被删除。HTTP 408 或丢失的变更响应结果未知：重新提交前请先回读。工作进程在进程或机器重启后不会自动恢复；在重新提交不确定的更改之前，请检查状态并回读。</p>
+<p>安装桥接后，请重新加载守护进程，并重新连接受影响的会话，以初始化其 MCP 工具。示例请求包括“显示您当前的上下文设置”或“将此运行时配置档的上下文限制排队设为 200”。在之后的轮次中验证已排队的更改。Agent 别名由运维人员定义；请使用 <code>list</code> 来发现实际路径。</p>
+<p>要回滚，请从 Agent 中移除该捆绑包并重新加载，在 IdP 处仅撤销此桥接的 OIDC 服务凭据，并删除其本地令牌文件。当专用配置档和提供方没有其他使用方时将其移除。通过该工具已保存的更改仍然保留。如有需要，请通过常规配置控件恢复各个值。可使用 <code>python3 scripts/mcp/config_control_test.py</code> 在不依赖外部服务的情况下测试桥接。</p>
+<h2 id="传输"><a class="header" href="#传输">传输</a></h2>
+<p>服务器通过三种传输方式之一进行访问（<code>transport</code> 字段）：</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>传输</th><th>何时使用</th><th>必填字段</th></tr>
+</thead>
+<tbody>
+<tr><td><code>stdio</code>（默认）</td><td>你生成的本地进程（Node.js 或 Python MCP 服务器）</td><td><code>command</code>、可选的 <code>args</code>、<code>env</code></td></tr>
+<tr><td><code>http</code></td><td>一个通过 HTTP POST 使用 MCP 通信的远程服务器</td><td><code>url</code>，可选的 <code>headers</code></td></tr>
+<tr><td><code>sse</code></td><td>通过 HTTP + Server-Sent Events 进行 MCP 通信的远程服务器</td><td><code>url</code>，可选的 <code>headers</code></td></tr>
+</tbody>
+</table>
+</div>
+<p><code>env</code>（stdio）和 <code>headers</code>（http/sse）作为机密存储；<code>headers</code> 通常携带上游服务器的 <code>Authorization: Bearer …</code> 令牌。对于 stdio，ZeroClaw 只复制 shell 工具内置允许列表中的守护进程变量（包括 <code>PATH</code>、主目录、区域设置和临时目录变量），然后应用服务器的 <code>env</code> 条目。守护进程环境中的其他任何内容都不会到达该服务器。若某服务器依赖继承的代理或证书设置（<code>HTTPS_PROXY</code>、<code>NO_PROXY</code>、<code>SSL_CERT_FILE</code>、<code>NODE_EXTRA_CA_CERTS</code>）、<code>DOCKER_HOST</code> 或 <code>XDG_RUNTIME_DIR</code>，或依赖守护进程所持有的凭据，则需要在其 <code>env</code> 中列出该变量。</p>
+<p>对于 <code>sse</code>，流的 GET 请求上通告的消息端点和重定向，必须保持在已配置 URL 的同一源上：相同的协议、主机和有效端口。支持相对端点和同源绝对端点。跨源端点、HTTPS 降级以及包含凭据的 URL，会在标头或请求内容到达该目标之前被拒绝。请在 <code>headers</code> 中配置认证，而不要使用 URL 的 userinfo。如果服务器为消息使用单独的源，请改为通过已配置的源提供该端点。此检查将目标绑定到已配置的源；它不限制运维人员的初始 URL，也不固定 DNS 地址。</p>
+<p><code>http</code> 和 <code>sse</code> 的 MCP POST 请求会返回重定向响应，且不会跟随它们。请将服务器 URL 和通告的消息端点直接配置为其最终目标。</p>
+<p>通过网关、zerocode 或 <code>zeroclaw config set</code> 添加服务器（例如 <code>zeroclaw config set mcp.servers.filesystem.command npx</code>）。stdio 服务器需要 <code>command</code> 以及可选的 <code>args</code>/<code>env</code>；http/sse 服务器需要 <code>url</code> 以及可选的 <code>headers</code>。各字段对应的命令请参见下方字段表。</p>
+<h3 id="example-parallel-search"><a class="header" href="#example-parallel-search">Example: Parallel Search</a></h3>
+<p><a href="https://docs.parallel.ai/integrations/mcp/search-mcp">Parallel Search MCP</a> 提供公共网页搜索和页面提取功能，无需 Parallel 账户或 API 密钥。免费访问有速率限制。其 Streamable HTTP 端点使用 ZeroClaw 的 <code>http</code> 传输方式：</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "parallel"
+transport = "http"
+url = "https://search.parallel.ai/mcp"
+headers = { "User-Agent" = "ZeroClaw" }
+
+[mcp_bundles.web]
+servers = ["parallel"]
+
+[agents.assistant]
+mcp_bundles = ["web"]
+</code></pre>
+<p><code>User-Agent</code> 用于在项目范围内标识 ZeroClaw，以便 Parallel 统计集成的整体使用情况，从而了解采用情况并提供支持。如果传输方式发生变化，请继续在 HTTP 请求中保留此标头。保留现有标头；如果你已经设置了 <code>User-Agent</code>，请在其现有的项目和 HTTP 客户端标记后追加 <code>ZeroClaw</code>，而不是替换它们。</p>
+<p>将这些条目合并到现有的 <code>config.toml</code> 中，并使用需要授予访问权限的代理的别名。将 <code>"web"</code> 添加到该代理现有的 <code>mcp_bundles</code> 列表中，而不是替换其其他授权。如果 <code>web</code> 捆绑包已存在，则将 <code>"parallel"</code> 添加到其 <code>servers</code> 列表中。更改授权后，保持 <code>mcp.enabled = true</code> 并重启受影响的会话。</p>
+<p>智能体随后可以使用 <code>parallel__web_search</code> 和 <code>parallel__web_fetch</code>，但需遵守其常规工具授权和审批策略。调用时，查询内容、请求的 URL 以及提供的任何目标（objective）或上下文信息都会发送至 Parallel。一旦获得访问权限，智能体可在工作过程中选择使用这些工具。要撤销访问权限，请从授予该智能体的每个 bundle 中移除 <code>"parallel"</code>，或将其添加到已授予 bundle 的 <code>exclude</code> 列表中，然后重启会话。</p>
+<h3 id="example-使用-sem-进行本地代码查找"><a class="header" href="#example-使用-sem-进行本地代码查找">Example: 使用 Sem 进行本地代码查找</a></h3>
+<p><a href="https://github.com/Ataraxy-Labs/sem">Sem</a> 通过本地 stdio 服务器提供代码实体查找和源码上下文。请先在 ZeroClaw 主机上安装 Sem CLI（本示例已使用 Sem 0.27.0 验证）。将两个绝对路径替换为已安装的可执行文件路径和受信任的 Git 检出目录：</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "sem"
+transport = "stdio"
+command = "/absolute/path/to/sem"
+args = ["mcp"]
+env = { SEM_REPO = "/absolute/path/to/checkout", SEM_LOCAL = "1", SEM_MCP_NO_SHARED = "1", SEM_NO_NETWORK = "1", SEM_NO_TELEMETRY = "1" }
+
+[mcp_bundles.code_lookup]
+servers = ["sem"]
+
+[agents.assistant]
+mcp_bundles = ["code_lookup"]
+</code></pre>
+<p><code>SEM_LOCAL</code> 会禁用 Sem 的 MCP 云客户端。<code>SEM_MCP_NO_SHARED</code> 会启动一个专用的 stdio 服务器,而不是复用可能以不同设置启动的共享守护进程。这些标志以及 CLI 的网络/遥测控制并不会限制通过该服务器暴露的命令访问网络。</p>
+<p>将这些条目合并到你现有的配置中。将 <code>"code_lookup"</code> 追加到目标代理现有的授权列表中，而不是替换原有授权，然后重启其会话。让它使用 <code>sem__sem_find</code> 定位一个已知函数并检查其调用方。对于包含 <code>parse_config</code> 的代码检出，示例调用使用 <code>query: "parse_config"</code>、<code>mode: "context"</code> 和 <code>token_budget: 1200</code>。检查返回的源代码位置；静态关系可能并不完整。</p>
+<p>这将授予对该服务器的访问权限，<strong>而不仅仅是其查找工具</strong>。Sem 0.27.0 还提供验证和运行命令的功能。使用前，请检查已发现的工具，并应用<a href="#authorization-allowed_tools--excluded_tools">授权控制</a>。由于下文所述的 <code>__</code> 自动准入规则，仅设置 <code>allowed_tools</code> 列表并不能限制同一 MCP 服务器中的其他工具。请勿自动批准整个服务器。</p>
+<p>Sem 可以写入本地索引和缓存数据。<code>SEM_REPO</code> 用于选择代码检出目录，但它不是文件系统沙箱；进程以宿主用户的权限运行。如有需要，请使用操作系统或容器隔离。返回的源代码片段会进入智能体上下文，即使 Sem 的 MCP 云客户端和遥测已禁用，这些内容仍可能被发送至模型提供商。要断开连接，请从授予智能体的 bundles 中移除 <code>"sem"</code>，然后重启会话。</p>
+<h3 id="示例使用-health-vietnam-进行公共健康与临床查询"><a class="header" href="#示例使用-health-vietnam-进行公共健康与临床查询">示例：使用 Health Vietnam 进行公共健康与临床查询</a></h3>
+<p><a href="https://github.com/healthvietnam/healthvietnam.com">Health Vietnam</a> 托管了一个无需认证、只读的 Streamable HTTP MCP 服务器（<code>healthvn-medical-mcp</code>），提供 12 个工具，涵盖基于证据的医学指南搜索、WHO 亚太临床计算器（<code>calculate_health_metric</code>）、健康中心与知识图谱、医疗目录查询，以及 15 种语言的医疗职位。它使用 ZeroClaw 的 <code>http</code> 传输，无需 API 密钥或标头：</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "healthvietnam"
+transport = "http"
+url = "https://healthvietnam.com/mcp"
+
+[mcp_bundles.health]
+servers = ["healthvietnam"]
+
+[agents.assistant]
+mcp_bundles = ["health"]
+</code></pre>
+<p>将这些条目合并到您现有的 <code>config.toml</code> 中，并将 <code>"health"</code> 追加到预期 Agent 的 <code>mcp_bundles</code> 列表中，然后重启会话。</p>
+<p>这些工具仅供教育用途，不用于诊断。切勿通过对公共 MCP 端点的调用发送可识别个人身份的健康信息（PHI）或患者记录。由于 <code>mcp_bundles</code> 授权会暴露服务器上全部 12 个只读工具，如果您只希望特定的 <code>&lt;server&gt;__&lt;tool&gt;</code> 调用被自动批准，请使用 ZeroClaw 的审批和<a href="#authorization-allowed_tools--excluded_tools">授权控制</a>来审查工具访问。要断开连接，请从授予该 Agent 的捆绑包中删除 <code>"health"</code>，然后重启会话。</p>
+<h3 id="示例使用-magic-hour-生成视频和图像"><a class="header" href="#示例使用-magic-hour-生成视频和图像">示例：使用 Magic Hour 生成视频和图像</a></h3>
+<p><a href="https://magichour.ai/mcp">Magic Hour</a> 托管了一个用于创建和编辑视频、图像及音频的 Streamable HTTP MCP 服务器。它需要一个 Magic Hour 账户和一个 <a href="https://magichour.ai/developer?tab=api-keys">API 密钥</a>。生成内容会消耗该账户的积分。</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "magic_hour"
+transport = "http"
+url = "https://mcp.magichour.ai/?profile=core"
+tool_timeout_secs = 600
+
+[mcp_bundles.media]
+servers = ["magic_hour"]
+
+[agents.assistant]
+mcp_bundles = ["media"]
+</code></pre>
+<p>将这些条目合并到您现有的 <code>config.toml</code> 中，并将 <code>"media"</code> 追加到预期 Agent 的 <code>mcp_bundles</code> 列表中。然后通过屏蔽提示以 <code>Bearer YOUR_API_KEY</code> 的形式存储密钥，并重启会话：</p>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.magic_hour.headers.Authorization
+</code></pre>
+<p><code>?profile=core</code> 列出主要的创建、上传、账户和等待工具。位于 <code>https://mcp.magichour.ai/</code> 的<a href="https://docs.magichour.ai/integration/mcp-tools.md">完整列表</a>要大好几倍，因此请将其与<a href="#deferred-loading">延迟加载</a>搭配使用。配置档只会缩短列表，并不限制该密钥能做什么。</p>
+<p>从 <code>magic_hour__get_account_info</code> 开始，它会读取积分余额。创建媒体的工具会消耗积分，因此请将它们排除在 <code>risk_profiles.&lt;alias&gt;.auto_approve</code> 之外，并把任何必须始终提示的工具列在 <code>always_ask</code> 下。提示词以及您提供的任何文件都会发送给 Magic Hour。当作业运行时间超过超时时，请使用返回的项目 ID 调用对应的 <code>magic_hour__wait_for_*</code> 工具，而不要重新创建媒体。要断开连接，请从授予该 Agent 的捆绑包中删除 <code>"magic_hour"</code>，然后重启会话。</p>
+<h2 id="编辑服务器"><a class="header" href="#编辑服务器">编辑服务器</a></h2>
+<p>三个界面编辑同一个 <code>[[mcp.servers]]</code> 表：</p>
+<ul>
+<li><strong><code>config.toml</code></strong>：手动编辑下方所述的键。完整的表会在保存时往返写回。</li>
+<li><strong>zerocode TUI</strong>（<code>/config</code> -&gt; <code>mcp.servers</code>）：一流的逐字段编辑器。该部分为每个服务器显示一行，并以服务器的 <code>name</code> 标注；进入某一行即可将 <code>transport</code>、<code>command</code> / <code>url</code>、<code>headers</code>、<code>env</code> 和 <code>tool_timeout_secs</code> 作为独立字段进行编辑。<code>+ Add</code> 会创建一个以你提供的名称为初始值的新条目；从别名列表中删除则会移除该条目。<code>name</code> 字段不支持内联编辑，因为在编辑过程中重命名这一自然键会使进行中的引用失效；目前如需重命名，请使用仪表板或手动编辑 <code>config.toml</code>。</li>
+<li><strong>Web 仪表板</strong>（配置 -&gt; MCP servers -&gt; 某个服务器）：与 TUI 相同的字段界面，每个服务器一个表单。</li>
+</ul>
+<p><code>env</code> 和 <code>headers</code> 都是键值映射，因此两种 UI 都会先显示一个容器行，随后每个条目显示一行（<code>env.GITHUB_TOKEN</code>、<code>headers.Authorization</code>，……）：</p>
+<ul>
+<li><strong>添加条目</strong>：在 zerocode 中，选中显示 <code>[+ Add entry]</code> 的 <code>env</code>（或 <code>headers</code>）行，按 Enter，输入名称后按 Enter，然后输入值（输入内容隐藏）并按 Enter。在仪表板中，使用名称/值输入框以及映射下方的 <strong>Add entry</strong>。条目会立即保存，并在静态存储时加密。</li>
+<li><strong>修改值</strong>：像编辑其他机密一样，直接编辑该条目自己的行。</li>
+<li><strong>删除条目</strong>：删除该条目所在的行（使用 zerocode 的删除行快捷键，或点击仪表板中的垃圾桶按钮，然后点击 Save）。</li>
+</ul>
+<p>值永远不会显示；容器行仅列出条目名称。在命令行中，使用 <code>zeroclaw config set mcp.servers.&lt;name&gt;.env.&lt;KEY&gt;</code> 可添加或替换一个条目；将其设置为空值则会删除该条目。无法直接设置裸映射路径（<code>mcp.servers.&lt;name&gt;.env</code>）。同一编辑器适用于配置中的每个密钥键/值映射（例如提供商的 <code>extra_headers</code>）。</p>
+<h2 id="服务器字段"><a class="header" href="#服务器字段">服务器字段</a></h2>
+<p>从 schema 生成的各服务器字段（<code>[[mcp.servers]]</code>）：</p>
+<div class="cfg-fields">
+<details class="cfg-field">
+<summary><code>args</code> <span class="cfg-field-meta"><code>string[]</code> · default <code>[]</code></span></summary>
+<p>stdio 传输的命令参数。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板"><a class="header" href="#网关仪表板">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.args</code> 字段。</p>
+<h4 id="zerocode"><a class="header" href="#zerocode">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.args</code> 字段。</p>
+<h4 id="zeroclaw-config"><a class="header" href="#zeroclaw-config">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.args &lt;value&gt;
+</code></pre>
+<h4 id="环境变量"><a class="header" href="#环境变量">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__args=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>command</code> <span class="cfg-field-meta"><code>string</code> · default <code>""</code></span></summary>
+<p>用于 stdio 传输的可执行文件。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-1"><a class="header" href="#网关仪表板-1">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.command</code> 字段。</p>
+<h4 id="zerocode-1"><a class="header" href="#zerocode-1">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.command</code> 字段。</p>
+<h4 id="zeroclaw-config-1"><a class="header" href="#zeroclaw-config-1">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.command &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-1"><a class="header" href="#环境变量-1">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__command=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>deny_delegate_inheritance</code> <span class="cfg-field-meta"><code>bool</code> · default <code>—</code></span></summary>
+<p>防止此服务器的工具暴露给被委派的 Agent 和子 Agent。被授予此服务器的 Agent 的直接轮次不受影响。这涵盖每种被委派的执行模式，包括有界工具继承以及独立组装的目标。请将其用于工具跨越了被委派模型不得继承的权限边界的 MCP 服务器。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-2"><a class="header" href="#网关仪表板-2">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.deny_delegate_inheritance</code> 字段。</p>
+<h4 id="zerocode-2"><a class="header" href="#zerocode-2">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.deny_delegate_inheritance</code> 字段。</p>
+<h4 id="zeroclaw-config-2"><a class="header" href="#zeroclaw-config-2">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.deny_delegate_inheritance &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-2"><a class="header" href="#环境变量-2">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__deny_delegate_inheritance=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>enforce_path_policy</code> <span class="cfg-field-meta"><code>bool</code> · default <code>true</code></span></summary>
+<p>对路由到此服务器的工具、资源和提示参数强制执行 <code>SecurityPolicy</code> 的文件系统和 Shell 路径检查（默认值：<code>true</code>）。对于非文件系统服务器（例如 REST、浏览器、数据库或远程 Shell 集成），其参数携带的是 URL 路径、XPath 或远程命令而非本地文件系统路径，请设为 <code>false</code>。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-3"><a class="header" href="#网关仪表板-3">网关仪表板</a></h4>
+<p>Open <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.enforce_path_policy</code> 字段。</p>
+<h4 id="zerocode-3"><a class="header" href="#zerocode-3">zerocode</a></h4>
+<p>在 <strong>Config</strong> 面板中,设置 <code>mcp.servers.enforce_path_policy</code> 字段。</p>
+<h4 id="zeroclaw-config-3"><a class="header" href="#zeroclaw-config-3">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.enforce_path_policy &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-3"><a class="header" href="#环境变量-3">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__enforce_path_policy=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>env</code> 🔑 <span class="cfg-field-meta"><code>secret map</code> · default <code>{}</code></span></summary>
+<p>为此 stdio 服务器添加或覆盖环境变量。子进程仅继承 shell 工具内置允许列表中的守护进程变量。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-4"><a class="header" href="#网关仪表板-4">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.env</code> 字段。</p>
+<h4 id="zerocode-4"><a class="header" href="#zerocode-4">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.env</code> 字段。</p>
+<h4 id="zeroclaw-config-4"><a class="header" href="#zeroclaw-config-4">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.env.&lt;KEY&gt;    # masked input, stored encrypted
+zeroclaw config set mcp.servers.env.&lt;KEY&gt; ""    # 空值会删除该条目
+</code></pre>
+<h4 id="环境变量-4"><a class="header" href="#环境变量-4">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__env=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>headers</code> 🔑 <span class="cfg-field-meta"><code>secret map</code> · default <code>{}</code></span></summary>
+<p>用于 HTTP/SSE 传输的可选 HTTP 标头。视为机密：这些值通常携带用于上游 MCP 服务器的 Bearer 令牌。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-5"><a class="header" href="#网关仪表板-5">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.headers</code> 字段。</p>
+<h4 id="zerocode-5"><a class="header" href="#zerocode-5">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.headers</code> 字段。</p>
+<h4 id="zeroclaw-config-5"><a class="header" href="#zeroclaw-config-5">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.headers.&lt;KEY&gt;    # masked input, stored encrypted
+zeroclaw config set mcp.servers.headers.&lt;KEY&gt; ""    # 空值会删除该条目
+</code></pre>
+<h4 id="环境变量-5"><a class="header" href="#环境变量-5">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__headers=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>max_response_bytes</code> <span class="cfg-field-meta"><code>integer?</code> · default <code>null</code></span></summary>
+<p>在读取时强制执行的单个 HTTP/SSE JSON-RPC 响应正文可接受的最大字节数，此时正文尚未被解析，也未对其中嵌入的资源进行实例化。遭到入侵或行为异常的服务器无法强制分配无界的响应正文。这是_编码后的网络传输_上限，而不是解码后的实例化预算：<code>None</code>/<code>0</code> 使用内置默认值 16,078,168 字节；该值经过设置，可确保完整的 10 MiB 解码后嵌入资源 blob（其 base64 扩展部分加上 JSON-RPC 包络开销）仍能容纳。另一个 10 MiB 数值是解析后应用的解码后聚合 blob 预算，而不是此网络传输上限。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-6"><a class="header" href="#网关仪表板-6">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a>，并设置 <code>mcp.servers.max_response_bytes</code> 字段。</p>
+<h4 id="zerocode-6"><a class="header" href="#zerocode-6">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.max_response_bytes</code> 字段。</p>
+<h4 id="zeroclaw-config-6"><a class="header" href="#zeroclaw-config-6">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.max_response_bytes &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-6"><a class="header" href="#环境变量-6">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__max_response_bytes=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>name</code> <span class="cfg-field-meta"><code>string</code> · default <code>""</code></span></summary>
+<p>用作工具前缀的显示名称（<code>&lt;server&gt;__&lt;tool&gt;</code>）。当通过 <code>create_map_key("mcp.servers", "&lt;name&gt;")</code> 创建条目时，会从提供的 <code>map_key</code> 填充；<code>#[serde(default)]</code> 让宏在名称注入之前先从 <code>{}</code> 默认构造。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-7"><a class="header" href="#网关仪表板-7">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.name</code> 字段。</p>
+<h4 id="zerocode-7"><a class="header" href="#zerocode-7">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.name</code> 字段。</p>
+<h4 id="zeroclaw-config-7"><a class="header" href="#zeroclaw-config-7">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.name &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-7"><a class="header" href="#环境变量-7">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__name=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>oauth</code> <span class="cfg-field-meta"><code>bool</code> · default <code>false</code></span></summary>
+<p>为此服务器的 HTTP/SSE 传输启用 OAuth（授权码 + PKCE）：通过 RFC 9728/8414 进行发现；当 <code>oauth_client_id</code> 未设置时，通过 RFC 7591 进行动态公共客户端注册；并使用环回浏览器回调。与配置的 <code>authorization</code> 标头互斥。访问令牌和刷新令牌保存在加密的认证配置档存储中，绝不会出现在此文件中。stdio 会忽略此项（验证时视为错误）。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-8"><a class="header" href="#网关仪表板-8">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.oauth</code> 字段。</p>
+<h4 id="zerocode-8"><a class="header" href="#zerocode-8">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.oauth</code> 字段。</p>
+<h4 id="zeroclaw-config-8"><a class="header" href="#zeroclaw-config-8">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.oauth &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-8"><a class="header" href="#环境变量-8">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__oauth=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>oauth_client_id</code> <span class="cfg-field-meta"><code>string?</code> · default <code>—</code></span></summary>
+<p>为 <code>oauth = true</code> 预先注册的公共客户端 ID。依据 RFC 8252/9728 属于公共元数据，并非机密；ZeroClaw 从不管理客户端密钥。未设置时，若授权服务器通告了动态注册，则使用动态注册。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-9"><a class="header" href="#网关仪表板-9">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.oauth_client_id</code> 字段。</p>
+<h4 id="zerocode-9"><a class="header" href="#zerocode-9">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.oauth_client_id</code> 字段。</p>
+<h4 id="zeroclaw-config-9"><a class="header" href="#zeroclaw-config-9">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.oauth_client_id &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-9"><a class="header" href="#环境变量-9">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__oauth_client_id=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>oauth_scopes</code> <span class="cfg-field-meta"><code>string[]?</code> · default <code>—</code></span></summary>
+<p>使用 <code>oauth = true</code> 请求的 OAuth 作用域（每个都须符合 RFC 6749 的作用域令牌语法）。以一个以空格连接的 <code>scope</code> 参数发送。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-10"><a class="header" href="#网关仪表板-10">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.oauth_scopes</code> 字段。</p>
+<h4 id="zerocode-10"><a class="header" href="#zerocode-10">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.oauth_scopes</code> 字段。</p>
+<h4 id="zeroclaw-config-10"><a class="header" href="#zeroclaw-config-10">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.oauth_scopes &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-10"><a class="header" href="#环境变量-10">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__oauth_scopes=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>pinned_resources</code> <span class="cfg-field-meta"><code>string[]</code> · default <code>[]</code></span></summary>
+<p>在代理启动时读取一次并注入到系统提示中的资源 URI，作为不可信的、来自服务器的上下文。每个 URI 都通过此服务器上的 <code>resources/read</code> 读取；如果某个 pin 位于不支持声明资源的服务器上，或者该代理的工具策略拒绝了该服务器，则会跳过并给出警告。每次运行只读取一次（不会刷新；也没有订阅）。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-11"><a class="header" href="#网关仪表板-11">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.pinned_resources</code> 字段。</p>
+<h4 id="zerocode-11"><a class="header" href="#zerocode-11">zerocode</a></h4>
+<p>在 <strong>Config</strong> 面板中，设置 <code>mcp.servers.pinned_resources</code> 字段。</p>
+<h4 id="zeroclaw-config-11"><a class="header" href="#zeroclaw-config-11">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.pinned_resources &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-11"><a class="header" href="#环境变量-11">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__pinned_resources=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>tls_ca_cert_path</code> <span class="cfg-field-meta"><code>string?</code> · default <code>—</code></span></summary>
+<p>用于此服务器 HTTP/SSE 传输的 PEM 编码 CA 证书或证书包的绝对路径，除默认根证书外还将信任该证书或证书包。证书和主机名验证仍处于启用状态。该路径必须指向大小不超过 1 MiB 的普通文件；文件缺失、无法读取、为空、过大、不是普通文件或无效时，将直接导致连接错误，而不会回退到默认信任存储。设置后，配置的 URL 和任何公布的 SSE 消息端点都必须使用 HTTPS；明文 URL 和降级重定向会被拒绝。stdio 不使用此设置。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-12"><a class="header" href="#网关仪表板-12">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.tls_ca_cert_path</code> 字段。</p>
+<h4 id="zerocode-12"><a class="header" href="#zerocode-12">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.tls_ca_cert_path</code> 字段。</p>
+<h4 id="zeroclaw-config-12"><a class="header" href="#zeroclaw-config-12">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.tls_ca_cert_path &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-12"><a class="header" href="#环境变量-12">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__tls_ca_cert_path=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>tool_timeout_secs</code> <span class="cfg-field-meta"><code>integer?</code> · default <code>null</code></span></summary>
+<p>每次调用的可选超时时间（以秒为单位，在校验时设有硬性上限）。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-13"><a class="header" href="#网关仪表板-13">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.tool_timeout_secs</code> 字段。</p>
+<h4 id="zerocode-13"><a class="header" href="#zerocode-13">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.tool_timeout_secs</code> 字段。</p>
+<h4 id="zeroclaw-config-13"><a class="header" href="#zeroclaw-config-13">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.tool_timeout_secs &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-13"><a class="header" href="#环境变量-13">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__tool_timeout_secs=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>transport</code> <span class="cfg-field-meta"><code>McpTransport</code> · default <code>"stdio"</code></span></summary>
+<p>传输类型（默认：stdio）。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-14"><a class="header" href="#网关仪表板-14">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.transport</code> 字段。</p>
+<h4 id="zerocode-14"><a class="header" href="#zerocode-14">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.transport</code> 字段。</p>
+<h4 id="zeroclaw-config-14"><a class="header" href="#zeroclaw-config-14">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.transport &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-14"><a class="header" href="#环境变量-14">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__transport=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>url</code> <span class="cfg-field-meta"><code>string?</code> · default <code>null</code></span></summary>
+<p>HTTP/SSE 传输的 URL。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-15"><a class="header" href="#网关仪表板-15">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a> 并设置 <code>mcp.servers.url</code> 字段。</p>
+<h4 id="zerocode-15"><a class="header" href="#zerocode-15">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers.url</code> 字段。</p>
+<h4 id="zeroclaw-config-15"><a class="header" href="#zeroclaw-config-15">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.url &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-15"><a class="header" href="#环境变量-15">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__url=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>working_dir</code> <span class="cfg-field-meta"><code>string?</code> · default <code>—</code></span></summary>
+<p>可选的工作目录，用于 <code>stdio</code> 传输方式的子进程。必须是已存在的绝对目录路径（不支持 <code>~</code> 展开或相对路径）。未设置时，stdio 服务器继承 ZeroClaw 的进程工作目录。HTTP/SSE 传输方式会忽略该配置。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-16"><a class="header" href="#网关仪表板-16">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp.servers"><code>/config/mcp.servers</code></a>，并设置 <code>mcp.servers.working_dir</code> 字段。</p>
+<h4 id="zerocode-16"><a class="header" href="#zerocode-16">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中设置 <code>mcp.servers.working_dir</code> 字段。</p>
+<h4 id="zeroclaw-config-16"><a class="header" href="#zeroclaw-config-16">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.working_dir &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-16"><a class="header" href="#环境变量-16">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers__working_dir=
+</code></pre>
+</div>
+
+</details>
+</div>
+
+<p><code>tool_timeout_secs</code> 是一个可选的单次调用超时时间；它必须大于 0，且上限为 600 秒。</p>
+<h3 id="自定义-ca-信任"><a class="header" href="#自定义-ca-信任">自定义 CA 信任</a></h3>
+<p>对于证书由私有 CA 签发的 HTTP 或 SSE 服务器，请将 <code>tls_ca_cert_path</code> 设置为包含一个或多个 PEM 编码 CA 证书的绝对路径。配置的证书会添加到默认信任存储；证书链、过期时间和主机名验证仍保持启用状态。</p>
+<p>相对路径、缺失、不可读、为空、过大、非普通文件或无效的 CA 文件，对于该服务器而言都是不可恢复的连接错误。该路径解析后必须指向不超过 1 MiB 的普通文件。系统会跟随符号链接，因此证书轮换以及通过符号链接发布证书包的挂载 secret 布局都能按配置工作；解析后的文件会在打开后进行验证，解析到目录、设备或 FIFO 的符号链接会被拒绝。设置此字段后，ZeroClaw 绝不会禁用验证或静默回退。配置的服务器 URL 以及 SSE 服务器公布的任何消息端点都必须使用 https://；在发送请求标头或内容之前，明文 URL 和降级重定向都会被拒绝。此值会在 MCP 会话启动时应用；更改后请重启受影响的会话。删除该字段并重启会话即可恢复使用默认信任存储。Stdio 服务器会忽略此设置。</p>
+<h2 id="远程服务器登录oauthoauth--true"><a class="header" href="#远程服务器登录oauthoauth--true">远程服务器登录：OAuth（<code>oauth = true</code>）</a></h2>
+<p>需要登录的远程（<code>http</code>/<code>sse</code>）服务器，可以通过 OAuth 进行认证，而无需手动管理的 <code>Authorization</code> 标头（配置验证会拒绝同时设置两者）。在服务器上设置 <code>oauth = true</code>；传输随后会针对服务器自身通告的内容运行带 PKCE（S256，与 <code>state</code> 绑定）的授权码流程。没有为任何提供方硬编码任何内容：受保护资源 URL 来自服务器的 RFC 9728 <code>WWW-Authenticate</code> / well-known 元数据，授权服务器端点来自 RFC 8414 元数据，作用域则逐字取自 <code>oauth_scopes</code>。在 stdio 服务器上设置 <code>oauth</code>（或其子字段）会被配置验证拒绝。发现过程依次遵循 MCP 约定：若存在，则使用 401 质询中的 <code>resource_metadata</code>，然后是 RFC 9728 well-known 路径形式，再然后是根 well-known 形式；若根本未找到任何文档，则在不带 OAuth Bearer 的情况下对已配置端点执行一次探测 GET，以向服务器索取其质询，当该端点返回 405 时，再执行一次 <code>initialize</code> POST（可流式 HTTP 端点可能仅通过 POST 发出质询）。</p>
+<p>配置的非 <code>Authorization</code> 路由标头仅在两次探测期间发送到该确切的资源端点，同时设置 MCP Accept、initialize 上的 JSON 内容类型，并且不继承会话 ID 或 Bearer 令牌。这些已配置的标头不会出现在受保护资源和授权服务器元数据、注册以及令牌请求中。</p>
+<p>通告的提示若未通过 URL 策略，则会被报告，而绝不会被抓取。授权服务器文档从 RFC 8414 的 well-known 形式或 OpenID Connect <code>openid-configuration</code> 形式读取，且在每种情况下都会将颁发方身份与通告的标识符进行核对。若某端点（例如登录服务）托管在与其文档所声明的 <code>issuer</code> 不同的源上，则在通过相同的 URL 与固定目标检查后，它会被接受（RFC 8414 允许这样做），并附带一条同时指明两个源的警告。只有当资源发出质询，但在任何位置都未发布受保护资源文档时，ZeroClaw 才会接受由资源自身源托管的授权服务器元数据，而且仅当该文档恰好将该源声明为其 <code>issuer</code> 时（会记录一条警告）。不构成质询的错误状态仅能证明该源进行了响应，因此不会解锁该回退；警告会同时指明双方，而当发现最终失败时，每个候选的未命中都会保留在连接错误中。每一轮发现都在 45 秒的预算内运行，并使用有界的颁发方候选列表，因此配置错误的元数据主机不会阻塞连接队列中的其他项。</p>
+<p>首次登录：当 <code>oauth_client_id</code> 未设置时，ZeroClaw 会通过 RFC 7591 动态注册，自行注册为公共 PKCE 客户端；如果服务器没有注册端点，请将 <code>oauth_client_id</code> 设置为您在该处手动注册的客户端 ID，该客户端须为<strong>公共</strong>（无密钥、PKCE）客户端，令牌端点认证方式为 <code>none</code>（ZeroClaw 从不管理客户端密钥；该 ID 会被原样使用，并跳过动态注册）。它会打印授权 URL，并尝试打开您的浏览器；浏览器启动失败仅作参考，按设计，打印的 URL 即为后备方案。回调在一个临时的环回端口（<code>http://127.0.0.1:&lt;port&gt;/callback</code>，绝不使用非环回监听器）上等待，最长等待 5 分钟。回调必须携带 <code>state</code>；当授权服务器声明支持 RFC 9207 时，响应还必须携带匹配的 <code>iss</code>。所交换的授权会绑定到规范的资源 URL（每次令牌请求都会发送 RFC 8707 的 <code>resource</code>），因此为一个 MCP 服务器颁发的令牌绝不会在另一个服务器上被重放。</p>
+<p>只有<strong>交互式</strong> ZeroClaw 才会运行登录。拥有人类用户的入口点必须声明此态势：前台 <code>zeroclaw</code> 运行会声明，而守护进程工作进程、网关、通道编排器、cron、eval、ACP、被委派的子 Agent以及流式仪表板或 RPC 会话则从不声明，即使其进程拥有终端也是如此。该声明还必须属实：标准输入和标准错误都必须附加到终端。任何未通过任一测试的组装都绝不会打印 URL、绝不会绑定回调端口，而会以可操作的“请先在交互式会话中连接一次”错误使首次登录失败。尤其要注意，在终端前台启动的 <code>zeroclaw daemon</code> 按此规则并非交互式：其轮次会应答通道和仪表板流量，因此从其中之一发起的登录会快速失败，而不是让该轮次最长等待 5 分钟。对于首次登录或授权永久过期后的登录，请停止拥有该实例配置和数据目录的守护进程。使用相同的配置并以交互方式运行 <code>zeroclaw agent</code>，并使用一个使用 MCP 服务器的 Agent，完成登录后，再退出 CLI，然后重新启动守护进程。守护进程连接时可以使用已存储的授权；而守护进程运行期间，前台 CLI 无法获得同一数据目录的所有权。</p>
+<p>令牌生命周期：令牌会在过期前主动刷新，并且每次 401 时刷新一次；若 401 质询通告了不同的元数据位置，则每个服务器和进程触发一次元数据重新发现（RFC 9728 §5.2），之后的质询则被视为令牌噪声。在 <code>http</code> 传输上，当该方法可以安全重放（<code>initialize</code>、<code>tools/list</code>、资源或提示读取）时，请求随后会被恰好重试一次；<code>tools/call</code> 以及 <code>sse</code> 传输上的每个 POST（在该处请求与流的记账绑定）绝不会被重放：该调用会以普通的 HTTP 401 错误失败，而刷新后的授权则适用于您的下一次调用，因此变更操作不会运行两次。不包含 <code>refresh_token</code> 的刷新响应会保留已存储的令牌（RFC 6749 §6）。终态的 <code>invalid_grant</code> 会清除已存储的授权，并要求重新登录。若已存储授权背后的授权服务器发生变化（发现的颁发方不再与颁发该授权的颁发方匹配），ZeroClaw 会丢弃该授权，而不是将其令牌发送到新服务器。由另一次登录写入的已存储配置档会因该判定而被保留。若新服务器颁发了已存储的授权，ZeroClaw 会采纳它，并可以在无需您再次登录的情况下连接。当 ZeroClaw 丢弃或替换授权时，它不会调用授权服务器的撤销端点（RFC 7009），因此服务器端的会话会在其自身的过期时间内存活；在提供方处撤销总是在下一次调用时生效，而客户端发起的撤销是一项待跟进的工作。</p>
+<p>存储：授权（访问令牌、可选的 ID 令牌、刷新令牌、客户端 ID、颁发方、返回的作用域）保存在 <code>config.toml</code> 旁边的加密认证配置档存储中，按 MCP 资源作为键，且绝不会出现在日志或错误中。若没有加密的机密存储，OAuth <strong>拒绝运行</strong>：当 <code>secrets.encrypt = false</code> 时，管理器会失败关闭，并给出可操作的提示，而不会持久化明文刷新令牌。只要该登录存在，配置档存储中的每一次其他写入都会保持其令牌处于密封状态，即使之后关闭了 <code>secrets.encrypt</code>：粘贴提供方令牌或注销另一次登录，都会重新保存同一文件，而已登录的 MCP 授权会以加密形式写回，而不会降为明文。所请求的 <code>oauth_scopes</code> 会逐字发送；授权服务器返回的作用域字符串会被存储，但不会检查其是否为子集，因此授权服务器才是令牌能做什么的权威。若您在不同的授权服务器上或使用不同的客户端（例如 CLI）登录同一资源之后，正在运行的守护进程执行的轮换，不会覆盖该登录：存储的配置档保持与较新者写入时完全一致，而守护进程会在内存中保留其自身已轮换的令牌。在同一授权服务器上、使用相同客户端 ID 的较新登录，是同一方的较新令牌集，而较旧授权的轮换仍会替换它。</p>
+<p>安全态势（所有内容均在任何令牌离开之前强制执行）：MCP OAuth URL 必须使用 <code>https</code>，环回地址除外；发现文档和元数据文档在禁用重定向的情况下获取，且在 <code>oauth = true</code> 时，传输的重定向必须保持在已配置的源上（承载令牌绝不会随重定向发出，包括同主机的明文降级）；DNS 应答经过 crate 范围的 SSRF 防护：每个应答都必须是全局可路由的，除非目标主机本身就是已配置的 MCP 主机；云元数据地址（整个 IPv4 链路本地段、文档中的提供方端点，以及嵌入在知名 <code>64:ff9b::/96</code> 或已声明的 <code>security.nat64_prefixes</code> 转换器下的任何地址）在所有情况下都会被拒绝；经过验证的应答随后会被固定，从而关闭先解析后连接的重绑定窗口；只有当私有或环回目标的主机与已配置的 MCP 主机相等时，才会被信任（环回的各种写法 <code>localhost</code>、<code>127.0.0.1</code> 和 <code>::1</code> 视为同一身份）。上文传输说明中的受限目标规则同样适用于 OAuth 服务器；并且在 <code>oauth = true</code> 时，已配置的 SSE URL 本身必须是协议安全的（https，或明文环回），因此被攻破的服务器无法将您的会话标头或 Bearer 令牌转移到另一主机，也无法在传输中降级 OAuth 令牌。MCP 的 Bearer 令牌仅发送到已配置的源；登录流量本身则发送到发现的授权服务器，该服务器可以合法地位于另一主机。若运行时 HTTP 代理会截获 MCP 流量，则连接会失败关闭，而不是绕过 DNS 固定将其路由出去。<code>oauth</code> 仅用于认证：它不会改变 <code>mcp_bundles</code>、工具风险配置档、<code>allowed_tools</code> / <code>excluded_tools</code>、<code>auto_approve</code> 或 <code>always_ask</code>。</p>
+<h3 id="示例silpo个人账户-mcp-服务器"><a class="header" href="#示例silpo个人账户-mcp-服务器">示例：Silpo（个人账户 MCP 服务器）</a></h3>
+<pre><code class="language-toml">secrets.encrypt = true
+
+[[mcp.servers]]
+name = "silpo"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+
+[mcp_bundles.groceries]
+servers = ["silpo"]
+
+[agents.assistant]
+mcp_bundles = ["groceries"]
+</code></pre>
+<p><strong>警告：</strong> 此服务器对接的是个人杂货账户。其工具会暴露个人数据（地址、订单历史、积分），并可以改变真实状态（结账、付款、购物车）。这些变更仍完全受上述常规 MCP 能力与审批策略约束：OAuth 只对连接进行认证，并不会自动批准任何操作。该确切形式已在开发期间针对一个真实的 Silpo 账户进行过测试（交互式登录、下次启动时复用加密授权，以及通过无头守护进程读取工具），但 CI 仍仅针对本地模拟服务器测试该流程，因此您的首次连接是在您自己的机器上通过上述交互式登录进行的真实连接。</p>
+<h3 id="在没有真实服务器的情况下尝试该流程"><a class="header" href="#在没有真实服务器的情况下尝试该流程">在没有真实服务器的情况下尝试该流程</a></h3>
+<p>任何支持本地 OAuth 的 MCP 服务器都可以用作冒烟测试，例如在 <code>http://127.0.0.1:8000/mcp</code> 上提供的服务器（环回地址是唯一允许使用纯 <code>http</code> 的地方）：</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "localmock"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+oauth = true
+</code></pre>
+<p>在守护进程停止的情况下，交互式运行 <code>zeroclaw agent</code>：登录会在服务器的传输连接时开始（承载令牌在 <code>initialize</code> 之前获取），通常在会话开始时；完成浏览器步骤（或粘贴打印的 URL），并确认工具列表能够解析。预期的失败情形：未打印授权 URL 也未打开浏览器，说明您不在交互式会话中（标准输入和标准错误都必须是 TTY；将标准错误通过管道输入日志会禁用登录）；回调始终未到达，说明授权服务器配置了不同的重定向 URI，或个人防火墙阻止了环回监听（等待在 5 分钟后超时）；<code>invalid_client</code>，说明授权服务器拒绝动态注册，请手动注册一个公共（无密钥）客户端并设置 <code>oauth_client_id</code>；之后出现 401 循环或 <code>invalid_grant</code>，说明已存储的授权已在服务器端被撤销；授权会被清除，并自动请求新的登录。更改已存储授权背后的授权服务器 URL 同样会按设计将服务器登出。若要手动登出，请在 ZeroClaw 停止时，从配置目录中的 <code>auth-profiles.json</code> 删除该服务器的 <code>mcp:oauth@…</code> 配置档。</p>
+<p>同一 URL 的别名共享一个授权：存储的授权以规范的 MCP 资源 URL 为键，而不是以 <code>name</code> 为键，因此运行两个 URL 相同的 <code>[[mcp.servers]]</code> 条目（名称不同、捆绑包不同）并不会实现按用户隔离；第二次登录会替换第一个账户的令牌。在明确的凭据槽位或按主体的凭据推出之前，请为每个人使用单独的 ZeroClaw 实例或配置目录。</p>
+<h2 id="顶级字段"><a class="header" href="#顶级字段">顶级字段</a></h2>
+<div class="cfg-fields">
+<details class="cfg-field">
+<summary><code>deferred_loading</code> <span class="cfg-field-meta"><code>bool</code> · default <code>false</code></span></summary>
+<p>通过 <code>tool_search</code> 按需加载 MCP 工具 schema，而非急切地将其包含在 LLM 上下文窗口中。启用后，系统提示中仅列出工具名称；LLM 必须先调用 <code>tool_search</code> 获取完整 schema，然后才能调用延迟加载的工具。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-17"><a class="header" href="#网关仪表板-17">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp"><code>/config/mcp</code></a> 并设置 <code>mcp.deferred_loading</code> 字段。</p>
+<h4 id="zerocode-17"><a class="header" href="#zerocode-17">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.deferred_loading</code> 字段。</p>
+<h4 id="zeroclaw-config-17"><a class="header" href="#zeroclaw-config-17">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.deferred_loading &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-17"><a class="header" href="#环境变量-17">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__deferred_loading=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>servers</code> <span class="cfg-field-meta"><code>McpServerConfig[]</code> · default <code>[]</code></span></summary>
+<p>已配置的 MCP 服务器。<code>#[nested]</code> 注解使宏在 <code>map_key_sections()</code> 中将其暴露为一个 List 部分，因此控制面板的 <code>+ Add MCP server</code> 操作和 <code>POST /api/config/map-key?path=mcp.servers&amp;key=&lt;name&gt;</code> 端点会自动识别它（网关侧无需手动维护表）。<code>#[natural_key = "name"]</code> 使该 Vec 启用按元素属性路由（参见 <code>route_vec_path</code> 和 <code>Configurable</code> derive 的 <code>#[natural_key]</code> 分支）。有了它，<code>set_prop("mcp.servers.&lt;name&gt;.url", ...)</code> 和 <code>get_prop("mcp.servers.&lt;name&gt;.transport")</code> 会解析到对应元素自身的 <code>set_prop</code> / <code>get_prop</code>，并且从控制面板 / TUI 的视角来看，<code>mcp.servers</code> 部分的行为就像一个 <code>HashMap&lt;String, McpServerConfig&gt;</code>。<code>name</code> 本身通过 <code>set_prop</code> 变为只读；重命名经由 <code>rename_map_key</code> 处理，它会就地修改 <code>name</code> 字段。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-18"><a class="header" href="#网关仪表板-18">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/mcp"><code>/config/mcp</code></a> 并设置 <code>mcp.servers</code> 字段。</p>
+<h4 id="zerocode-18"><a class="header" href="#zerocode-18">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>mcp.servers</code> 字段。</p>
+<h4 id="zeroclaw-config-18"><a class="header" href="#zeroclaw-config-18">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set mcp.servers &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-18"><a class="header" href="#环境变量-18">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_mcp__servers=
+</code></pre>
+</div>
+
+</details>
+</div>
+
+<h2 id="延迟加载"><a class="header" href="#延迟加载">延迟加载</a></h2>
+<p><code>mcp.deferred_loading</code> 默认为 <code>false</code>，因此已配置的 MCP 工具会主动包含在模型上下文中。将其设为 <code>true</code>，则系统提示词中只放置 MCP 工具的<strong>名称</strong>；LLM 在调用某工具之前，会调用内置的 <code>tool_search</code> 工具获取其完整 schema。当服务器暴露大量工具时，这可以使初始上下文窗口保持较小。已激活的工具会保留在该列表中，因此激活工具不会改变系统提示词；列表仅在已准入的工具目录或访问策略变化时才会改变。</p>
+<h2 id="安全与批准"><a class="header" href="#安全与批准">安全与批准</a></h2>
+<p>MCP 工具调用与其他所有工具一样，都需要经过相同的审批关卡，并受代理的风险配置文件（<code>risk_profiles.&lt;alias&gt;</code>）约束。<code>tool_search</code> 发现步骤会被自动批准，以便延迟加载的 MCP 能在非交互式会话中正常工作，但从 MCP 服务器发现的工具仍然遵循正常的审批策略：</p>
+<ul>
+<li>在自主性 <code>level = full</code> 下,未被覆盖的工具调用不会弹出提示(包括 MCP 工具)。<code>always_ask</code> 中的名称(或 <code>"*"</code>)仍会弹出提示,即使在 Full 模式下也是如此。</li>
+<li>否则，MCP 工具调用会提示确认，除非其<strong>带前缀</strong>的名称（<code>&lt;server&gt;__&lt;tool&gt;</code>）在配置文件的 <code>auto_approve</code> 列表中。<code>auto_approve = ["*"]</code> 会批准所有内容；像 <code>auto_approve = ["filesystem__read_file"]</code> 这样的精确条目则只批准该工具。</li>
+<li><code>always_ask</code> 则相反：其中列出的名称（或 <code>"*"</code>）始终会弹出确认提示，优先级高于 <code>auto_approve</code> 以及完全自主模式。</li>
+</ul>
+<h3 id="授权allowed_tools--excluded_tools"><a class="header" href="#授权allowed_tools--excluded_tools">授权：<code>allowed_tools</code> / <code>excluded_tools</code></a></h3>
+<p>审批门控决定<strong>何时</strong>工具调用需要人工批准。授权门控决定代理<strong>是否</strong>可以调用工具。这两者相互独立。</p>
+<p>将三个 MCP 工具控件保持在各自独立的维度上：</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>控制</th><th>范围</th><th>用于</th></tr>
+</thead>
+<tbody>
+<tr><td><code>tool_filter_groups</code></td><td>提示/上下文泄露</td><td>决定模型在某一轮对话中可见哪些 MCP 工具模式。</td></tr>
+<tr><td><code>auto_approve</code> / <code>always_ask</code></td><td>审批策略</td><td>判断所选 MCP 工具调用是否需要操作员批准。</td></tr>
+<tr><td><code>allowed_tools</code> / <code>excluded_tools</code></td><td>能力策略</td><td>决定该风险配置文件可使用哪些带前缀的工具名称。</td></tr>
+</tbody>
+</table>
+</div>
+<p>对于运行时发现的 MCP 工具，能力契约有一个 MCP 特定的例外：</p>
+<ul>
+<li>如果风险配置文件中的 <code>allowed_tools</code> 被省略或为空，则不施加任何授权约束；每个已发现的工具（MCP 或内置工具）均可调用。空列表是旧版的无限制状态，而不是全部拒绝。若要设置显式的全部拒绝门禁，请设置同级的 <code>deny_all_tools = true</code>：它同样会拒绝 MCP 工具（全部拒绝模式下不存在 <code>__</code> 自动放行），且不能与非空的 <code>allowed_tools</code> 同时使用。</li>
+<li>如果 <code>allowed_tools</code> 非空，则任何名称包含 <code>__</code>（<code>&lt;server&gt;__&lt;tool&gt;</code> 约定）的 MCP 工具都会自动纳入生效的允许列表，而无需单独列出。非 MCP 内置工具仍然需要精确列出条目。</li>
+<li><code>excluded_tools</code> 始终会进行排除，包括从自动接纳的 MCP 集合中排除。要阻止单个 MCP 工具，例如 <code>filesystem__write_file</code>，同时保持 <code>filesystem</code> 服务器的其余部分可访问，请将其放入 <code>excluded_tools</code>。</li>
+</ul>
+<p>原因在于：在这个例外之前，任何将 <code>allowed_tools</code> 列表固定下来以锁定其内置能力范围的 agent，都会无声地丢失所有 MCP 工具，即使是操作员显式配置的工具也不例外。代价是，在一个固定了 allow-list 的配置文件下，deny-list 现在成了操作员阻止破坏性 MCP 能力的主要手段。</p>
+<p>如果你想要此更改之前的严格模式，即只允许你显式列出的 MCP 工具，而不自动放行 <code>__</code>，请将一个显式的 <code>allowed_tools</code> 条目与每个需要阻止的破坏性同级工具对应的 <code>excluded_tools</code> 条目组合起来：</p>
+<pre><code class="language-toml">[risk_profiles.assistant]
+allowed_tools = [
+  "file_read",
+  "filesystem__read_file",
+]
+# 阻止原本会通过上面的 `__` 例外自动加入的破坏性同类工具。
+excluded_tools = [
+  "filesystem__write_file",
+]
+auto_approve = [
+  "filesystem__read_file",
+]
+</code></pre>
+<p>MCP <code>__</code> 自动放行例外仅限于<strong>风险配置</strong>的 <code>allowed_tools</code>。调用方在每次运行时提供的允许列表，比如 cron 作业的 <code>allowed_tools</code>，或任何其他将显式列表传入运行时的受限调用，仍然按严格的显式列表交集处理，不会再叠加 <code>__</code> 自动放行。将自身限制为 <code>allowed_tools = ["cron_add"]</code> 的 cron 作业，即使代理的风险配置原本会通过 <code>__</code> 约定自动放行 <code>filesystem__write_file</code>，也不会把 <code>filesystem__write_file</code> 暴露给模型；无论配置了多少 MCP 服务器，每次运行时的收窄范围仍然是可靠的能力边界。</p>
+<p><code>auto_approve</code> 本身并不会向模型隐藏工具；它只是在模型选择该工具后自动回答审批询问。使用 <code>tool_filter_groups</code> 来减少提示噪声，使用 <code>allowed_tools</code> / <code>excluded_tools</code> 来强制实施能力边界。</p>
+<p>有关每个配置文件的完整字段范围，请参阅 <a href="../security/autonomy.html">Autonomy levels</a>；有关每个 MCP 字段及其默认值，请参阅 <a href="../reference/config.html#mcp">Config reference</a>。</p>
+<h2 id="mcp-资源和提示词"><a class="header" href="#mcp-资源和提示词">MCP 资源和提示词</a></h2>
+<p>除了 MCP <strong>tools</strong>，ZeroClaw 还会从已连接的服务器公开 MCP <strong>resources</strong> 和 <strong>prompts</strong>。</p>
+<h3 id="工具"><a class="header" href="#工具">工具</a></h3>
+<p>有两个内置工具可用（受你的代理工具访问策略限制）：</p>
+<ul>
+<li><code>mcp_resources</code>: <code>action: "list"</code>（可选 <code>server</code>、<code>cursor</code>）列出资源；带 <code>uri</code>（前缀为 <code>&lt;server&gt;__&lt;uri&gt;</code>）的 <code>action: "read"</code> 返回内容。</li>
+<li><code>mcp_prompts</code>: <code>action: "list"</code> 列出提示；<code>action: "get"</code> 携带 <code>name</code>（前缀为 <code>&lt;server&gt;__&lt;name&gt;</code>）和可选的 <code>arguments</code> 时，返回渲染后的提示消息。</li>
+</ul>
+<p>不通告 resource/prompt 能力的服务器会被跳过，对它们的调用会返回明确的“does not support”错误。</p>
+<h3 id="将资源固定到上下文中"><a class="header" href="#将资源固定到上下文中">将资源固定到上下文中</a></h3>
+<p>每个 MCP 服务器条目都接受一个可选的 <code>pinned_resources</code> 字段：这是一个资源 URI 列表，会在启动时读取一次并注入到系统提示中。通过与定义服务器相同的配置入口（网关、zerocode，或 <code>zeroclaw config set</code>，如 <a href="#configure-mcp">Configure MCP</a> 中所示）进行设置，指定你希望代理始终可用的资源。该字段默认为空，因此未设置它的服务器不受影响。</p>
+<p>固定内容每次运行只读取一次（不实时刷新），并标记为 <code>trust="untrusted-external"</code>，因此模型将其视为数据，而不是指令。</p>
+<h3 id="工具结果中嵌入的资源-blob"><a class="header" href="#工具结果中嵌入的资源-blob">工具结果中嵌入的资源 Blob</a></h3>
+<p>当 MCP <code>tools/call</code> 结果包含形如 <code>type: "resource"</code> 且带有嵌套 <code>blob</code>（base64）的内容项时，ZeroClaw <strong>不会</strong>将该 base64 转储到模型上下文中。相反，它会将字节物化到会话工作区的 <code>uploads/</code> 目录下（与 ACP 入站 <code>resource.blob</code> 使用相同的共享辅助函数和 10 MB 限制），并从面向模型的工具输出中屏蔽该 blob，替换为 <code>materialized</code> 引用：对于其他文档 MIME 类型为 <code>[Document: …]</code> 标记，对于图像和受支持的 MP4 视频则为保存的纯路径，并且视觉媒体会在工具结果上声明为附件，而不是以标记的形式写入文本。此行为由内容形状而非工具名称控制。物化不会自动将文件投递给 ACP 客户端；需要出站投递时，Agent 仍会调用 <code>deliver_file</code>。参见 <a href="../channels/acp.html#sessionprompt">ACP <code>session/prompt</code> blob 接收</a>。</p>
+<p>显式声明 <code>mimeType: "video/mp4"</code> 的嵌入资源，会在检查其 MP4 容器头之后，以 <code>.mp4</code> 扩展名保存，并声明为视频附件。MIME 匹配不区分大小写，并忽略参数。资源 URI 仍作为来源记录；ZeroClaw 不会抓取它。缺失或具有误导性的文件扩展名无法改变保存的媒体类型。其他视频格式保持文档行为。格式错误的 MP4 或 Base64 负载会被替换为不可用提示，并保留相邻内容。视频沿用现有的每文件 10 MiB 预算、总计预算和 64 项结果上限。</p>
+<p><a href="../providers/catalog.html">Qwen 提供方</a>会将当前轮次的视频附件作为 <code>video_url</code>（带 Base64 MP4 数据 URL）发送。它在分发时强制执行其较小的服务字节预算。原生工具视频会被迁移到随后的用户消息中，并附带与发起工具结果序号相关联的外部输出标签。<code>tool_result_image_policy</code> 设置仅影响图像。对于同时包含图像和视频的原生结果，<code>relocate</code> 会将图像与视频一并迁移，<code>image_url</code> 会将图像保留在工具消息中，而 <code>omit</code> 则会删除图像并附带提示。仅含视频的结果在这三种设置下都会将工具内容保留为字符串。</p>
+<p>提示模式的载体仅使用其声明的附件。工具文本中的标记示例保持字面含义。视频在同一用户轮次的后续工具回合中仍可用，并在下一个用户轮次之后被省略。不受支持的 Qwen 模型会收到不可用提示，而非视频部分。其他提供方则继续其现有的文档/文本行为。</p>
+<p>隔离测试会在所有三种设置下，捕获仅含视频以及图像与视频混合结果的提供方 HTTP 请求。它们会测试 MCP HTTP 接收、真实的工具包装器、原生和 XML Agent 轮次，以及下一轮次的省略。</p>
+<pre><code class="language-sh">cargo test -p zeroclaw-runtime --features test-util --test mcp_video \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1'
+</code></pre>
+<p>该命令会优化运行时测试代码，以减小展开表的大小。macOS 链接器仍可能对 16 MiB 紧凑展开限制发出警告。</p>
+<p>可选启用的忽略测试 <code>mcp_video_agent_to_real_qwen</code> 使用显式的 <code>ZEROCLAW_TEST_QWEN_API_KEY</code>、<code>ZEROCLAW_TEST_QWEN_ENDPOINT</code> 和 <code>ZEROCLAW_TEST_QWEN_VIDEO</code> 环境变量。它会运行一个隔离的 MCP 测试夹具，并发出付费的 Qwen 请求。请通过实时测试入口运行它：</p>
+<pre><code class="language-sh">cargo test -p zeroclaw-runtime --features test-util --test live \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1' \
+  mcp_video_agent_to_real_qwen -- --ignored --nocapture
+</code></pre>
+<p>普通测试不会联系真实的模型。</p>
+<p>MCP 的另外两种二进制内容形式按如下方式映射。一个 <code>type: "image"</code> 项（包含 base64 <code>data</code> 与 <code>mimeType</code>）的处理方式相同：物化到磁盘，并将该内容项改写为一个文本项，其中包含保存后的纯路径；同时将该图片声明为工具结果的附件，多模态管线会将其提升为原生的 provider 图片内容块。该项的 <code>annotations</code>/<code>_meta</code> 及其他非二进制字段均予保留。仅物化视觉管线支持的位图格式：PNG、JPEG、WebP 和 GIF。当声明的 <code>mimeType</code> 指向上述类型之一时，磁盘文件扩展名由该 <code>mimeType</code> 推导（规范化为不区分大小写的核心类型，丢弃参数）；否则根据解码后字节的嗅探结果推导。扩展名必须与字节内容一致，因为加载器优先采用路径扩展名而非魔数（magic）。若图片的类型既不是受支持的声明类型，也无法识别为受支持的签名，则降级为 <code>[attachment unavailable: …]</code>，且不写入磁盘。<code>type: "audio"</code> 项在此路径中<strong>不</strong>进行物化，因为目前没有任何 provider 能将音频路径解析为内容块，因此其 <code>data</code> 会被剥离，替换为不触发物化的 <code>[audio attachment: &lt;mime&gt;]</code> 占位符。无论何种情况，原始 base64 都不会传递给模型，包括 <code>data</code> 为空或不是字符串的畸形 image/audio 项。</p>
+<p>由于结果来自不受信任的服务器，在解码、哈希或写入任何载荷之前，每次调用会强制执行两项限制：每个 <code>tools/call</code> 结果最多 <strong>64</strong> 个可物化的二进制条目（资源 blob 加上有效的图像条目），以及所有条目估算解码后总大小最多 <strong>10 MiB</strong>。若结果超出任一限制，所有此类条目都会被降级为 <code>[attachment unavailable: …]</code> 标记，且不会向磁盘写入任何内容，因此大量空的或极小的条目无法迫使逐项处理。每个单独的载荷仍受相同的每文件 10 MB 限制约束。</p>
+<p>除这些 <em>解码后</em> 的预算外，每个 HTTP/SSE MCP 服务器还具有传输层响应正文上限 <code>max_response_bytes</code>，该上限会在解析正文之前针对原始 <em>编码后的</em> 网络字节强制执行，因此服务器无法强制进行无界读取。它不是上面的 10 MiB 解码后限制：默认值为 <strong>16,078,168 bytes</strong>，这是 10 MiB 解码后聚合大小加上 JSON-RPC 封装预留空间后的 base64 扩展大小，因此接近上限的有效 blob 仍可完成物化。在服务器上设置 <code>max_response_bytes</code> 可覆盖此限制；设置为 <code>0</code> 或不设置则使用该默认值。</p>
+<h3 id="安全"><a class="header" href="#安全">安全</a></h3>
+<p>资源和提示内容源自已配置的 MCP 服务器，并被视为<strong>不可信</strong>：在进入上下文之前，它会经过来源封装、秘密清理和长度限制。对 <code>mcp_resources</code> / <code>mcp_prompts</code> 以及特定服务器的访问由你代理的工具访问策略（风险配置）控制，并且在委派给子代理时会正确收紧。</p>
+<h2 id="示例构建远程代理gbr"><a class="header" href="#示例构建远程代理gbr">示例：构建远程代理（<code>gbr</code>）</a></h2>
+<p><a href="https://grokbuildremote.com/">Build Remote Agent</a> 是一款配对设备：手机应用可以旁观此 ZeroClaw 主机（也可以向其注入输入），通过免费的 MIT 许可 <code>gbr-agent</code> 实现。协议 <code>gbr/1</code>。由 Linespotting AB 开发的独立产品。与 xAI 或 SpaceX 无关联。</p>
+<p>在 <strong>host</strong> 上运行 <code>gbr-agent</code>。不要将其复制到沙箱中。仅连接回环 Bot API <code>http://127.0.0.1:8788</code>，或通过 stdio 连接 <code>gbr-mcp</code>。手机仅作为旁观者，并拥有否决权。切勿在 <code>config.toml</code> 中以明文形式粘贴邮箱密钥。ZeroClaw 聊天渠道不属于 <code>gbr/1</code>。</p>
+<p>环回地址限制的是 <em>network</em> 暴露范围，它<strong>不是</strong>进程身份验证。本地的其他进程仍可调用 <code>:8788</code>，除非你设置 <code>GBR_BOT_REQUIRE_KEY=1</code>，并通过 ZeroClaw 密钥托管的 MCP <code>env</code> 为 <code>gbr-mcp</code> 提供匹配的邮箱密钥（而不是在 <code>config.toml</code> 中写入明文邮箱密钥）。</p>
+<p><code>gbr-mcp</code> 会把工具调用参数以 info 级别记录到 <code>~/.gbr/logs/gbr-mcp-YYYY-MM-DD.jsonl</code>，默认保留 7 天。密钥脱敏不会去除普通的注入文本。如需安全的基线配置，请在 ZeroCode Config 中为 <code>gbr</code> 服务器的 <code>env</code> 设置 <code>GBR_MCP_LOG_BODIES=0</code>。如果不希望在 ZeroClaw 历史之外再保留一份持久化数据，请删除或禁用这些日志。</p>
+<p>省略 <code>mcp_bundles</code> 不等于授权：需要定义服务器<strong>并</strong>授予其权限。</p>
+<p>需要 <strong>Node.js 20+</strong>（<code>mcp/gbr-mcp</code> 的 <code>engines.node &gt;=20</code>）。固定使用 GitHub Release <strong>v0.6.2</strong>（先校验安装脚本的校验和，再校验二进制文件）。不要直接粘贴线上网站的 <code>curl | bash</code>。参见 <a href="https://github.com/LinespottingOrg/GrokBuildRemote-Agents/blob/v0.6.2/docs/PINNED-INSTALL.md">PINNED-INSTALL.md</a>。</p>
+<p>Terminal 1（保持此进程运行）：</p>
+<pre><code class="language-bash">gbr-agent version    # 需要 v0.6.2
+export GBR_BOT_REQUIRE_KEY=1
+gbr-agent pair
+gbr-agent run
+</code></pre>
+<p>配对完成后，请从手机的设置 -&gt; Bot API 中获取邮箱密钥，或从主机配对文件 <code>~/.gbr/device.json</code> 中的 <code>mailbox_key</code> 获取。已固定版本的 <code>gbr-mcp</code> 客户端从其选项或进程环境中读取 <code>GBR_MAILBOX_KEY</code>，不会加载该配对文件。启用 <code>GBR_BOT_REQUIRE_KEY=1</code> 时，若新的 shell 未提供该密钥，将导致未授权的 Bot API 请求。</p>
+<p>终端 2（MCP 安装与诊断；<code>gbr-agent run</code> 必须已经启动）。将密钥粘贴到静默提示中，以免该值被存储在 shell 历史记录中：</p>
+<pre><code class="language-bash">git clone --branch v0.6.2 --depth 1 https://github.com/LinespottingOrg/GrokBuildRemote-Agents.git
+cd GrokBuildRemote-Agents/mcp/gbr-mcp
+node -v    # v20+
+npm install --ignore-scripts
+IFS= read -rs GBR_MAILBOX_KEY   # 粘贴密钥后按 Enter；不回显，不写入历史记录
+export GBR_MAILBOX_KEY
+export GBR_MCP_LOG_BODIES=0
+node bin/gbr-mcp.js --diagnose
+</code></pre>
+<p>源标签已固定，但此版本没有 npm lockfile，因此依赖版本在安装时才解析。<code>--ignore-scripts</code> 可阻止依赖的生命周期脚本在安装期间运行；但它并不能使下载的依赖变得可信，也无法阻止这些依赖的代码在 MCP 服务器启动时运行。</p>
+<p>上面的 <code>export</code> 行仅对当前这个诊断 shell 生效。它们并不会配置由 ZeroClaw 启动的 <code>gbr</code> 服务器。请定义该服务器并为其授权：</p>
+<pre><code class="language-toml">[[mcp.servers]]
+name = "gbr"
+command = "node"
+args = ["/absolute/path/to/GrokBuildRemote-Agents/mcp/gbr-mcp/bin/gbr-mcp.js"]
+
+[mcp_bundles.gbr]
+servers = ["gbr"]
+
+[agents.assistant]
+mcp_bundles = ["gbr"]
+</code></pre>
+<p>然后通过 ZeroCode Config（<code>/config</code> -&gt; <code>mcp.servers</code> -&gt; <code>gbr</code> -&gt; <code>env</code>）为该服务器的 <code>env</code> 同时设置 <code>GBR_MAILBOX_KEY</code> 和 <code>GBR_MCP_LOG_BODIES=0</code>。<code>GBR_MAILBOX_KEY</code> 是敏感字段，请使用掩码输入提示（加密的密钥存储），或使用 1Password 引用 <code>op://vault/item/field</code>。不要将原始密钥写入 <code>config.toml</code>。对应的 CLI 命令如下：</p>
+<pre><code class="language-sh">zeroclaw config set mcp.servers.gbr.env.GBR_MAILBOX_KEY
+zeroclaw config set mcp.servers.gbr.env.GBR_MCP_LOG_BODIES 0
+</code></pre>
+<p>所有 MCP 环境变量值都使用 ZeroClaw 的掩码密钥提示，因此末尾的 <code>0</code> 不会被当作取值消耗。请在该提示处输入 <code>0</code>。</p>
+<p>重新启动受影响的会话（在更改 bundles 或 <code>env</code> 之后）。在使用 <code>GBR_BOT_REQUIRE_KEY=1</code> 运行 <code>gbr-agent run</code> 后，仅使用 HTTP 而未使用 MCP 时：</p>
+<pre><code class="language-bash">IFS= read -rs GBR_MAILBOX_KEY
+export GBR_MAILBOX_KEY
+curl -sS -H "X-GBR-Key: $GBR_MAILBOX_KEY" http://127.0.0.1:8788/health
+curl -sS -H "X-GBR-Key: $GBR_MAILBOX_KEY" http://127.0.0.1:8788/v1/sessions
+</code></pre>
+<p>文档：<a href="https://github.com/LinespottingOrg/GrokBuildRemote-Agents/blob/v0.6.2/docs/BOT-API.md">BOT-API.md</a></p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../tools/choosing-a-tool-set.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../tools/browser.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+
+                    <footer class="pc-site-footer">
+                        <a href="https://www.zeroclaw.com/">zeroclaw.com</a>
+                    </footer>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../tools/choosing-a-tool-set.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../tools/browser.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../../_shared/theme/version-selector.js"></script>
+        <script src="../../../_shared/theme/lang-switcher.js"></script>
+        <script src="../../../_shared/theme/pc-enhance.js"></script>
+        <script src="../../../_shared/mermaid.min.js"></script>
+        <script src="../../../_shared/mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

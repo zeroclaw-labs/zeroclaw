@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["challenge_for","new_state"],"struct":["Pkce"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_FILE_DIFF_BYTES","MAX_FILE_DIFF_LINES"],"fn":["current_capture","is_diff_text"],"static":["LOCAL_FILE_DIFFS_ALLOWED","LOCAL_FILE_DIFF_CAPTURE"],"struct":["LocalFileDiff","LocalFileDiffCapture"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GeminiFileState","GeminiFilesAuth"],"fn":["build_file_resource_url","build_upload_url","delete_file","get_file","infer_mime_type_from_path","list_files","upload_file_bytes","upload_file_path","wait_for_file_active"],"struct":["GeminiFileList","GeminiFilesHttpClient","GeminiUploadedFile"]};

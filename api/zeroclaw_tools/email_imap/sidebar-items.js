@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["imap_connect","imap_root_store","is_tls_close_notify","tls_ca_certs"],"struct":["TlsStreamTolerant"],"type":["ImapSession"]};

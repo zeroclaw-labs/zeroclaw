@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GoalAccountingState","GoalBlockerKind","GoalPauseReason","GoalTransitionResult","TaskContinuationConversationScope"],"struct":["GoalBlocker","GoalPauseState","GoalTaskRecord","TaskContinuationContext","TaskGoal"],"trait":["GoalTaskRegistry"]};

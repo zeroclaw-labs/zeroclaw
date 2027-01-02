@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SafeguardFallbackKindLabel"],"fn":["done_frame_context_limits","resolve_done_context_limits"],"struct":["ContextDisplay","ProviderUsageEntry","SafeguardFallbackDisplay","UsageFold"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GoalConfigError","GoalDefaultBudget"],"struct":["GoalBudgetLimits","GoalConfig","GoalVerifierConfig"]};

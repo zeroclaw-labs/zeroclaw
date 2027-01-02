@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AskResolution","WsChannelEvent"],"fn":["new_pending_approvals","new_pending_asks","resolve_ask_response"],"struct":["PendingApproval","PendingAsk","WsApprovalChannel"],"type":["PendingApprovals","PendingAsks"]};

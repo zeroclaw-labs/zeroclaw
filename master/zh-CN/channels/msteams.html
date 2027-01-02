@@ -1,0 +1,737 @@
+<!DOCTYPE HTML>
+<html lang="zh-CN" class="default-dark sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Microsoft Teams - ZeroClaw Docs</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Azure Bot Service / Bot Framework 集成。Teams 通过向你所托管的 HTTPS 端点发送 POST 请求来投递活动；ZeroClaw 在渠道内运行该监听器，并通过 Bot Connector API 进行回复。功能标志：channel-msteams。">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../../_shared/favicon.svg">
+        <link rel="shortcut icon" href="../../../_shared/favicon.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../../../_shared/css/chrome.css">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets (pc-themes.css generated; ordered first) -->
+        <link rel="stylesheet" href="../../../_shared/theme/pc-themes.css">
+        <link rel="stylesheet" href="../../../_shared/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "default-dark";
+            const default_dark_theme = "default-dark";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-f9694a3a.js"></script>
+        <script>
+            // Persist sidebar fold state across navigations. mdBook's toc.js
+            // expands only the active page's ancestor chain on every load,
+            // collapsing every other section the reader opened. Wrap the
+            // scrollbox element's connectedCallback so saved state is applied
+            // synchronously at the end of its own render — same paint, no
+            // flicker — and record state whenever a fold is toggled.
+            (function () {
+                var KEY = 'pc-sidebar-folds';
+                var proto = window.MDBookSidebarScrollbox
+                    && window.MDBookSidebarScrollbox.prototype;
+                var ce = window.customElements
+                    && window.customElements.get('mdbook-sidebar-scrollbox');
+                proto = (ce && ce.prototype) || proto;
+                if (!proto || proto.__pcFolds) { return; }
+                proto.__pcFolds = true;
+
+                function read() {
+                    try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+                    catch (e) { return {}; }
+                }
+                function write(s) {
+                    try { localStorage.setItem(KEY, JSON.stringify(s)); }
+                    catch (e) { /* storage unavailable */ }
+                }
+                function foldables(box) {
+                    return Array.prototype.filter.call(
+                        box.querySelectorAll('li.chapter-item'),
+                        function (li) {
+                            return li.querySelector(':scope > .chapter-link-wrapper > a.chapter-fold-toggle');
+                        }
+                    );
+                }
+                function keyFor(li) {
+                    var wrap = li.querySelector(':scope > .chapter-link-wrapper');
+                    if (!wrap) { return null; }
+                    var link = wrap.querySelector(':scope > a[href]');
+                    if (link) { return 'h:' + link.getAttribute('href'); }
+                    var strong = wrap.querySelector(':scope > span strong, :scope > a strong');
+                    return strong ? 'n:' + strong.textContent.trim() : null;
+                }
+                function applyState(box) {
+                    var state = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k == null || !(k in state)) { return; }
+                        // Never collapse the section holding the active page.
+                        if (!state[k] && li.querySelector('a.active')) { return; }
+                        li.classList.toggle('expanded', !!state[k]);
+                    });
+                }
+                function recordState(box) {
+                    var s = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k != null) { s[k] = li.classList.contains('expanded'); }
+                    });
+                    write(s);
+                }
+
+                var origConnected = proto.connectedCallback;
+                proto.connectedCallback = function () {
+                    if (origConnected) { origConnected.call(this); }
+                    var box = this;
+                    applyState(box);
+                    box.addEventListener('click', function (e) {
+                        if (!e.target.closest('a.chapter-fold-toggle, .chapter-link-wrapper')) {
+                            return;
+                        }
+                        requestAnimationFrame(function () { recordState(box); });
+                    });
+                };
+            })();
+        </script>
+<!-- seo:start -->
+        <link rel="canonical" href="https://docs.zeroclaw.com/master/zh-CN/channels/msteams.html">
+        <meta property="og:type" content="article">
+        <meta property="og:site_name" content="ZeroClaw Docs">
+        <meta property="og:title" content="Microsoft Teams - ZeroClaw Docs">
+        <meta property="og:description" content="Azure Bot Service / Bot Framework 集成。Teams 通过向你所托管的 HTTPS 端点发送 POST 请求来投递活动；ZeroClaw 在渠道内运行该监听器，并通过 Bot Connector API 进行回复。功能标志：channel-msteams。">
+        <meta property="og:url" content="https://docs.zeroclaw.com/master/zh-CN/channels/msteams.html">
+        <meta name="twitter:card" content="summary">
+        <meta name="twitter:title" content="Microsoft Teams - ZeroClaw Docs">
+        <meta name="twitter:description" content="Azure Bot Service / Bot Framework 集成。Teams 通过向你所托管的 HTTPS 端点发送 POST 请求来投递活动；ZeroClaw 在渠道内运行该监听器，并通过 Bot Connector API 进行回复。功能标志：channel-msteams。">
+        <!-- seo:end -->
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('default-dark')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed.
+             The user's saved preference (mdbook-sidebar) wins at every width so
+             navigating between pages never collapses an open sidebar. Only when
+             no preference is stored do we pick a width-based default, and only a
+             genuinely narrow (phone) viewport defaults to hidden. -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+            if (sidebar !== 'visible' && sidebar !== 'hidden') {
+                sidebar = document.body.clientWidth >= 768 ? 'visible' : 'hidden';
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                sidebar_toggle.checked = false;
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <!-- PC_THEME_LIST_START: generated from themes.json by `cargo xtask mdbook themes`; do not edit between markers -->
+                            <li role="none" class="pc-theme-group">Dark</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0c0e12;--s1:#38bdf8;--s2:#7dd3fc;--s3:#9aa0aa"></span><span class="pc-theme-name">Operator Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-ayu-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e14;--s1:#39bae6;--s2:#d2a6ff;--s3:#ffb454"></span><span class="pc-theme-name">Ayu Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-mocha"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e2e;--s1:#89b4fa;--s2:#cba6f7;--s3:#f9e2af"></span><span class="pc-theme-name">Catppuccin Mocha</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-cobalt2"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#193549;--s1:#ffc600;--s2:#ff9d00;--s3:#80ffbb"></span><span class="pc-theme-name">Cobalt2</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-code-red"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#160a0a;--s1:#ff3b3b;--s2:#ff8a5c;--s3:#ffb454"></span><span class="pc-theme-name">Code Red</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e24;--s1:#22d3ee;--s2:#a78bfa;--s3:#f59e0b"></span><span class="pc-theme-name">Default Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-icy-blue"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#080e18;--s1:#64c8ff;--s2:#b48cff;--s3:#ffdc50"></span><span class="pc-theme-name">Icy Blue</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-dracula"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282a36;--s1:#bd93f9;--s2:#ff79c6;--s3:#50fa7b"></span><span class="pc-theme-name">Dracula</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2d353b;--s1:#a7c080;--s2:#83c092;--s3:#dbbc7f"></span><span class="pc-theme-name">Everforest Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#100f0f;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282828;--s1:#83a598;--s2:#d3869b;--s3:#fabd2f"></span><span class="pc-theme-name">Gruvbox Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hacker-green"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e0a;--s1:#00ff41;--s2:#00cc33;--s3:#008f11"></span><span class="pc-theme-name">Hacker Green</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hazard"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#16140a;--s1:#ffd60a;--s2:#ffb454;--s3:#ff8a5c"></span><span class="pc-theme-name">Hazard</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#ffffff;--s2:#ff00ff;--s3:#ffff00"></span><span class="pc-theme-name">High Contrast Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-dragon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#181616;--s1:#8ba4b0;--s2:#a292a3;--s3:#c4b28a"></span><span class="pc-theme-name">Kanagawa Dragon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-wave"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1f1f28;--s1:#7e9cd8;--s2:#957fb8;--s3:#e6c384"></span><span class="pc-theme-name">Kanagawa Wave</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#212121;--s1:#89ddff;--s2:#c792ea;--s3:#ffcb6b"></span><span class="pc-theme-name">Material Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-monokai"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#272822;--s1:#f92672;--s2:#a6e22e;--s3:#e6db74"></span><span class="pc-theme-name">Monokai</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-night-owl"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#011627;--s1:#82aaff;--s2:#c792ea;--s3:#addb67"></span><span class="pc-theme-name">Night Owl</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2e3440;--s1:#88c0d0;--s2:#81a1c1;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oled-black"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#22d3ee;--s2:#8b5cf6;--s3:#10b981"></span><span class="pc-theme-name">OLED Black</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oxocarbon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#161616;--s1:#3ddbd9;--s2:#78a9ff;--s3:#42be65"></span><span class="pc-theme-name">Oxocarbon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282c34;--s1:#61afef;--s2:#c678dd;--s3:#e5c07b"></span><span class="pc-theme-name">One Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#191724;--s1:#ebbcba;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-moon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#232136;--s1:#ea9a97;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine Moon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#002b36;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1a1b26;--s1:#7aa2f7;--s2:#bb9af7;--s3:#e0af68"></span><span class="pc-theme-name">Tokyo Night</span></button></li>
+                            <li role="none" class="pc-theme-group">Light</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#0284c7;--s2:#0ea5e9;--s3:#475569"></span><span class="pc-theme-name">Operator Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-latte"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eff1f5;--s1:#1e66f5;--s2:#8839ef;--s3:#df8e1d"></span><span class="pc-theme-name">Catppuccin Latte</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f4f4f5;--s1:#22d3ee;--s2:#8b5cf6;--s3:#f59e0b"></span><span class="pc-theme-name">Default Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#8da101;--s2:#35a77c;--s3:#dfa000"></span><span class="pc-theme-name">Everforest Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fffcf0;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fbf1c7;--s1:#076678;--s2:#8f3f71;--s3:#b57614"></span><span class="pc-theme-name">Gruvbox Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-white"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#000000;--s2:#600080;--s3:#806000"></span><span class="pc-theme-name">High Contrast White</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-lotus"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f2ecbc;--s1:#4d699b;--s2:#b35b79;--s3:#836f4a"></span><span class="pc-theme-name">Kanagawa Lotus</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#6182b8;--s2:#7c4dff;--s3:#f76d47"></span><span class="pc-theme-name">Material Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eceff4;--s1:#5e81ac;--s2:#88c0d0;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#4078f2;--s2:#a626a4;--s3:#c18401"></span><span class="pc-theme-name">One Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-dawn"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#faf4ed;--s1:#d7827e;--s2:#907aa9;--s3:#ea9d34"></span><span class="pc-theme-name">Rosé Pine Dawn</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night-day"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#e1e2e7;--s1:#2e7de9;--s2:#9854f1;--s3:#8c6c3e"></span><span class="pc-theme-name">Tokyo Night Day</span></button></li>
+                            <!-- PC_THEME_LIST_END -->
+                        </ul>
+                    </div>
+
+                    <h1 class="menu-title">ZeroClaw Docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="https://github.com/zeroclaw-labs/zeroclaw" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://discord.gg/tQ88WUkPyJ" title="Join our Discord" aria-label="Join our Discord" rel="external noopener" target="_blank">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <aside id="pc-page-toc" class="pc-page-toc" aria-label="On this page"></aside>
+                    <main>
+                        <h1 id="microsoft-teams"><a class="header" href="#microsoft-teams">Microsoft Teams</a></h1>
+<p>Azure Bot Service / Bot Framework 集成。Teams 通过向你所托管的 HTTPS 端点发送 POST 请求来投递活动；ZeroClaw 在渠道内运行该监听器，并通过 Bot Connector API 进行回复。功能标志：<code>channel-msteams</code>。</p>
+<p>需要一个 Azure Bot 资源（免费的 F0 层级即可）以及一个单租户 Entra 应用注册。消息收发不需要任何 Microsoft Graph 权限。</p>
+<blockquote>
+<p><strong>构建说明。<strong>Teams 渠道需主动选择启用。它</strong>不</strong>在 <code>default</code> 功能集中，也不在预构建发布二进制文件以及 <code>minimal</code>、<code>default-features</code> 和 <code>dist</code> 容器标签所使用的精简 <code>dist</code> 选择中，因此这些产物无法运行它。它<strong>属于</strong> <code>channels-full</code> 捆绑包，因此已发布的 <code>all-features</code> 容器标签和安装程序的 <code>all</code> 预设都包含它。对于其他任何产物，请从源码构建：若要使用默认功能集加上本渠道，请运行 <code>cargo build --release --features channel-msteams</code>；若要包含所有渠道，请运行 <code>cargo build --release --features channels-full</code>。请注意，上面的 <code>dist</code> 是容器标签和发布选择的名称，而不是 Cargo 功能，因此不能将其传给 <code>--features</code>。</p>
+</blockquote>
+<h2 id="谁可以与代理通信"><a class="header" href="#谁可以与代理通信">谁可以与代理通信</a></h2>
+<p>入站发送方会根据为绑定代理解析出的<strong>对等集合</strong>进行限制，该集合来自代理所属的 <code>peer_groups</code> 配置。匹配时会去除开头的 <code>@</code>，并对通道的原生发送方标识符执行不区分大小写的比对。<strong>空</strong>集合会拒绝所有人；包含 <code>"*"</code> 的集合会接受所有人；否则仅接受列出的外部对等方（以及对等代理）。这与网关配对（<code>gateway.require_pairing</code>）不同，后者验证的是 HTTP/WebSocket 客户端，而非聊天通道的发送方。</p>
+<p>msteams 的对等组将 <code>channel</code> 设为 <code>msteams</code>，并在 <code>external_peers</code> 中列出允许的发送方（对于 msteams，即 Entra（Azure AD）对象 ID，或 Teams 频道范围的 <code>29:</code> ID；<code>["*"]</code> 表示接受任何人），还可以选择为跨智能体分派命名对等方的 <code>agents</code>、一个 <code>ignore</code> 黑名单，以及 <code>output_modality</code>（<code>mirror</code>、<code>voice</code> 或 <code>text</code>）。字段参考见 <a href="peer-groups.html">对等组</a>。</p>
+<p>在何处设置：</p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板"><a class="header" href="#网关仪表板">网关仪表板</a></h4>
+<p>在 Web 仪表板中打开 <a href="http://127.0.0.1:42617/config/peer_groups"><code>/config/peer_groups</code></a>。</p>
+<h4 id="zerocode"><a class="header" href="#zerocode">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中的 <strong>Peer groups</strong> 下。</p>
+</div>
+
+<p>白名单条目匹配的是发送方的 <strong>Entra（Azure AD）对象 ID</strong>（在各个聊天中保持稳定，可在 <strong>Microsoft Entra ID → Users → （用户）→ Object ID</strong> 下查看），或每条消息中携带的原始 Teams <code>29:…</code> 用户 ID（Teams 按机器人和用户分别签发）。匹配不区分大小写。发送方会同时根据这两个 ID 进行判断，因此只要其中任一项的 <code>ignore</code> 条目匹配，即使通配符或显式授权与另一项匹配，也会阻止该发送方。</p>
+<p>管理员权限（设置了 <code>admin_for_agent_scope = true</code> 的对等组）只按一个 ID 进行检查：即发送方的 Entra 对象 ID，若 Teams 未发送对象 ID，则使用 <code>29:…</code> ID（普通的租户用户总会有对象 ID）。请以 <strong>Entra 对象 ID</strong> 列出管理员；<code>29:…</code> 条目只会允许发送方进入对话，并不会使该发送方成为管理员。</p>
+<h2 id="快速开始"><a class="header" href="#快速开始">快速开始</a></h2>
+<ol>
+<li>创建 Azure Bot 及应用注册，并记下 <strong>App ID</strong>、<strong>client secret</strong> 和 <strong>Tenant ID</strong>（参见<a href="#setup">设置</a>）。</li>
+<li>打开 zerocode 的<a href="../zerocode/config.html">配置窗格</a>，填写 Teams 渠道：<code>enabled</code>、<code>app_id</code>、<code>app_password</code>、<code>tenant_id</code> 和 <code>port</code>。每个字段在那里都有其自己的说明和校验，密钥会按机密处理，而不是被键入到文件中。</li>
+<li>在同一窗格中，添加用于规定谁可以与机器人对话的对等组，并将渠道绑定到某个智能体。空白白名单会<strong>拒绝所有人</strong>，因此该步骤是必需的，而非可选。</li>
+<li>将一个公共 HTTPS 域名（反向代理、隧道等）指向监听器端口，并在 Azure 中将 <code>https://&lt;domain&gt;/api/messages</code> 注册为机器人的 <strong>messaging endpoint</strong>。使用 Docker Compose 时，将宿主机端口 <code>3978</code> 发布到容器的 <code>port</code>。</li>
+<li>重启守护进程，使监听器绑定到其端口（<code>docker compose restart zeroclaw</code> 或等效命令），并确认 <code>zeroclaw status</code> 显示 Microsoft Teams 已配置。</li>
+<li>向机器人发送私信，或在团队频道中 @ 提及它。</li>
+</ol>
+<h2 id="这些设置被持久化到何处"><a class="header" href="#这些设置被持久化到何处">这些设置被持久化到何处</a></h2>
+<p>下面的代码块是配置窗格所写入的内容，展示出来是为了让你看到某个控件的结果。手动编辑它们是无头主机和脚本化部署的备选方式；应用这些修改需要重启守护进程，且此后密钥会存在于写入该文件的任何位置。</p>
+<p>需要三个部分。空白的对等组白名单会<strong>拒绝所有人</strong>，因此仅有渠道是不够的。</p>
+<pre><code class="language-toml"># 1) Channel credentials and listener
+[channels.msteams.default]
+enabled = true
+app_id = "&lt;Azure Bot app (client) ID&gt;"
+app_password = "&lt;client secret&gt;"      # secret — use your secrets backend
+tenant_id = "&lt;Entra tenant ID&gt;"
+port = 3978                           # inbound Bot Framework listener
+# path = "/api/messages"              # webhook route (default)
+
+# Optional behaviour
+# allow_dms = true                    # false = ignore personal (1:1) chats
+# mention_only = true                 # group/channel must @-mention the bot
+# interrupt_on_new_message = false
+
+# 2) Who may talk to the bot (Entra object ID preferred)
+[peer_groups.msteams-ops]
+channel = "msteams.default"           # or "msteams" for every alias
+agents = ["default"]                  # your agent alias
+external_peers = [
+  "00000000-0000-0000-0000-xxxxxxxxxxxx",
+  # "*"                               # temporary: allow anyone (debug only)
+]
+
+# 3) Bind the channel to an agent (alongside any other channels)
+[agents.default]
+channels = ["msteams.default"]
+</code></pre>
+<p>用户的 Object ID 可在 <strong>Microsoft Entra ID → Users → （用户）→ Object ID</strong> 下找到。渠道同样接受 <code>29:…</code> 用户 ID，但 Teams 是按机器人签发该值的，因此如果机器人在新的应用 ID 下重新注册，该值就将不再匹配。</p>
+<p>手动编辑过的文件需要重新加载或重启，守护进程才会读取新的块。</p>
+<h3 id="docker-compose"><a class="header" href="#docker-compose">Docker Compose</a></h3>
+<p>随附的 <code>docker-compose.yml</code> 需要为 Teams 做两处修改：其镜像不包含 <code>channel-msteams</code>，并且它只发布了网关端口：</p>
+<pre><code class="language-yaml">services:
+  zeroclaw:
+    # 替换 `image:` 行，此处构建的二进制文件会把该功能加入默认功能集。
+    # 将该行替换为已发布的 `all-features` 标签同样可行；此路径用于保持其余功能集精简。
+    build:
+      context: .
+      args:
+        ZEROCLAW_CARGO_FLAGS: &gt;-
+          --no-default-features
+          --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-msteams,channel-telegram,channel-webhook,gateway,observability-prometheus,schema-export,whatsapp-web
+    ports:
+      # 网关仪表板，保持不变。
+      - "${HOST_PORT:-127.0.0.1:42617}:${ZEROCLAW_GATEWAY_PORT:-42617}"
+      # 活动监听器，与渠道块中的 `port` 相匹配。请将其保持在回环地址上，并在你自己的反向代理中终止 TLS：Azure 要求 HTTPS 消息端点，而此监听器使用的是明文 HTTP。
+      - "127.0.0.1:3978:3978"
+</code></pre>
+<p>两个端口各自服务于不同的用途：网关响应仪表板和 API 流量，而此端口接收 Bot Framework 活动。</p>
+<h2 id="配置"><a class="header" href="#配置">配置</a></h2>
+<p><code>app_password</code> 是一项机密：</p>
+<blockquote>
+<p><strong><code>channels.msteams.&lt;alias&gt;.app_password</code> 是机密信息。</strong> 它以加密形式存储，绝不会以明文出现在 <code>config.toml</code> 中。请通过以下方式之一进行设置，这些方式会在写入时加密：</p>
+</blockquote>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-1"><a class="header" href="#网关仪表板-1">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并在其中设置 <code>channels.msteams.&lt;alias&gt;.app_password</code> 字段。</p>
+<h4 id="zerocode-1"><a class="header" href="#zerocode-1">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.app_password</code> 字段（输入内容会被遮蔽）。</p>
+<h4 id="zeroclaw-config"><a class="header" href="#zeroclaw-config">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.app_password    # 提示输入掩码内容，以加密形式存储
+</code></pre>
+</div>
+
+<h3 id="字段参考"><a class="header" href="#字段参考">字段参考</a></h3>
+<div class="cfg-fields">
+<details class="cfg-field">
+<summary><code>allow_dms</code> <span class="cfg-field-meta"><code>bool</code> · default <code>true</code></span></summary>
+<p>机器人是否在个人（1:1）聊天中回复。设为 <code>false</code> 时，入站的个人聊天活动会被丢弃。默认值：<code>true</code>。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-2"><a class="header" href="#网关仪表板-2">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.allow_dms</code> 字段。</p>
+<h4 id="zerocode-2"><a class="header" href="#zerocode-2">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.allow_dms</code> 字段。</p>
+<h4 id="zeroclaw-config-1"><a class="header" href="#zeroclaw-config-1">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.allow_dms &lt;value&gt;
+</code></pre>
+<h4 id="环境变量"><a class="header" href="#环境变量">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__allow_dms=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>app_id</code> <span class="cfg-field-meta"><code>string</code> · default <code>""</code></span></summary>
+<p>来自 Entra 应用注册的 Azure Bot 应用（客户端）ID。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-3"><a class="header" href="#网关仪表板-3">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.app_id</code> 字段。</p>
+<h4 id="zerocode-3"><a class="header" href="#zerocode-3">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.app_id</code> 字段。</p>
+<h4 id="zeroclaw-config-2"><a class="header" href="#zeroclaw-config-2">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.app_id &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-1"><a class="header" href="#环境变量-1">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__app_id=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>app_password</code> 🔑 <span class="cfg-field-meta"><code>secret</code> · default <code>""</code></span></summary>
+<p>Entra 应用注册所用的 Azure Bot 客户端密钥。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-4"><a class="header" href="#网关仪表板-4">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.app_password</code> 字段。</p>
+<h4 id="zerocode-4"><a class="header" href="#zerocode-4">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.app_password</code> 字段。</p>
+<h4 id="zeroclaw-config-3"><a class="header" href="#zeroclaw-config-3">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.app_password    # 掩码输入，加密存储
+</code></pre>
+<h4 id="环境变量-2"><a class="header" href="#环境变量-2">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__app_password=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>excluded_tools</code> <span class="cfg-field-meta"><code>string[]</code> · default <code>[]</code></span></summary>
+<p>从此通道的工具规范中排除的工具。设置后，通过此通道响应时不会向模型公开这些工具。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-5"><a class="header" href="#网关仪表板-5">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.excluded_tools</code> 字段。</p>
+<h4 id="zerocode-5"><a class="header" href="#zerocode-5">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.excluded_tools</code> 字段。</p>
+<h4 id="zeroclaw-config-4"><a class="header" href="#zeroclaw-config-4">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.excluded_tools &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-3"><a class="header" href="#环境变量-3">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__excluded_tools=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>interrupt_on_new_message</code> <span class="cfg-field-meta"><code>bool</code> · default <code>false</code></span></summary>
+<p>设为 true 时，同一对话中同一发送方较新的 Teams 消息会取消正在进行中的请求，并基于保留的历史开始一次新的回复。按别名解析：只有通过启用了该设置的别名到达的消息才会被中断。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-6"><a class="header" href="#网关仪表板-6">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.interrupt_on_new_message</code> 字段。</p>
+<h4 id="zerocode-6"><a class="header" href="#zerocode-6">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.interrupt_on_new_message</code> 字段。</p>
+<h4 id="zeroclaw-config-5"><a class="header" href="#zeroclaw-config-5">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.interrupt_on_new_message &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-4"><a class="header" href="#环境变量-4">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__interrupt_on_new_message=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>mention_only</code> <span class="cfg-field-meta"><code>bool?</code> · default <code>null</code></span></summary>
+<p>设为 true（未设置时的默认值）时，仅回应在团队频道和群聊中 @ 提及机器人的消息。个人聊天始终绕过此过滤器（私信按定义就是发给机器人的），而改由 <code>allow_dms</code> 进行门控。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-7"><a class="header" href="#网关仪表板-7">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.mention_only</code> 字段。</p>
+<h4 id="zerocode-7"><a class="header" href="#zerocode-7">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.mention_only</code> 字段。</p>
+<h4 id="zeroclaw-config-6"><a class="header" href="#zeroclaw-config-6">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.mention_only &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-5"><a class="header" href="#环境变量-5">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__mention_only=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>path</code> <span class="cfg-field-meta"><code>string</code> · default <code>"/api/messages"</code></span></summary>
+<p>入站活动路由的 URL 路径。默认值：<code>/api/messages</code>。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-8"><a class="header" href="#网关仪表板-8">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.path</code> 字段。</p>
+<h4 id="zerocode-8"><a class="header" href="#zerocode-8">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.path</code> 字段。</p>
+<h4 id="zeroclaw-config-7"><a class="header" href="#zeroclaw-config-7">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.path &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-6"><a class="header" href="#环境变量-6">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__path=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>port</code> <span class="cfg-field-meta"><code>integer</code> · default <code>3978</code></span></summary>
+<p>入站活动监听器绑定的端口。运营方将一个公共 HTTPS 域名或反向代理指向该端口，并将 <code>https://&lt;domain&gt;&lt;path&gt;</code> 注册为 Azure Bot 的消息端点。默认值：<code>3978</code>。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-9"><a class="header" href="#网关仪表板-9">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.port</code> 字段。</p>
+<h4 id="zerocode-9"><a class="header" href="#zerocode-9">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.port</code> 字段。</p>
+<h4 id="zeroclaw-config-8"><a class="header" href="#zeroclaw-config-8">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.port &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-7"><a class="header" href="#环境变量-7">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__port=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>proxy_url</code> 🔑 <span class="cfg-field-meta"><code>secret</code> · default <code>null</code></span></summary>
+<p>每个通道的代理 URL（http、https、socks5、socks5h）。仅为此通道覆盖全局 <code>[proxy]</code> 设置。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-10"><a class="header" href="#网关仪表板-10">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.proxy_url</code> 字段。</p>
+<h4 id="zerocode-10"><a class="header" href="#zerocode-10">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.proxy_url</code> 字段。</p>
+<h4 id="zeroclaw-config-9"><a class="header" href="#zeroclaw-config-9">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.proxy_url    # 掩码输入，加密存储
+</code></pre>
+<h4 id="环境变量-8"><a class="header" href="#环境变量-8">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__proxy_url=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>reply_min_interval_secs</code> <span class="cfg-field-meta"><code>integer</code> · default <code>0</code></span></summary>
+<p>每个（通道，接收方）出站节流下限（秒）。范围：<code>0..=REPLY_MIN_INTERVAL_MAX_SECS</code>（0 表示禁用）。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-11"><a class="header" href="#网关仪表板-11">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.reply_min_interval_secs</code> 字段。</p>
+<h4 id="zerocode-11"><a class="header" href="#zerocode-11">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.reply_min_interval_secs</code> 字段。</p>
+<h4 id="zeroclaw-config-10"><a class="header" href="#zeroclaw-config-10">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.reply_min_interval_secs &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-9"><a class="header" href="#环境变量-9">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__reply_min_interval_secs=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>reply_queue_depth_max</code> <span class="cfg-field-meta"><code>integer</code> · default <code>0</code></span></summary>
+<p>每个（channel, recipient）出站节流队列的深度。取值范围：<code>0..=REPLY_QUEUE_DEPTH_CEILING</code>。当 <code>reply_min_interval_secs &gt; 0</code> 且此值为 <code>0</code> 时，节流封装器会使用 <code>DEFAULT_REPLY_QUEUE_DEPTH</code>（16）作为替代值。当队列已满时，最新的发送会被丢弃，并记录一条 <code>WARN</code> 日志。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-12"><a class="header" href="#网关仪表板-12">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.reply_queue_depth_max</code> 字段。</p>
+<h4 id="zerocode-12"><a class="header" href="#zerocode-12">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.reply_queue_depth_max</code> 字段。</p>
+<h4 id="zeroclaw-config-11"><a class="header" href="#zeroclaw-config-11">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.reply_queue_depth_max &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-10"><a class="header" href="#环境变量-10">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__reply_queue_depth_max=
+</code></pre>
+</div>
+
+</details>
+<details class="cfg-field">
+<summary><code>tenant_id</code> <span class="cfg-field-meta"><code>string</code> · default <code>""</code></span></summary>
+<p>Entra（Azure AD）租户 ID。仅适用于单租户机器人。</p>
+<p><strong>将它放置在任何表面上：</strong></p>
+<div class="os-tabs-src">
+<h4 id="网关仪表板-13"><a class="header" href="#网关仪表板-13">网关仪表板</a></h4>
+<p>打开 <a href="http://127.0.0.1:42617/config/channels/msteams"><code>/config/channels/msteams</code></a> 并设置 <code>channels.msteams.&lt;alias&gt;.tenant_id</code> 字段。</p>
+<h4 id="zerocode-13"><a class="header" href="#zerocode-13">zerocode</a></h4>
+<p>在 <strong>Config</strong> 窗格中，设置 <code>channels.msteams.&lt;alias&gt;.tenant_id</code> 字段。</p>
+<h4 id="zeroclaw-config-12"><a class="header" href="#zeroclaw-config-12">zeroclaw config</a></h4>
+<pre><code class="language-sh">zeroclaw config set channels.msteams.&lt;alias&gt;.tenant_id &lt;value&gt;
+</code></pre>
+<h4 id="环境变量-11"><a class="header" href="#环境变量-11">环境变量</a></h4>
+<p>导出此覆盖配置（POSIX shell；可放入 <code>~/.bashrc</code>、<code>~/.zshrc</code>、<code>.env</code> 或 Dockerfile 中）。将 <code>&lt;alias&gt;</code> 替换为实际的别名：</p>
+<pre><code class="language-sh">export ZEROCLAW_channels__msteams__&lt;alias&gt;__tenant_id=
+</code></pre>
+</div>
+
+</details>
+</div>
+
+<p>多个别名（<code>[channels.msteams.&lt;alias&gt;]</code>）各自运行其监听器，且必须使用不同的端口。</p>
+<p><code>path</code> 是字面路由：仅允许字母、数字以及 <code>-._~/</code>，若缺少前导 <code>/</code> 会自动补上。包含其他字符（例如 <code>{</code> 或 <code>*</code>）的值会在启动时像缺失凭据一样被拒绝，因为 Web 框架会将其视为路由模式，而不是路径。</p>
+<p>已启用的渠道若缺少 <code>app_id</code>、<code>tenant_id</code> 或 <code>app_password</code>，将拒绝启动，并在守护进程日志中指出缺失的字段。这三项都是必需的，但作用于不同的路径：<code>app_id</code> 是校验每条入站活动令牌所针对的受众；<code>tenant_id</code> 用于选择 Entra 端点；<code>app_password</code> 则是 Entra 用于签发出站连接器令牌的密钥。缺少后两项中任何一项的渠道仍会对其调用方进行认证，随后会绑定并报告自身已就绪，而每一条回复都会失败。</p>
+<p>由于没有任何重试能够提供缺失的凭据，监督器只会报告一次此类失败，并让渠道保持停止且不健康的状态，而不会按退避策略重启它。请修正配置并重启守护进程。能够自行恢复的失败（例如端口已被占用或 Entra 端点无法访问）仍会重试。</p>
+<h2 id="入站认证"><a class="header" href="#入站认证">入站认证</a></h2>
+<p>Teams 发出的每个活动 POST 都携带一个 Bot Framework 服务 JWT。监听器会在解析请求正文<strong>之前</strong>，完成以下所有检查：根据颁发者已发布的 JWKS（通过 OpenID 发现获取、缓存，并在密钥轮换时刷新）校验 RS256 签名、受众（必须等于 <code>app_id</code>）、颁发者，以及 <code>exp</code> 和 <code>nbf</code> 时间（允许五分钟的时钟偏差）。随后，请求正文会与令牌绑定：令牌中已签名的 <code>serviceurl</code> 声明必须与活动的 <code>serviceUrl</code> 一致，并且签名密钥必须已为活动的 <code>channelId</code> 背书。只有这样才会记录对话，因此伪造或重放的正文无法将回复重定向到其他主机。未通过任何检查的请求都会被以 401 拒绝。</p>
+<h2 id="消息门控"><a class="header" href="#消息门控">消息门控</a></h2>
+<p>入站消息依次通过三道关卡：</p>
+<ol>
+<li><code>allow_dms</code>：设为 <code>false</code> 时，个人（1:1）聊天消息会被完全丢弃。</li>
+<li><code>mention_only</code>：群聊和团队频道中的消息必须 @ 提及机器人（默认开启）。个人聊天始终绕过此门控；私信按定义就是发给机器人的。</li>
+<li><strong>对等组白名单</strong>：发送方必须与渠道的对等组匹配（空组表示拒绝所有人，<code>"*"</code> 表示允许所有人）。</li>
+</ol>
+<p>机器人自身的 <code>&lt;at&gt;…&lt;/at&gt;</code> 提及会在文本到达智能体之前被移除，HTML 实体也会被解码。对<strong>其他</strong>用户的提及会被还原为其显示名称（因此 “@ZeroClaw ask @Alice” 会以 “ask Alice” 的形式到达模型），而不是被丢弃。</p>
+<h2 id="轮次运行期间"><a class="header" href="#轮次运行期间">轮次运行期间</a></h2>
+<p>每个问题都会得到一条回复，并在回答完成时发布。个人聊天和群聊在轮次运行期间会显示普通的输入中指示；渠道会按照编排器的刷新间隔重新发布该指示，因为 Teams 会在几秒钟后使其失效。团队频道则完全不显示任何指示，因为对于任何人（无论是机器人还是人类）而言，Teams 在频道中都没有该指示，因此在那里的长轮次会一直保持静默，直到回复到达。</p>
+<p><strong>不</strong>使用 Teams 的原生流式协议（Copilot 所使用的灰色进行中气泡）。参见<a href="#why-there-is-no-gray-bubble">为何没有灰色气泡</a>。</p>
+<p>在短时间内连续提出的两个问题，会作为两个轮次运行在同一共享对话历史之上。在关闭 <code>interrupt_on_new_message</code> 之前，这一点值得了解：后一个轮次在较早的问题仍未得到回答时就构建其 prompt，因此智能体往往会在后一条回复中同时回答两个问题，而较早的轮次随后又会针对同一问题再次发送它自己的回答。开启 <code>interrupt_on_new_message</code> 可以避免这种情况：后续消息会取消正在进行中的轮次，只回答较新的问题。代价是，在较慢的轮次期间发送的任何消息都会使其被丢弃。</p>
+<p><code>interrupt_on_new_message</code> 按别名解析：它只适用于通过启用了该设置的 <code>msteams</code> 别名到达的消息。</p>
+<p>在团队频道中，每个线程都是独立的一轮。<code>/stop</code>，或在启用 <code>interrupt_on_new_message</code> 时发送的后续消息，会作用于其所在线程的那一轮，包括由该线程的顶层帖子所启动的轮次。另一线程中的消息或新的顶层帖子，不会中断该轮次。个人聊天和群聊没有线程，因此每个对话即为一个作用范围。</p>
+<h2 id="为何没有灰色气泡"><a class="header" href="#为何没有灰色气泡">为何没有灰色气泡</a></h2>
+<p>Teams 的流式协议要求每一帧都携带到目前为止的完整回复，并且只能扩展前一帧已发布的内容。这与 <code>security.leak_detection</code> 中的出站泄露策略无法调和。</p>
+<p>检测器需要足够多的值才能识别它，因此构成凭据的各个帧，在其中任何一帧看起来像凭据之前就已到达。若将当前累积的内容直接发布，就会呈现该前缀，而且已发送的帧无法撤回：结束消息替换的是屏幕上的内容，而不是读者已经看到的内容。对于以键名起头、且在已知长度处结束的模式（例如 <code>api_key = …</code>），等到值完整之后再扣留待定的尾部即可解决。但对于没有此类长度边界的模式（例如可以跨越任意文本和换行的数据库 URL），这种方法无效。在那里，“尚无法判定”与“永远不会完成”无法区分，因此流要么泄露前缀，要么一直停滞到轮次结束。</p>
+<p>已完成的回答没有这样的边界：整段文本在发布前会被一次性脱敏。因此 Teams 每轮只会收到一条回复，在底层问题有其自身的解决方案之前，流式协议将保持不用。</p>
+<h2 id="长消息"><a class="header" href="#长消息">长消息</a></h2>
+<p>Teams 会以 <code>413</code>（<code>MessageSizeTooBig</code>）拒绝任何超过约 100 KB 的单个活动。超过保守大小预算的出站回复会被拆分为有序的块，拆分时优先在段落边界处，其次是行边界，最后是词边界，因此较长的回复会被完整投递，而不会被丢弃。未超出预算的回复会原样作为单条消息发送。</p>
+<p>分段回复会逐块投递，因此中途失败会使前面的块留在聊天中，其余部分则不会送达。失败的块不会在其限流预算之外重试，回复也不会被重新发送：每次发布都会创建一条新消息，因此任何一种做法都可能导致同一文本显示两次。守护进程会记录该失败；当 Teams 回复在回答中途停止时，应查看的正是这条记录。</p>
+<h2 id="代理"><a class="header" href="#代理">代理</a></h2>
+<p><code>proxy_url</code> 涵盖渠道发出的每一次出站调用，而不仅仅是回复：获取微软签名密钥（用于验证入站活动）以及请求 Entra 访问令牌，同样会经过它。未设置时，它会回退到全局的 <code>[proxy]</code> 设置。入站流量不受影响，因为是 Teams 连接到你所注册的端点，而不是反过来。</p>
+<h2 id="速率限制"><a class="header" href="#速率限制">速率限制</a></h2>
+<p>Teams 允许机器人在同一对话中每秒发送 7 条消息，在更长的时间窗口内预算更严格（每 2 秒 8 条，每 30 秒 60 条，每小时 1800 条）。节奏控制会自动处理：分段回复的各块之间间隔 500 毫秒，因此较长的回答本身不会触发某个时间窗口的限制。</p>
+<p>如果 Teams 确实对回复进行限流，ZeroClaw 会按照服务的 <code>Retry-After</code> 提示，重试数次，因此短暂的突发会被等待而非导致回复失败。若某个对话持续受限，则会以记录的错误结束，而不会无限期等待。受限的输入中指示会被跳过而不予重试：回复会取代它，而等待只会拖延本应宣告的那一轮。</p>
+<h2 id="线程"><a class="header" href="#线程">线程</a></h2>
+<p>在线程内到达的团队频道消息（对话 ID 带有 <code>;messageid=</code> 后缀）会在该线程中回复。顶层团队频道消息会以触发它的那条消息为根的线程进行回复。个人聊天和群聊则是平铺的。</p>
+<h2 id="设置"><a class="header" href="#设置">设置</a></h2>
+<p>在运营方一侧，全部在 Azure 门户中完成：</p>
+<ol>
+<li><strong>创建机器人</strong>：Azure 门户 → <strong>Create a resource</strong> → <strong>Azure Bot</strong>。选择 <em>single tenant</em>，并让其创建新的应用注册（或复用已有的注册）。F0 定价层级免费。</li>
+<li><strong>获取凭据</strong>：在机器人的应用注册中，复制 <strong>Application (client) ID</strong>（<code>app_id</code>）和 <strong>Directory (tenant) ID</strong>（<code>tenant_id</code>），然后在 <strong>Certificates &amp; secrets</strong> 下创建一个 <strong>client secret</strong>（<code>app_password</code>）。</li>
+<li><strong>设置消息端点</strong>：Azure Bot → <strong>Configuration</strong> → <code>https://&lt;your-domain&gt;/api/messages</code>。该域名必须终止 TLS，并转发至渠道的 <code>port</code>。</li>
+<li><strong>启用 Teams 渠道</strong>：Azure Bot → <strong>Channels</strong> → 添加 <strong>Microsoft Teams</strong>。</li>
+<li><strong>在 Teams 中安装机器人</strong>：创建一个最简的 Teams 应用清单，其中 <code>bots[0].botId</code> 为应用 ID（Teams 中的 <em>Developer Portal</em> 应用会以交互方式完成这一步），然后侧载或安装该应用。个人范围足以用于私信；若要在渠道中通过 @ 提及它，请添加团队范围。</li>
+</ol>
+<h2 id="操作说明"><a class="header" href="#操作说明">操作说明</a></h2>
+<ol>
+<li>**对话引用保存在内存中。**出站投递（主动发送、cron 投递、回复）需要对话的 <code>serviceUrl</code>，而 Teams 会在入站活动中提供该值。守护进程重启之后，每个对等方都必须先给机器人发送一条消息，之后才能再次触达它们。</li>
+<li>**发送给某个人时会进入其个人聊天。**发往某个人的投递（其 Entra 对象 ID 或 <code>29:…</code> ID，例如智能体向已准入的对等方发送消息时）会进入该人与机器人之间的个人聊天，而绝不会进入其与机器人共同所在的群聊或团队频道。该人必须直接给机器人发过消息，并且重启之后还需再发一次。在此之前，发送会失败并返回说明此情况的错误。对话 ID（<code>a:…</code>、<code>19:…</code>）则仍像以前一样投递到该对话。</li>
+<li>**出站调用需要 TLS。**连接器令牌等同于机器人的密码，因此它只会发送到 <code>https</code> 服务 URL（本地测试模拟器使用的回环地址允许明文 <code>http</code>）。Teams 始终提供 HTTPS 的 <code>serviceUrl</code>；如果发送因非 HTTPS 目标错误而失败，说明机器人与 Teams 之间的某处正在改写它。</li>
+<li>Teams 要求端点在约 15 秒内作出响应。监听器会立即确认，并异步运行智能体轮次，因此较慢的模型调用不会导致重新投递。当 Teams 确实重新投递某个活动时（例如在丢失确认之后），该重复项会被确认，但不会再次运行。为此，监听器会在内存中记住最近的 4096 个活动。</li>
+<li>机器人的身份（<code>28:…</code> ID 和显示名称）是从第一条入站活动中获知的。</li>
+<li><code>zeroclaw channel doctor</code> 会检查凭据：当 <code>app_id</code>、<code>tenant_id</code> 和 <code>app_password</code> 均已设置，且 Entra 为其签发了连接器令牌时，它会报告该渠道健康。它不会检查 Teams 能否访问监听器；错误的消息端点只会表现为收不到任何入站消息。</li>
+<li>暂不支持媒体附件、Adaptive Cards、反应以及消息删除。</li>
+</ol>
+<h2 id="另见"><a class="header" href="#另见">另见</a></h2>
+<ul>
+<li><a href="./overview.html">通道概述</a></li>
+<li><a href="./peer-groups.html">对等组</a></li>
+<li><a href="../reference/config.html">参考：配置架构</a></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../channels/mattermost.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../channels/zulip.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+
+                    <footer class="pc-site-footer">
+                        <a href="https://www.zeroclaw.com/">zeroclaw.com</a>
+                    </footer>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../channels/mattermost.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../channels/zulip.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../../_shared/theme/version-selector.js"></script>
+        <script src="../../../_shared/theme/lang-switcher.js"></script>
+        <script src="../../../_shared/theme/pc-enhance.js"></script>
+        <script src="../../../_shared/mermaid.min.js"></script>
+        <script src="../../../_shared/mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

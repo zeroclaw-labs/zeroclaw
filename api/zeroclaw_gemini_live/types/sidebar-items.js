@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Model","Role","ServerEvent"],"struct":["AffectLabel","CloseReason","FunctionDecl","SetupConfig"]};

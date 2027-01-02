@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MCP_MODEL_PROVIDER","META_CLIENT_ID","META_ISSUER","META_RESOURCE"],"fn":["profile_name_for"],"struct":["McpAuthorization","McpTokenStore"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RPC_PROTOCOL_VERSION"],"enum":["Method","MethodAuthz","RpcAccessPolicy"],"fn":["principal_tool_posture","secret_write_refusal"],"mod":["notification"],"struct":["RpcDispatcher"],"trait":["MethodAuthzExt"],"type":["LocalRpcSessionChannelFactory"]};

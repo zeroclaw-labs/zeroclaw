@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CARD_CACHE_TTL_SECS","DEFAULT_MAX_RESPONSE_BYTES"],"enum":["ProxyPolicy"],"fn":["live_config"],"struct":["A2aClientConfig","A2aPeerConfig","A2aSettings","StaticA2aPeerSource"],"trait":["A2aPeerSource"],"type":["LiveA2aConfig"]};

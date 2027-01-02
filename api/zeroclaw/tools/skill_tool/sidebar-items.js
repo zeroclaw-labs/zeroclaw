@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["composed_tool_name"],"struct":["SkillBuiltinTool","SkillShellTool"]};

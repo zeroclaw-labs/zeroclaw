@@ -1,0 +1,529 @@
+<!DOCTYPE HTML>
+<html lang="fr" class="default-dark sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Isolation - ZeroClaw Docs</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Le runtime peut encapsuler les invocations d’outils dans un bac à sable au niveau de l’OS qui restreint l’accès au système de fichiers à l’espace de travail et…">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../../_shared/favicon.svg">
+        <link rel="shortcut icon" href="../../../_shared/favicon.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../../../_shared/css/chrome.css">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets (pc-themes.css generated; ordered first) -->
+        <link rel="stylesheet" href="../../../_shared/theme/pc-themes.css">
+        <link rel="stylesheet" href="../../../_shared/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "default-dark";
+            const default_dark_theme = "default-dark";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-0dfedce1.js"></script>
+        <script>
+            // Persist sidebar fold state across navigations. mdBook's toc.js
+            // expands only the active page's ancestor chain on every load,
+            // collapsing every other section the reader opened. Wrap the
+            // scrollbox element's connectedCallback so saved state is applied
+            // synchronously at the end of its own render — same paint, no
+            // flicker — and record state whenever a fold is toggled.
+            (function () {
+                var KEY = 'pc-sidebar-folds';
+                var proto = window.MDBookSidebarScrollbox
+                    && window.MDBookSidebarScrollbox.prototype;
+                var ce = window.customElements
+                    && window.customElements.get('mdbook-sidebar-scrollbox');
+                proto = (ce && ce.prototype) || proto;
+                if (!proto || proto.__pcFolds) { return; }
+                proto.__pcFolds = true;
+
+                function read() {
+                    try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+                    catch (e) { return {}; }
+                }
+                function write(s) {
+                    try { localStorage.setItem(KEY, JSON.stringify(s)); }
+                    catch (e) { /* storage unavailable */ }
+                }
+                function foldables(box) {
+                    return Array.prototype.filter.call(
+                        box.querySelectorAll('li.chapter-item'),
+                        function (li) {
+                            return li.querySelector(':scope > .chapter-link-wrapper > a.chapter-fold-toggle');
+                        }
+                    );
+                }
+                function keyFor(li) {
+                    var wrap = li.querySelector(':scope > .chapter-link-wrapper');
+                    if (!wrap) { return null; }
+                    var link = wrap.querySelector(':scope > a[href]');
+                    if (link) { return 'h:' + link.getAttribute('href'); }
+                    var strong = wrap.querySelector(':scope > span strong, :scope > a strong');
+                    return strong ? 'n:' + strong.textContent.trim() : null;
+                }
+                function applyState(box) {
+                    var state = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k == null || !(k in state)) { return; }
+                        // Never collapse the section holding the active page.
+                        if (!state[k] && li.querySelector('a.active')) { return; }
+                        li.classList.toggle('expanded', !!state[k]);
+                    });
+                }
+                function recordState(box) {
+                    var s = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k != null) { s[k] = li.classList.contains('expanded'); }
+                    });
+                    write(s);
+                }
+
+                var origConnected = proto.connectedCallback;
+                proto.connectedCallback = function () {
+                    if (origConnected) { origConnected.call(this); }
+                    var box = this;
+                    applyState(box);
+                    box.addEventListener('click', function (e) {
+                        if (!e.target.closest('a.chapter-fold-toggle, .chapter-link-wrapper')) {
+                            return;
+                        }
+                        requestAnimationFrame(function () { recordState(box); });
+                    });
+                };
+            })();
+        </script>
+<!-- seo:start -->
+        <link rel="canonical" href="https://docs.zeroclaw.com/stable/fr/security/sandboxing.html">
+        <meta property="og:type" content="article">
+        <meta property="og:site_name" content="ZeroClaw Docs">
+        <meta property="og:title" content="Isolation - ZeroClaw Docs">
+        <meta property="og:description" content="Le runtime peut encapsuler les invocations d’outils dans un bac à sable au niveau de l’OS qui restreint l’accès au système de fichiers à l’espace de travail et…">
+        <meta property="og:url" content="https://docs.zeroclaw.com/stable/fr/security/sandboxing.html">
+        <meta name="twitter:card" content="summary">
+        <meta name="twitter:title" content="Isolation - ZeroClaw Docs">
+        <meta name="twitter:description" content="Le runtime peut encapsuler les invocations d’outils dans un bac à sable au niveau de l’OS qui restreint l’accès au système de fichiers à l’espace de travail et…">
+        <!-- seo:end -->
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('default-dark')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed.
+             The user's saved preference (mdbook-sidebar) wins at every width so
+             navigating between pages never collapses an open sidebar. Only when
+             no preference is stored do we pick a width-based default, and only a
+             genuinely narrow (phone) viewport defaults to hidden. -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+            if (sidebar !== 'visible' && sidebar !== 'hidden') {
+                sidebar = document.body.clientWidth >= 768 ? 'visible' : 'hidden';
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                sidebar_toggle.checked = false;
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <!-- PC_THEME_LIST_START: generated from themes.json by `cargo xtask mdbook themes`; do not edit between markers -->
+                            <li role="none" class="pc-theme-group">Dark</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0c0e12;--s1:#38bdf8;--s2:#7dd3fc;--s3:#9aa0aa"></span><span class="pc-theme-name">Operator Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-ayu-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e14;--s1:#39bae6;--s2:#d2a6ff;--s3:#ffb454"></span><span class="pc-theme-name">Ayu Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-mocha"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e2e;--s1:#89b4fa;--s2:#cba6f7;--s3:#f9e2af"></span><span class="pc-theme-name">Catppuccin Mocha</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-cobalt2"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#193549;--s1:#ffc600;--s2:#ff9d00;--s3:#80ffbb"></span><span class="pc-theme-name">Cobalt2</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-code-red"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#160a0a;--s1:#ff3b3b;--s2:#ff8a5c;--s3:#ffb454"></span><span class="pc-theme-name">Code Red</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e24;--s1:#22d3ee;--s2:#a78bfa;--s3:#f59e0b"></span><span class="pc-theme-name">Default Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-icy-blue"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#080e18;--s1:#64c8ff;--s2:#b48cff;--s3:#ffdc50"></span><span class="pc-theme-name">Icy Blue</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-dracula"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282a36;--s1:#bd93f9;--s2:#ff79c6;--s3:#50fa7b"></span><span class="pc-theme-name">Dracula</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2d353b;--s1:#a7c080;--s2:#83c092;--s3:#dbbc7f"></span><span class="pc-theme-name">Everforest Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#100f0f;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282828;--s1:#83a598;--s2:#d3869b;--s3:#fabd2f"></span><span class="pc-theme-name">Gruvbox Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hacker-green"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e0a;--s1:#00ff41;--s2:#00cc33;--s3:#008f11"></span><span class="pc-theme-name">Hacker Green</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hazard"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#16140a;--s1:#ffd60a;--s2:#ffb454;--s3:#ff8a5c"></span><span class="pc-theme-name">Hazard</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#ffffff;--s2:#ff00ff;--s3:#ffff00"></span><span class="pc-theme-name">High Contrast Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-dragon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#181616;--s1:#8ba4b0;--s2:#a292a3;--s3:#c4b28a"></span><span class="pc-theme-name">Kanagawa Dragon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-wave"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1f1f28;--s1:#7e9cd8;--s2:#957fb8;--s3:#e6c384"></span><span class="pc-theme-name">Kanagawa Wave</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#212121;--s1:#89ddff;--s2:#c792ea;--s3:#ffcb6b"></span><span class="pc-theme-name">Material Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-monokai"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#272822;--s1:#f92672;--s2:#a6e22e;--s3:#e6db74"></span><span class="pc-theme-name">Monokai</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-night-owl"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#011627;--s1:#82aaff;--s2:#c792ea;--s3:#addb67"></span><span class="pc-theme-name">Night Owl</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2e3440;--s1:#88c0d0;--s2:#81a1c1;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oled-black"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#22d3ee;--s2:#8b5cf6;--s3:#10b981"></span><span class="pc-theme-name">OLED Black</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oxocarbon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#161616;--s1:#3ddbd9;--s2:#78a9ff;--s3:#42be65"></span><span class="pc-theme-name">Oxocarbon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282c34;--s1:#61afef;--s2:#c678dd;--s3:#e5c07b"></span><span class="pc-theme-name">One Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#191724;--s1:#ebbcba;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-moon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#232136;--s1:#ea9a97;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine Moon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#002b36;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1a1b26;--s1:#7aa2f7;--s2:#bb9af7;--s3:#e0af68"></span><span class="pc-theme-name">Tokyo Night</span></button></li>
+                            <li role="none" class="pc-theme-group">Light</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#0284c7;--s2:#0ea5e9;--s3:#475569"></span><span class="pc-theme-name">Operator Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-latte"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eff1f5;--s1:#1e66f5;--s2:#8839ef;--s3:#df8e1d"></span><span class="pc-theme-name">Catppuccin Latte</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f4f4f5;--s1:#22d3ee;--s2:#8b5cf6;--s3:#f59e0b"></span><span class="pc-theme-name">Default Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#8da101;--s2:#35a77c;--s3:#dfa000"></span><span class="pc-theme-name">Everforest Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fffcf0;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fbf1c7;--s1:#076678;--s2:#8f3f71;--s3:#b57614"></span><span class="pc-theme-name">Gruvbox Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-white"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#000000;--s2:#600080;--s3:#806000"></span><span class="pc-theme-name">High Contrast White</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-lotus"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f2ecbc;--s1:#4d699b;--s2:#b35b79;--s3:#836f4a"></span><span class="pc-theme-name">Kanagawa Lotus</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#6182b8;--s2:#7c4dff;--s3:#f76d47"></span><span class="pc-theme-name">Material Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eceff4;--s1:#5e81ac;--s2:#88c0d0;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#4078f2;--s2:#a626a4;--s3:#c18401"></span><span class="pc-theme-name">One Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-dawn"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#faf4ed;--s1:#d7827e;--s2:#907aa9;--s3:#ea9d34"></span><span class="pc-theme-name">Rosé Pine Dawn</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night-day"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#e1e2e7;--s1:#2e7de9;--s2:#9854f1;--s3:#8c6c3e"></span><span class="pc-theme-name">Tokyo Night Day</span></button></li>
+                            <!-- PC_THEME_LIST_END -->
+                        </ul>
+                    </div>
+
+                    <h1 class="menu-title">ZeroClaw Docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="https://github.com/zeroclaw-labs/zeroclaw" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://discord.gg/tQ88WUkPyJ" title="Join our Discord" aria-label="Join our Discord" rel="external noopener" target="_blank">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <aside id="pc-page-toc" class="pc-page-toc" aria-label="On this page"></aside>
+                    <main>
+                        <h1 id="isolation"><a class="header" href="#isolation">Isolation</a></h1>
+<p>Le runtime peut encapsuler les invocations d’outils dans un bac à sable au niveau de l’OS qui restreint l’accès au système de fichiers à l’espace de travail et supprime l’accès aux secrets du processus parent. Ceci est distinct du système d’autonomie et de la liste d’autorisation des commandes : ce sont des couches de <em>politique</em> qui décident si un outil peut s’exécuter ; le bac à sable est une couche de <em>mécanisme</em> qui confine ce qu’un outil en cours d’exécution peut atteindre s’il s’exécute.</p>
+<p>Les paramètres du bac à sable se trouvent dans un profil de risque. Chaque agent pointe vers un profil de risque via <code>agents.&lt;alias&gt;.risk_profile</code> ; les options enable/backend du bac à sable de l’agent sont lues depuis ce profil.</p>
+<p><strong>Fournisseurs de modèles CLI (par exemple <code>grok_cli</code>) :</strong> la CLI externe se trouve en dehors du processus natif d’approbation des outils de ZeroClaw. Le bac à sable du profil de risque mentionné ci-dessus ne l’isole pas. Le fournisseur ACP <code>grok_cli</code> injecte donc par défaut <code>--sandbox strict</code>, <code>--permission-mode dontAsk</code> et un ensemble d’outils intégrés vide, et rejette les demandes d’autorisation ACP (en sélectionnant <code>reject_once</code> lorsque la CLI le propose, et en annulant sinon). Les indicateurs de contournement explicites dans l’alias <code>extra_args</code> sélectionnent plutôt l’option <code>allow_once</code> de la demande ; cela ne désactive pas le bac à sable actif du système d’exploitation de Grok et ne passe pas outre ses règles de refus. Les autres modes d’autorisation restent fermés en cas d’échec. Voir <a href="../providers/catalog.html#grok-build-cli-slot-grok_cli">Catalogue → Grok Build CLI</a>.</p>
+<p><code>sandbox_enabled = false</code> (ou <code>sandbox_backend = "none"</code>) désactive l’enveloppe de sandbox supplémentaire au niveau du système d’exploitation du profil. Avec le runtime natif, les outils se retrouvent sans sandbox au niveau du système d’exploitation. Avec <code>[runtime] kind = "docker"</code>, le runtime Docker reste la limite du conteneur et est signalé comme <code>docker-runtime</code> ; ces paramètres empêchent un second conteneur de sandbox d’envelopper le propre <code>docker run</code> du runtime. Consultez l’<a href="../providers/configuration.html#minimal-working-example">exemple minimal fonctionnel</a> canonique pour voir comment un profil de risque s’intègre au reste de la configuration.</p>
+<h2 id="détection-automatique"><a class="header" href="#détection-automatique">Détection automatique</a></h2>
+<p><code>sandbox_backend = "auto"</code> résout un backend au moment de la création du sandbox. L’ordre dépend de la plateforme, des fonctionnalités de sandbox avec lesquelles le binaire a été compilé, et du type d’exécution :</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Plateforme</th><th>Ordre d’essai</th></tr>
+</thead>
+<tbody>
+<tr><td>Linux</td><td>Landlock (uniquement lorsque compilé avec <code>sandbox-landlock</code>) → Firejail</td></tr>
+<tr><td>macOS</td><td>Bubblewrap (uniquement lorsque compilé avec <code>sandbox-bubblewrap</code>) → Seatbelt (<code>sandbox-exec</code>)</td></tr>
+<tr><td>Windows</td><td>Aucun backend au niveau du système d’exploitation</td></tr>
+</tbody>
+</table>
+</div>
+<p>Bubblewrap ne fait pas partie de la chaîne de détection automatique sous Linux ; il n’est accessible qu’en le nommant explicitement. Landlock et Bubblewrap sont des fonctionnalités de compilation, et une build qui n’active pas l’une d’elles ignore entièrement ce backend. Aucune de ces fonctionnalités ne figure dans le jeu <code>default</code> ni dans le jeu <code>dist</code> utilisé par la build de publication ; une build standard commence donc la liste Linux par Firejail et la liste macOS par Seatbelt.</p>
+<p><code>auto</code> ne sélectionne jamais le backend de bac à sable Docker. Avec <code>[runtime] kind = "native"</code> (la valeur par défaut), Docker ne fait pas partie du repli automatique, même lorsque le daemon est accessible ; définissez <code>sandbox_backend = "docker"</code> pour l’utiliser. Avec <code>kind = "docker"</code>, le conteneur d’exécution constitue déjà la frontière.</p>
+<p>Lorsqu’aucun élément de la liste n’est disponible, la sélection se termine sur <code>none</code> avec le runtime natif : aucun bac à sable au niveau du système d’exploitation n’encadre les appels d’outils, et seule la sécurité au niveau de l’application décrite plus haut s’applique. Avec le runtime Docker, la sélection se termine plutôt sur <code>docker-runtime</code>, en conservant la frontière du conteneur sans second encapsulage par bac à sable.</p>
+<p>Nommer explicitement un backend ne parcourt pas cette liste. Si le backend demandé n’est pas compilé, ne fonctionne pas sur la plateforme, n’est pas compatible avec le type d’exécution, ou échoue à sa sonde de disponibilité, la sélection passe directement à <code>none</code> (natif) ou <code>docker-runtime</code> (exécution Docker), et non au backend suivant.</p>
+<p>Pour forcer un backend spécifique, définissez <code>sandbox_backend</code> avec un nom de backend : <code>landlock</code>, <code>firejail</code>, <code>bubblewrap</code>, <code>docker</code>, <code>sandbox-exec</code> ou <code>none</code>.</p>
+<h2 id="ce-que-le-bac-à-sable-confine"><a class="header" href="#ce-que-le-bac-à-sable-confine">Ce que le bac à sable confine</a></h2>
+<h3 id="accès-aux-fichiers"><a class="header" href="#accès-aux-fichiers">Accès aux fichiers</a></h3>
+<ul>
+<li><strong>Accès en lecture</strong> : restreint à l’espace de travail, <code>/usr</code>, <code>/lib</code>, <code>/etc</code> (lecture seule) et aux chemins supplémentaires explicitement listés.</li>
+<li><strong>Accès en écriture</strong> : restreint à l’espace de travail et à <code>/tmp</code>.</li>
+<li><strong>Chemins interdits</strong> : tout ce qui figure dans <code>[risk_profiles.&lt;alias&gt;].forbidden_paths</code>, ou dans la table plus récente <code>sandbox_policy</code> ci-dessous, est appliqué aujourd’hui au niveau de l’application (voir la <a href="#enforcement-matrix-what-actually-enforces-each-field-today">matrice d’application</a> ci-dessous). Aucun backend de sandbox du système d’exploitation n’applique encore ces champs ; la seule exception est que Seatbelt les refuse dans son propre droit de lecture des fichiers de configuration de la chaîne d’outils (voir <a href="#seatbelt-macos">Seatbelt</a>). Les préfixes d’autorisation et d’interdiction en concurrence suivent la correspondance la plus spécifique, l’interdiction l’emportant à égalité ; voir <a href="./autonomy.html#path-rules">Règles de chemin d’autonomie</a>.</li>
+</ul>
+<h2 id="politique-de-sandbox-sandbox_policy"><a class="header" href="#politique-de-sandbox-sandbox_policy">Politique de sandbox (<code>sandbox_policy</code>)</a></h2>
+<p><code>[risk_profiles.&lt;alias&gt;.sandbox_policy]</code> est le modèle canonique des restrictions de système de fichiers, superposé aux champs hérités <code>workspace_only</code>, <code>forbidden_paths</code> et <code>allowed_roots</code> du même profil de risque :</p>
+<pre><code class="language-toml">[risk_profiles.&lt;alias&gt;.sandbox_policy]
+# Read: deny-then-allow (default allow everywhere)
+deny_read  = ["~/.ssh", "~/.gnupg", "~/.aws"]
+allow_read = []               # re-allows within denied regions; a more specific allow wins, deny wins ties
+
+# Write: allow-only (default deny everywhere)
+allow_write = [".", "/tmp"]
+deny_write  = [".env"]        # exceptions within allowed; takes precedence over allow_write
+
+# Per-entry exceptions to the mandatory deny-write guardrail list below.
+# Re-permits ONLY the named file or subtree; siblings stay denied; operator
+# deny_write entries are never relaxable. A non-empty list emits a WARN.
+guardrail_exceptions = []
+</code></pre>
+<p><strong>Aucun champ réseau.</strong> Selon la <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a>, <code>sandbox_policy</code> est la tranche de politique <em>système de fichiers</em>. Les clés de forme réseau (<code>allowed_domains</code>, <code>denied_domains</code>, <code>allow_unix_sockets</code>, les échappatoires brutes <code>bubblewrap_args</code>) sont <strong>rejetées à l’analyse</strong> avec une erreur de champ inconnu, au lieu d’être acceptées puis ignorées en silence ; un champ de schéma sans application derrière lui est pire que l’absence de champ. Elles ne reviendront qu’avec la RFC de politique réseau examinée séparément et son consommateur d’application. Toute clé inconnue, à n’importe quel endroit de cette table, fait échouer l’analyse, si bien qu’une coquille ne peut pas non plus supprimer silencieusement une restriction.</p>
+<p><strong>Préséance</strong> : <code>allow_read</code> l’emporte sur <code>deny_read</code> pour un <strong>chemin autorisé plus spécifique</strong> (le refus l’emporte dès que l’entrée de refus correspondante est au moins aussi spécifique que l’autorisation) ; <code>deny_write</code> l’emporte sur <code>allow_write</code> de façon absolue, sans exception d’autorisation plus spécifique.</p>
+<p><strong>Les racines intégrées par défaut perdent à égalité, les entrées de l’opérateur non.</strong> La liste de sécurité par défaut et les racines d’écriture par défaut désignent toutes deux <code>/tmp</code> ; une entrée <code>allow_write</code> écrite à l’identique d’une racine interdite <em>par défaut</em> l’emporte donc à spécificité égale. Sinon, un <code>allow_write = ["/tmp"]</code> explicite serait annulé en silence par une valeur par défaut qu’il était censé remplacer. Une racine par défaut qui est <em>strictement</em> plus spécifique que l’autorisation continue de refuser (<code>/etc</code> reste protégé sous une autorisation large), et un <strong>refus rédigé par l’opérateur</strong> l’emporte toujours à égalité. Côté lecture, la provenance détermine si une entrée de refus de forme <code>/tmp</code> est bien une valeur par défaut : la liste de sécurité par défaut est livrée via le <strong>repli hérité <code>forbidden_paths</code></strong> (les valeurs par défaut et préréglages de <code>RiskProfileConfig</code> la remplissent), si bien qu’un espace de travail dont la racine est exactement <code>/tmp</code> reste lisible sous ce régime ; un <code>sandbox_policy.deny_read</code> explicite est rédigé par l’opérateur, <strong>sous n’importe quelle forme, y compris identique à une entrée par défaut</strong>, et il annule le droit accordé à l’espace de travail.</p>
+<p><strong>La présence des champs compte.</strong> Chacun de <code>deny_read</code>, <code>allow_read</code>, <code>allow_write</code> et <code>deny_write</code> préserve la présence : omettre un champ revient au champ hérité correspondant (<code>forbidden_paths</code> correspond à <code>deny_read</code>, <code>allowed_roots</code> à <code>allow_read</code> et <code>allow_write</code>) ; une valeur explicite, même une liste vide, ou une valeur de la forme de la valeur par défaut du schéma (<code>allow_write = [".", "/tmp"]</code>), l’emporte toujours et n’est jamais fusionnée avec le repli hérité. <code>workspace_only = true</code> ne limite que le droit <em>implicite</em> sur l’espace de travail ; un <code>allow_write</code> explicite (y compris un <code>[]</code> explicite) fait autorité quelle que soit la valeur de <code>workspace_only</code>. Citez <code>"."</code> dans la liste pour garder l’espace de travail inscriptible. En autonomie <code>Full</code>, <code>workspace_only</code> est toujours traité comme <code>false</code>, et le drapeau <code>workspace.unrestricted_filesystem</code> de chaque agent se combine de la même façon : les deux ne lèvent que le cadrage implicite de l’espace de travail et ne contournent jamais un <code>deny_read</code>, <code>deny_write</code>, <code>allow_read</code> ou <code>allow_write</code> canonique.</p>
+<p><strong>Garde-fou d’écriture refusée obligatoire.</strong> Quel que soit <code>allow_write</code>, une liste par défaut de chemins est toujours bloquée en écriture ; il n’existe volontairement <strong>aucun interrupteur qui désactive toute la liste</strong> (rejeté par la <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a> : cela obligerait un opérateur à retirer chaque protection par défaut sans rapport pour autoriser une seule écriture légitime). La liste couvre : les configurations de shell (<code>.bashrc</code>, <code>.zshrc</code>, <code>.profile</code>, etc.), les surfaces de contrôle de git (<code>.git/hooks/</code>, <code>.git/config</code>, <code>.gitconfig</code>, <code>.gitmodules</code>), les surfaces de secrets et de contrôle des agents (<code>.env</code>, <code>.mcp.json</code>, <code>.claude/agents/</code>), les répertoires de contrôle de projet des éditeurs (<code>.vscode/</code>, <code>.idea/</code>), et les surfaces de contrôle propres à ZeroClaw (<code>config.toml</code>, <code>.secret_key</code>, <code>auth-profiles.json</code>, <code>IDENTITY.md</code>, <code>SOUL.md</code>, <code>shared/skills/</code>).</p>
+<p>La portée et la correspondance des garde-fous sont fixées pour que deux implémentations ne puissent pas diverger : les entrées s’appliquent sous l’espace de travail <strong>et chaque autre racine inscriptible</strong> accordée par la politique résolue ; et <strong>partout</strong> lorsque l’écriture n’est pas restreinte. La correspondance est un suffixe de chemin sur des composants résolus : une entrée nue (<code>.bashrc</code>) correspond à ce nom de fichier à toute profondeur sous une racine couverte ; une entrée de répertoire (avec <code>/</code> final, par exemple <code>.git/hooks/</code>, <code>.vscode/</code>) couvre le répertoire et tous ses descendants (le dossier <code>.git/hooks/</code> d’un dépôt imbriqué est couvert de la même façon) ; une entrée préfixée par <code>~/</code> se développe par résolution relative au répertoire personnel ; une entrée <code>path/segment</code> ne correspond qu’à ce suffixe relatif. Aucune syntaxe de glob dans cette tranche.</p>
+<p>L’assouplissement se fait <strong>par entrée</strong> via <code>guardrail_exceptions</code> : une exception utilise les mêmes règles de correspondance et ne réautorise que le fichier ou la sous-arborescence nommé (<code>[".vscode/settings.json"]</code> laisse le reste de <code>.vscode/</code> refusé). Les entrées <code>deny_write</code> fournies par l’opérateur sont absolues et ne peuvent pas être levées par une exception. Les exceptions n’affaiblissent jamais <code>deny_read</code>, et toute liste d’exceptions non vide émet un AVERTISSEMENT visible. Comme ces valeurs par défaut peuvent bloquer des écritures qui réussissaient auparavant, il s’agit d’un changement de compatibilité documenté ; le retour en arrière pour une écriture légitime bloquée consiste à ajouter ce chemin précis à <code>guardrail_exceptions</code>, jamais à supprimer la liste.</p>
+<p>Deux magasins qu’un outil gère de bout en bout sont vérifiés uniquement face au <code>deny_write</code> de l’opérateur, et non face aux garde-fous intégrés : les métadonnées propres à Git lors d’une écriture <code>git_operations</code> autorisée, et les copies d’archive que <code>backup</code> écrit ou fait tourner dans son répertoire <code>backups/</code> (un <code>config.toml</code> archivé est une copie, pas la configuration de l’installation). Les entrées <code>deny_write</code> de l’opérateur s’appliquent aux deux. La restauration d’une sauvegarde dans l’espace de travail, et tous les outils de fichiers, conservent l’ensemble complet des garde-fous.</p>
+<p><strong>Aucune clé de configuration n’est supprimée.</strong> <code>forbidden_paths</code> et <code>allowed_roots</code> restent valides indéfiniment comme alias de compatibilité ; aucune action n’est requise pour les configurations existantes qui ne touchent jamais à <code>sandbox_policy</code>.</p>
+<p><strong>Le <code>allowed_roots</code> hérité sous écriture non restreinte est un changement de compatibilité.</strong> Historiquement, <code>allowed_roots</code> sur un profil <code>workspace_only = false</code> (ou autonomie <code>Full</code>) n’était qu’additif : il élargissait la surface d’écriture sans jamais restreindre les écritures ailleurs. Le résolveur canonique l’applique désormais comme une vraie liste d’autorisation en écriture : l’ensemble inscriptible effectif est l’espace de travail, <code>/tmp</code> et les racines listées ; tout le reste est refusé au niveau de l’application. Seule une liste héritée <strong>non vide</strong> dérive une liste d’autorisation ; un <code>allowed_roots</code> omis ou vide est lu comme absent et laisse les écritures non restreintes (sous réserve de <code>deny_write</code> et des garde-fous). Le premier démarrage après la mise à niveau avertit une seule fois, en nommant le profil concerné ; pour rétablir l’ancienne surface d’écriture, supprimez <code>allowed_roots</code> ou définissez un <code>sandbox_policy.allow_write</code> explicite. Sous <code>workspace_only = true</code> avec <code>allow_write</code> omis, les <code>allowed_roots</code> hérités conservent leur sens historique : chaque racine listée reste lisible et inscriptible aux côtés de l’espace de travail.</p>
+<p><strong>Restriction lors d’une délégation.</strong> Les politiques des sous-agents et des enfants de délégation bornée sont vérifiées sur les ensembles de capacités de lecture et d’écriture <strong>effectifs</strong> de chaque côté (les ensembles entièrement résolus, y compris l’accès implicite à l’espace de travail, les racines par défaut de repli et les droits inter-agents), et jamais comparées comme des listes brutes de l’opérateur. Un enfant ne peut pas lever un refus du parent, élargir un droit du parent, ni porter une entrée <code>guardrail_exceptions</code> que le parent ne partage pas. Un enfant dont les écritures ne sont pas confinées (<code>workspace_only = false</code> avec <code>allow_write</code> omis) est plus large que tout parent dont les écritures sont confinées ; l’espace de travail d’un enfant doit être lisible et inscriptible par le parent partout où l’enfant peut lire ou écrire, et un enfant ne doit pas lire une racine en écriture seule du parent que celui-ci ne peut pas lire. La délégation indépendante n’est pas touchée : la cible s’exécute sous sa propre politique configurée, sans plafond de système de fichiers imposé par l’appelant.</p>
+<p><strong>Répertoires de travail de session.</strong> Lorsqu’une session fournit son propre répertoire de travail, la politique est rebasée sur celui-ci, et l’espace de travail configuré de l’agent reste accessible uniquement avec l’accès que la politique lui accorde : lecture-écriture, lecture seule, ou aucun. Les entrées relatives <code>deny_read</code> et <code>deny_write</code> s’appliquent aux deux répertoires, ainsi que les droits plus profonds qui les remplacent.</p>
+<h3 id="matrice-dapplication--ce-qui-applique-réellement-chaque-champ-aujourdhui"><a class="header" href="#matrice-dapplication--ce-qui-applique-réellement-chaque-champ-aujourdhui">Matrice d’application : ce qui applique réellement chaque champ, aujourd’hui</a></h3>
+<p>C’est le point sur lequel les opérateurs se trompent le plus souvent : définir un champ <code>sandbox_policy</code> ne signifie pas, à lui seul, qu’une sandbox au niveau du système d’exploitation confine cet accès.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Champ</th><th>Appliqué par</th><th>Non appliqué contre</th></tr>
+</thead>
+<tbody>
+<tr><td><code>deny_read</code> / <code>allow_read</code> / <code>allow_write</code> / <code>deny_write</code> / <code>guardrail_exceptions</code></td><td>Garde de chemin au niveau de l’application (<code>SecurityPolicy</code>), quel que soit le backend de sandbox du système d’exploitation actif (le cas échéant). Les outils et opérations exactement couverts sont les suivants. <strong>Lectures</strong> : <code>file_read</code>, <code>deliver_file</code>, <code>image_info</code> (enregistrés derrière <code>PathGuardedTool</code>), <code>glob_search</code> et <code>content_search</code> (vérifications canoniques par cible à la racine de recherche et sur chaque fichier de résultat). <strong>Écritures</strong> : <code>file_write</code>, <code>file_edit</code> (vérification de la cible exacte avant toute modification partielle), <code>file_upload</code>, <code>file_upload_bundle</code>, <code>file_download</code> (vérifications canoniques à leur propre frontière d’opération). <strong>Opérations sur les dépôts</strong> : <code>git_operations</code>, enregistré directement et appliquant la politique à sa propre frontière d’opération. Il lie la découverte du dépôt aux racines approuvées et vérifie les métadonnées Git propres au dépôt (le répertoire <code>.git</code>, les répertoires Git des worktrees liés et des modules) face au <code>deny_write</code> de l’opérateur, avant toute commande classée en écriture. Git qui gère ses propres index, références et objets n’est pas bloqué par les garde-fous intégrés, qui empêchent tout de même un outil d’écrire directement <code>.git/config</code> ou <code>.git/hooks/</code>. Il énumère ensuite les fichiers de l’arbre de travail que chaque opération lirait (<code>diff</code>, <code>add</code>) ou créerait, remplacerait ou supprimerait (<code>checkout</code>, <code>stash</code> push/pop, <code>worktree</code> add/remove), et refuse toute l’opération si l’un d’eux est refusé ou si l’ensemble touché ne peut pas être énuméré exactement. Pour <code>checkout</code> et <code>worktree</code> add, l’outil résout d’abord la référence vers l’arbre exact que Git sélectionnera (une branche existante ; sinon toute autre référence que le nom résout, comme une étiquette ou une référence personnalisée, ce qui détache ; sinon une correspondance unique de suivi distant, via <code>worktree.guessRemote</code> ou le mécanisme dwims qu’appliquent <code>checkout</code> et <code>worktree add</code> à un nom de branche introuvable ; sinon un identifiant de commit), puis transmet la même résolution à la fois à l’énumération et à la commande qui modifie. Ainsi, un nom que Git résoudrait différemment selon la commande (collision entre étiquette et branche, ou remote deviné) ne peut pas vérifier un arbre et en écrire un autre. Les références qui ne peuvent pas être résolues exactement, ou qui sont ambiguës entre plusieurs distants, sont refusées. L’exécution ne nomme jamais une référence vivante : la commande qui modifie matérialise l’identifiant de commit figé par la résolution, si bien que seul l’arbre vérifié peut être écrit. Une branche existante est ensuite rattachée par une mise à jour symbolique qui ne réécrit aucun fichier, et seulement si la branche pointe encore vers le commit figé et qu’aucun autre worktree ne la détient ; une branche de suivi distant devinée est créée directement sur le commit figé. Une référence qui bouge ou disparaît après la résolution fait échouer l’opération, l’arbre autorisé restant en place. Les sélections d’étiquettes et de commits restent détachées. Pour <code>stash</code>, cet ensemble couvre les deux moitiés d’une entrée : <code>push</code> compte les modifications suivies qu’il annule, et avec <code>keep_index</code> aussi les fichiers qu’il réécrit à leur contenu indexé, et avec <code>-u</code> les fichiers non suivis qu’il supprime ; <code>pop</code> compte les fichiers suivis qu’il restaure, ainsi que les fichiers non suivis avec lesquels l’entrée a été créée. Si l’index a supprimé ou changé le type d’un chemin suivi depuis la base du stash, <code>pop</code> refuse la restauration, car Git peut rediriger des écritures pendant la fusion. Sinon, <code>pop</code> restaure l’entrée vérifiée par son identifiant de commit et la laisse dans la liste des stash ; Git ne retire les entrées de stash que par position, position qu’un autre processus Git peut décaler, donc leur suppression est laissée à l’appelant. Chaque chemin énuméré est vérifié comme l’entrée de répertoire que Git remplace ou supprime, ainsi que toute cible de lien symbolique, si bien qu’une cible autorisée ne peut pas autoriser le remplacement d’un lien <code>.env</code> refusé. Les commandes classées en écriture s’exécutent avec <code>submodule.recurse=false</code> : les énumérations ne couvrent que les entrées du superprojet, de sorte que checkout met à jour le commit enregistré d’un sous-module sans réécrire les fichiers qu’il contient. <code>worktree add</code> vérifie aussi le fichier de lien <code>.git</code> qu’il crée dans le nouveau worktree. <code>worktree prune</code> ne supprime que les répertoires administratifs périmés sous le répertoire Git commun, ce que couvre déjà la vérification des métadonnées. <code>commit</code> enregistre du contenu déjà indexé, et <code>log</code>, <code>branch</code> et <code>status</code> ne rapportent que des métadonnées : aucun de ces trois ne touche donc au contenu des fichiers. Les futures surfaces d’admission de fichiers (l’architecture unifiée fichiers et pièces jointes de la #9488, dont la sélection de racines nommées, et la résolution de fichiers de la #10526) doivent consommer ce même résolveur, <code>allow_read</code> et <code>deny_read</code> ; aucun second chemin d’admission.</td><td>E/S des processus enfants arbitraires lancés par shell ou script. Une invocation <code>shell</code>, <code>python</code> ou <code>node</code> autorisée n’est pas confinée par ces listes, sur aucun backend aujourd’hui. Il en va de même pour les programmes auxiliaires que Git lance lui-même : les commandes <code>git_operations</code> classées en lecture désactivent les pilotes de filtre configurés, <code>core.fsmonitor</code>, le diff externe et textconv, l’affichage des signatures et mailmap, tandis que les commandes classées en écriture conservent le comportement normal de Git (les hooks du dépôt, les pilotes de filtre et les autres auxiliaires configurés peuvent s’exécuter) et passent par l’adaptateur de sandbox d’exécution, qui les rejette sous le runtime Docker. Le confinement que cet adaptateur applique vient de la référence du backend sélectionné, et non de ces listes ; un backend sans effet ne confine rien. Aucun backend de sandbox du système d’exploitation (Landlock, Bubblewrap, Seatbelt, Docker, Firejail) ne reçoit encore la politique résolue ; c’est un travail de suite, selon la phase 2 de la <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a>, une PR par backend. Une nuance côté autorisation : les niveaux que le résolveur canonique dérive dans <code>security.allowed_roots</code>, <code>allowed_roots_read_only</code> et <code>allowed_roots_write_only</code> sont transmis à Landlock et à Seatbelt comme racines supplémentaires (<code>SandboxExtraRoots</code> via <code>create_sandbox</code>). Une entrée explicite <code>allow_read</code> ou <code>allow_write</code> peut donc devenir une règle de backend, alors que la <code>deny_read</code> ou <code>deny_write</code> correspondante n’est appliquée par aucun backend : le volet refus n’est appliqué qu’au niveau de l’application, sauf que Seatbelt refuse les entrées <code>deny_read</code> dans son propre droit de lecture des fichiers de configuration de la chaîne d’outils (voir <a href="#seatbelt-macos">Seatbelt</a>).</td></tr>
+<tr><td><code>allowed_domains</code> / <code>denied_domains</code> / <code>allow_unix_sockets</code> / <code>bubblewrap_args</code></td><td><strong>Retiré du schéma</strong> (RFC #6996) : l’analyse échoue avec une erreur de champ inconnu au lieu d’accepter une clé inerte. Le confinement réseau fera l’objet d’une RFC distincte, ultérieure.</td><td>n/a</td></tr>
+</tbody>
+</table>
+</div>
+<p>Le runtime consigne un AVERTISSEMENT, <code>sandbox_policy denials are enforced for file tools only; shell child processes are not confined</code>, à chaque création d’une sandbox, quel que soit le backend sélectionné, précisément parce qu’aucun backend ne transmet encore la politique ; et comme les garde-fous d’écriture par défaut sont toujours actifs, chaque profil comporte des refus. Le signalement de la posture à deux couches (application de la politique canonique au niveau de l’application, et confinement de référence du système d’exploitation par backend, signalés séparément pour chaque backend et jamais regroupés) relève de <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6971">#6971</a> ; jusqu’à ce que cette surface existe, cet AVERTISSEMENT est le signal exact, et le choix d’un nom de backend ne le supprime pas.</p>
+<h3 id="réseau"><a class="header" href="#réseau">Réseau</a></h3>
+<p>L’accès réseau est défini par backend, et la plupart d’entre eux ne le modifient pas :</p>
+<ul>
+<li><strong>Landlock</strong> contrôle uniquement l’accès au système de fichiers ; les flux réseau sortants ne sont donc pas modifiés.</li>
+<li><strong>Firejail</strong> s’exécute avec <code>--noprofile</code> et sans options réseau, il laisse donc aussi l’accès réseau inchangé.</li>
+<li><strong>Bubblewrap</strong> s’exécute avec <code>--unshare-all</code> et jamais avec <code>--share-net</code>, ainsi le bac à sable n’a pas accès au réseau.</li>
+<li><strong>Seatbelt</strong> refuse par défaut les connexions réseau sortantes et n’autorise que la résolution DNS via <code>/var/run/mDNSResponder</code> ainsi que les connexions vers <code>localhost</code>.</li>
+<li><strong>Docker</strong> transmet <code>--network none</code> pour le backend de bac à sable <code>docker</code> ; le runtime Docker transmet <code>[runtime.docker].network</code>, dont la valeur par défaut est <code>none</code>.</li>
+</ul>
+<p>Les contrôles réseau spécifiques à chaque outil (browser, HTTP, web_fetch) se trouvent dans les blocs de configuration propres à ces outils (<code>[browser].allowed_domains</code>, <code>[http_request].allowed_domains</code>, <code>[web_fetch].allowed_domains</code>).</p>
+<p>Pour <code>http_request</code>, les cibles privées/locales restent bloquées par défaut. Utilisez <code>[http_request].allowed_private_hosts</code> pour n’autoriser que des hôtes privés/locaux nommés tels que <code>localhost</code> ou <code>10.0.0.1</code> tout en conservant <code>[http_request].allowed_domains</code> non vide ; <code>allowed_domains = []</code> désactive toujours les requêtes. Le paramètre existant <code>[http_request].allow_private_hosts = true</code> reste une option d’activation de compatibilité plus large.</p>
+<p><code>[web_fetch].allowed_domains = ["*"]</code> permet au modèle de construire n’importe quelle adresse publique, et un chemin ou une requête construits par le modèle peuvent faire sortir des données de la conversation sans clic. <code>[web_fetch].provenance</code> ajoute une règle fondée sur l’auteur de l’adresse. En mode <code>enforce</code>, une URL n’est récupérée que si l’une de ces conditions est remplie :</p>
+<ol>
+<li>C’est un lien exact qui est parvenu à la conversation depuis l’extérieur du modèle : dans un message de l’opérateur ou d’un canal (y compris un message envoyé pendant qu’un tour s’exécute), un résultat de <code>web_search_tool</code>, ou une page que <code>web_fetch</code> a renvoyée. La comparaison ignore le schéma, un <code>www.</code> initial, le port par défaut, une barre oblique finale et le fragment, mais conserve le chemin et la requête.</li>
+<li>Son hôte a été nommé par le principal de confiance dans cette conversation. Les hôtes présents dans une entrée non fiable ne comptent pas : un message de canal, un message passant par le <code>/webhook</code> de la passerelle, les routes de webhook de canal ou A2A (l’authentification de l’appelant ne montre pas qui a écrit le texte), ou un message qui oriente un tour en cours. Le message qui ouvre un tour CLI, WebSocket, ACP ou RPC compte comme celui du principal de confiance, y compris le texte des ressources qui y sont jointes.</li>
+<li>Son hôte, ou un domaine parent de celui-ci, figure dans <code>[web_fetch].known_hosts_file</code> (un hôte par ligne, commentaires <code>#</code>). Le fichier est lu à chaque récupération vérifiée.</li>
+</ol>
+<p>Sinon, la récupération est refusée avant toute recherche DNS ou requête, avec une erreur qui indique au modèle de chercher et d’ouvrir un lien de résultat. Une redirection vers un autre hôte doit passer la même règle avant d’être suivie (<code>example.com</code> vers <code>www.example.com</code> ne compte pas comme différent), et les liens d’une page redirigée appartiennent à l’hôte qui l’a servie. Les redirections que le repli facultatif Firecrawl suit de lui-même sur ses serveurs ne sont pas vérifiées. Les hôtes n’entrent jamais automatiquement dans la règle 2 ou 3. Les liens des hôtes que nomment la requête de recherche ou l’URL de récupération du modèle ne sont pas enregistrés, si bien qu’une page qui répète sa requête ne fait pas compter une adresse comme vue. La comparaison ignore l’orthographe et la ponctuation ; un hôte très court peut donc être sauté par hasard, et une autre formulation de la recherche contourne ce cas. Les liens vers une adresse IP dans un résultat de recherche ou sur la page d’un autre site ne sont jamais enregistrés. Ne sont pas couverts : un site qui stocke le texte qu’on lui envoie et l’affiche sur une page ultérieure, et un site qui lit une requête non ASCII dans un jeu de caractères hérité ou qui convertit un hôte internationalisé selon d’anciennes règles (<code>ß</code> en <code>ss</code>). Le mode <code>record</code> consigne chaque refus envisagé (l’hôte seul) puis récupère quand même ; <code>off</code>, la valeur par défaut, ignore la règle. Le registre des liens est conservé en mémoire par conversation : une session de chat, un canal ou une salle de webhook, un identifiant de session <code>/webhook</code>, ou une exécution de la CLI interactive, jusqu’à son prochain <code>/clear</code>. Un appelant <code>/webhook</code> qui envoie le <code>X-Session-Id</code> d’une session de chat de passerelle partage le registre de ce chat, y compris les hôtes que son opérateur a nommés. Une tâche A2A a son propre registre. Après un redémarrage, les liens antérieurs doivent être vus à nouveau. Ne mettez pas sur la liste les hôtes qui transmettent les données : archiveurs, proxys de traduction, raccourcisseurs d’URL, services de formulaires et de collage, et capteurs de requêtes.</p>
+<h3 id="environnement"><a class="header" href="#environnement">Environnement</a></h3>
+<p>Le bac à sable ne transmet que les variables d’environnement listées dans <code>[risk_profiles.&lt;alias&gt;].shell_env_passthrough</code>. Les secrets hérités n’atteignent pas les outils en bac à sable sauf s’ils sont explicitement transmis.</p>
+<h3 id="limites-de-processus"><a class="header" href="#limites-de-processus">Limites de processus</a></h3>
+<p>L’outil shell utilise <code>[runtime_profiles.&lt;alias&gt;].shell_timeout_secs</code> lorsque la valeur est non nulle (la valeur par défaut du profil est 60 secondes). Réglez-la sur <code>0</code> pour hériter de <code>[shell_tool].timeout_secs</code>, ou définissez la valeur du profil au délai souhaité. Les autres délais d’exécution par outil se trouvent dans le bloc de configuration propre à l’outil.</p>
+<p>Pour le runtime Docker, le délai d’expiration et l’annulation du shell suppriment le conteneur de cette invocation avant de terminer son lanceur Docker local. Le nettoyage peut prendre jusqu’à 10 secondes supplémentaires ; un échec de nettoyage est signalé, plutôt que de prétendre que le conteneur s’est arrêté. Le nettoyage d’annulation se poursuit tant que le runtime asynchrone fonctionne ; une terminaison brutale du processus ZeroClaw ne peut pas garantir le nettoyage. Un code de sortie nul issu d’une suppression forcée seule ne confirme pas la suppression : un conteneur absent n’est accepté qu’une fois son lanceur ayant fini la création. Le nettoyage géré par le runtime exige actuellement une sandbox qui autorise explicitement le nettoyage dans la même frontière d’hôte non confinée que le lanceur. La fabrique de production ne sélectionne pas toujours <code>NoopSandbox</code> : <code>sandbox_backend = "auto"</code> peut sélectionner une sandbox d’hôte confinante sous Linux ou macOS. Associer cette sandbox au nettoyage géré par le runtime est refusé avant le lancement du lanceur ; le nettoyage ne contourne pas la sandbox sélectionnée.</p>
+<p>Avec <code>[runtime] kind = "docker"</code> et <code>sandbox_backend = "docker"</code>, la fabrique utilise la frontière de conteneur du runtime (<code>docker-runtime</code>) et n’ajoute pas de second conteneur de sandbox. Désactiver l’enveloppe supplémentaire avec <code>sandbox_enabled = false</code> ou <code>sandbox_backend = "none"</code>, ou revenir à <code>docker-runtime</code> lorsqu’aucun backend d’hôte n’est disponible, conserve aussi cette frontière de conteneur. Ces cas utilisent <code>NoopSandbox</code> pour l’enveloppe d’hôte et autorisent le nettoyage. Les limites propres à Docker (mémoire, CPU) se trouvent dans <code>[runtime.docker]</code> lorsque le type de runtime de l’agent est défini sur <code>docker</code>.</p>
+<h3 id="binaire-du-shell"><a class="header" href="#binaire-du-shell">Binaire du shell</a></h3>
+<p>Lorsque <code>[runtime].shell</code> n’est pas défini, le runtime natif détecte une valeur par défaut selon la plateforme. Sous Windows, il essaie <code>pwsh</code>, puis <code>powershell</code>, puis <code>cmd.exe</code>. Sous macOS, il utilise d’abord le shell de connexion passwd de l’utilisateur courant, puis essaie <code>zsh</code>, <code>bash</code> et <code>/bin/sh</code>. Sous Linux, il utilise d’abord le shell de connexion passwd, puis essaie <code>bash</code>, <code>zsh</code> et <code>/bin/sh</code>. Sous Android, la valeur reste fixée à <code>/system/bin/sh</code>. Définissez <code>[runtime].shell</code> pour choisir explicitement un interpréteur :</p>
+<pre><code class="language-toml">[runtime]
+shell = "bash"      # se résout via PATH, ou utilisez un chemin absolu
+</code></pre>
+<p>Sous Unix, les shells compatibles POSIX sont appelés sous la forme <code>&lt;shell&gt; -c "&lt;command&gt;"</code>. <code>powershell</code>/<code>pwsh</code> sélectionnent la syntaxe et la politique PowerShell sur chaque hôte de bureau pris en charge et s’exécutent sous la forme <code>&lt;interpreter&gt; -NoProfile -NonInteractive -Command &lt;command&gt;</code>, de sorte que les scripts de profil ne peuvent pas redéfinir des commandes en contournant la politique et que les invites ne peuvent pas bloquer l’exécution. La valeur doit être soit un nom de commande simple trouvé dans <code>PATH</code> (par ex. <code>"bash"</code> ou <code>"pwsh"</code>), soit un chemin absolu vers un exécutable (par ex. <code>"/bin/bash"</code>) ; la validation de la configuration rejette les valeurs vides et les chemins relatifs contenant des séparateurs (par ex. <code>"./sh"</code>, <code>"bin/sh"</code>). Avant le lancement, ZeroClaw canonicalise à nouveau un chemin de shell absolu pour chaque commande et résout un nom simple par rapport au <code>PATH</code> effectif lorsqu’un est fourni ; une factory d’exécution peut résoudre et conserver plus tôt le lanceur canonique d’un nom simple, tandis que les autres chemins utilisent la résolution conservée ou celle de l’environnement lors de la préparation de la commande. La cible doit être un fichier exécutable ordinaire, et tout échec fait remonter une erreur depuis la construction de l’exécution ou la préparation de la commande, avant toute exécution. La configuration explicite prime sur la détection par défaut. La recherche du shell de connexion Unix utilise <code>getpwuid_r</code> ; en cas d’échec ou si elle désigne un exécutable indisponible, l’ordre de repli propre à la plateforme est utilisé. Si un <code>PATH</code> injecté omet un nom simple par défaut sélectionné, la préparation échoue plutôt que de changer d’interpréteur.</p>
+<p>Firejail, Bubblewrap et Seatbelt de macOS remplacent la commande hôte par un lanceur de bac à sable. Lorsque l’identité de shell demandée diffère du chemin exécutable canonique, le wrapper doit préserver cette identité (par exemple, <code>sh</code> sélectionnant un applet BusyBox ou un mode de compatibilité Bash) tout en exécutant la cible canonique validée. Sous Linux, Firejail et Bubblewrap nécessitent un <code>env</code> ou <code>genv</code> compatible GNU prenant en charge <code>--argv0</code> dans les entrées absolues de <code>PATH</code> du processus hôte. ZeroClaw sonde chaque candidat pendant deux secondes au maximum ; l’assistant et ses bibliothèques doivent être accessibles à l’intérieur du bac à sable. Sur macOS, Seatbelt utilise le <code>/bin/bash</code> du système avec un trampoline <code>exec -a</code> fixe, de sorte qu’une installation séparée de GNU coreutils n’est pas requise. Le trampoline transmet l’identité demandée et les arguments de commande comme arguments de processus, et non sous forme de code shell interpolé. ZeroClaw n’élargit pas l’accès au système de fichiers et ne revient pas à une commande non sandboxée lorsqu’un assistant requis ne peut pas être exécuté. La recherche de l’assistant hôte sous Linux n’utilise pas la surcouche d’environnement réservée à la TUI.</p>
+<p>Pour ces lancements enveloppés préservant l’identité, les chemins de shell canoniques contenant <code>=</code> restent rejetés ; sous Linux, <code>env</code> interpréterait de tels opérandes comme des affectations de variables d’environnement. Les chemins d’assistants Linux contenant <code>=</code> sont rejetés pour la même raison, et un assistant manquant ou non pris en charge produit une erreur de préparation. L’exécution native directe, Landlock et la sélection séparée du shell dans le conteneur Docker ne nécessitent pas d’assistant d’identité sur l’hôte.</p>
+<p>Sous <strong>Windows</strong>, la valeur sélectionne la famille d’interpréteurs d’après le nom de son fichier :</p>
+<pre><code class="language-toml">[runtime]
+shell = "pwsh"        # PowerShell 7+   -&gt; pwsh -NoProfile -NonInteractive -Command &lt;cmd&gt;
+# shell = "powershell"  # Windows PowerShell 5.x
+# shell = "cmd"         # cmd.exe /C "&lt;cmd&gt;" explicite
+</code></pre>
+<p><code>powershell</code> et <code>pwsh</code> (sous forme de nom simple résolu via <code>PATH</code>, ou de chemin absolu tel que <code>"C:\\Program Files\\PowerShell\\7\\pwsh.exe"</code>) s’exécutent via PowerShell ; toute autre valeur explicite s’exécute via <code>cmd.exe /C</code>, conformément au comportement historique. Seule une valeur vide ou composée uniquement d’espaces est rejetée sous Windows ; l’interpréteur est localisé au moment du lancement.</p>
+<p>L’outil shell, les outils de compétences basés sur le shell et les tâches shell exécutées par cron ou par le planificateur utilisent tous cette sélection de l’environnement d’exécution. L’environnement d’exécution indique également le dialecte du shell à la politique de sécurité, afin que celle-ci valide le même langage que celui qui sera utilisé pour exécuter la commande.</p>
+<p>Les shells POSIX divergent sur quelques formes qui déterminent où se termine le corps d’un heredoc ou si un texte est exécuté comme commande : bash développe un délimiteur <code>&lt;&lt;$'EOF'</code>, joint une ligne du corps se terminant par une barre oblique inverse à son terminateur, et lit <code>((x &lt;&lt; 1))</code> comme une expression arithmétique, tandis que dash termine ce heredoc à une ligne <code>$EOF</code> littérale, ne joint pas le terminateur, et exécute <code>((...))</code> comme des sous-shells imbriqués. La politique de sécurité ne lit les commandes selon la grammaire de bash que lorsqu’elle peut déterminer que c’est bash qui les exécute : le runtime est natif, le <code>[runtime].shell</code> configuré (ou la valeur par défaut détectée) est un chemin absolu qui se canonicalise vers un exécutable nommé <code>bash</code> (comme <code>/bin/bash</code>, ou <code>/bin/sh</code> lié à bash), et le bac à sable du profil de risque ne peut pas être un conteneur. Un nom nu tel que <code>bash</code> ne compte pas, car il se résout selon le <code>PATH</code> avec lequel la commande s’exécute, et une TUI connectée transmet le sien. <code>auto</code> est considéré comme pouvant être un conteneur, car il peut sélectionner Docker, qui exécute le programme de son image au nom ou chemin configuré. Dans tous les autres cas, y compris le runtime Docker, la politique refuse les formes que les shells lisent différemment. Un délimiteur <code>$'...'</code> dont les échappements ont changé de sens entre les versions de bash (<code>\c</code>, <code>\u</code>, <code>\U</code>) est également refusé pour bash.</p>
+<p>La même sélection d’environnement d’exécution est communiquée au modèle. La ligne <code>## Runtime</code> de l’invite système contient un champ <code>Shell:</code> qui nomme l’interpréteur configuré (<code>bash</code>, <code>zsh</code>, <code>pwsh</code>, <code>powershell</code>, <code>cmd</code>) et, lorsqu’un outil enregistré accepte une commande rédigée par le modèle (<code>shell</code>, <code>cron_add</code>, <code>cron_update</code>, <code>schedule</code>), une section <code>## Shell</code> répertorie les formes de commande acceptées par ce dialecte, afin que le modèle écrive <code>Get-ChildItem</code> sous PowerShell et <code>dir /a</code> sous <code>cmd.exe</code> au lieu de deviner à partir du nom du système d’exploitation. Les deux proviennent du même adaptateur qui construit la commande, de sorte que le shell indiqué ne puisse pas diverger de celui qui est exécuté. Les environnements d’exécution sans accès au shell (tels que WASM) omettent les deux. Les recommandations de suppression dans la section de sécurité suivent également le dialecte : <code>trash</code> n’est suggéré que là où il existe.</p>
+<p>La politique PowerShell accepte une grammaire bornée : invocations de commandes simples, arguments simples ou entre guillemets, et pipelines. Les lectures de variables simples, comme <code>$PSHOME</code> et <code>$PSVersionTable.PSVersion</code>, se limitent à une commande <code>Write-Output</code>/<code>echo</code> autonome, afin qu’elles ne puissent pas masquer des chemins de système de fichiers aux commandes suivantes. Les expressions et les formes d’invocation alternatives, y compris les sous-expressions, les parenthèses, les blocs de script, les littéraux de type et appels de méthodes statiques, les opérateurs d’appel, les redirections, les séparateurs d’instructions, les échappements par accent grave, les variables à portée comme <code>$env:NAME</code>, les chemins de fournisseur PowerShell, l’exécution directe de scripts et les interpréteurs de commandes imbriqués, sont classés à haut risque. Les noms de commandes propres à PowerShell ne sont pas ajoutés à la liste d’autorisation par défaut commune à tous les dialectes. Ajoutez les cmdlets dont vous avez besoin dans <code>allowed_commands</code> ; la liste d’autorisation décide si une commande peut s’exécuter, mais <code>block_high_risk_commands</code> bloque une commande à haut risque quelle que soit la liste, si bien qu’une cmdlet inconnue exige aussi <code>block_high_risk_commands = false</code> avant que s’appliquent les portes d’approbation restantes. Activer <code>"*"</code> avec l’approbation correspondante et les réglages de haut risque est l’autre option. Les cmdlets de mutation connues suivent les portes d’approbation de risque moyen et élevé ; les commandes nues inconnues et les cmdlets <code>Verb-Noun</code> sont à haut risque par défaut.</p>
+<p><code>cmd.exe</code> cherche un nom de commande nu dans son répertoire de travail avant <code>PATH</code>, en essayant chaque extension de <code>PATHEXT</code>, si bien qu’un <code>git.bat</code> écrit dans l’espace de travail s’exécuterait à la place du <code>git</code> autorisé. Trois règles ferment cette faille sous Windows. Chaque processus de shell Windows lancé par ZeroClaw porte <code>NoDefaultCurrentDirectoryInExePath=1</code>, ce qui fait que <code>cmd.exe</code> ignore le répertoire de travail pour les noms nus ; les processus enfants PowerShell le portent aussi, afin qu’un <code>cmd /c</code> imbriqué en hérite, et l’outil shell ainsi que les outils de compétence adossés à un shell le conservent lorsqu’ils reconstruisent l’environnement de l’enfant. Sous les deux dialectes Windows, un exécutable de forme chemin (<code>.\tools\git.exe</code>, <code>tools\git.exe</code>, <code>C:\tools\git.exe</code>) n’est admis que par une entrée <code>allowed_commands</code> qui écrit ce même chemin, ou par <code>"*"</code> : une entrée nue comme <code>git</code> désigne le programme que <code>PATH</code> résout et ne correspond jamais à un chemin. Sous <code>cmd.exe</code>, une commande nue est aussi refusée lorsqu’un fichier de même nom avec une extension de <code>PATHEXT</code> se trouve dans le répertoire où le shell démarre, qui est l’espace de travail pour le shell et les outils de compétence, et le répertoire de données pour les tâches cron ; le refus nomme le fichier. Les commandes que <code>cmd.exe</code> implémente lui-même, comme <code>echo</code> et <code>dir</code>, sont exemptées, car il les exécute avant de chercher un fichier quelconque. Pour exécuter volontairement un script de l’espace de travail sous <code>cmd.exe</code>, invoquez-le sous la forme <code>.\name.cmd</code> et ajoutez ce chemin à <code>allowed_commands</code> ; le refus existant de la politique PowerShell pour les fichiers <code>.bat</code> et <code>.cmd</code> reste applicable.</p>
+<p>Les tâches shell Cron héritent du périmètre d’exécution global lors de la validation comme de l’exécution. Les tâches natives utilisent le shell natif configuré, tandis que les tâches Docker s’exécutent avec l’image, le montage, le réseau, le processeur, la mémoire et les paramètres de racine en lecture seule configurés. Une entrée Cron stocke la commande, et non un environnement d’exécution ou un dialecte copié. Ainsi, après qu’un rechargement du daemon a recréé l’ordonnanceur et le registre d’outils, les tâches existantes utilisent la configuration <code>[runtime]</code> nouvellement chargée lors de leur prochaine exécution. Les exécutions Cron planifiées sont revalidées et ne sont jamais préapprouvées.</p>
+<p>Ne s’applique qu’au type d’exécution natif. Docker utilise le shell de son conteneur, et Android (toujours <code>/system/bin/sh</code>) ignore ce paramètre et ne le valide pas.</p>
+<h2 id="notes-par-backend"><a class="header" href="#notes-par-backend">Notes par backend</a></h2>
+<h3 id="landlock"><a class="header" href="#landlock">Landlock</a></h3>
+<p>Le chemin natif Linux. Zéro configuration, imposé par le noyau, très faible surcharge. Nécessite le noyau 5.13+.</p>
+<p>Limitations :</p>
+<ul>
+<li>Pas de confinement réseau : Landlock contrôle uniquement l’accès au système de fichiers.</li>
+<li>Les refus <code>forbidden_paths</code> et <code>sandbox_policy</code> ne sont pas encore transmis à Landlock (voir la matrice d’application ci-dessus). Le confinement du système de fichiers appliqué par le noyau de Landlock est une liste d’autorisation fixe, indépendante de ces champs : lecture et écriture dans l’espace de travail, lecture et écriture dans <code>/tmp</code>, lecture seule pour <code>/usr</code> et <code>/bin</code>. Tout le reste est refusé par le noyau, quelle que soit la configuration <code>forbidden_paths</code> ou <code>sandbox_policy</code>.</li>
+</ul>
+<h3 id="bubblewrap-bwrap"><a class="header" href="#bubblewrap-bwrap">Bubblewrap (<code>bwrap</code>)</a></h3>
+<p>Bac à sable basé sur les espaces de noms utilisateur, issu de Flatpak. Restreint l’accès au système de fichiers et s’exécute sans accès réseau. Nécessite que <code>bubblewrap</code> soit installé.</p>
+<div class="os-tabs-src">
+<h4 id="debianubuntu"><a class="header" href="#debianubuntu">Debian/Ubuntu</a></h4>
+<pre><code class="language-sh">sudo apt install bubblewrap
+</code></pre>
+<h4 id="arch"><a class="header" href="#arch">Arch</a></h4>
+<pre><code class="language-sh">sudo pacman -S bubblewrap
+</code></pre>
+<h4 id="fedora"><a class="header" href="#fedora">Fedora</a></h4>
+<pre><code class="language-sh">sudo dnf install bubblewrap
+</code></pre>
+</div>
+
+<h3 id="firejail"><a class="header" href="#firejail">Firejail</a></h3>
+<p>Sandbox basé sur SUID. Plus ancien mais largement disponible.</p>
+<div class="os-tabs-src">
+<h4 id="sh"><a class="header" href="#sh">sh</a></h4>
+<pre><code class="language-sh">sudo apt install firejail
+</code></pre>
+</div>
+
+<p>Le profil par défaut de Firejail est assez permissif, et ZeroClaw l’ignore avec <code>--noprofile</code>, en passant à la place un ensemble explicite d’options.</p>
+<h3 id="docker"><a class="header" href="#docker">Docker</a></h3>
+<p>Fonctionne partout où Docker est disponible. Le type de runtime Docker (<code>[runtime] kind = "docker"</code>) exécute chaque invocation de shell dans un conteneur éphémère ; consultez le bloc <code>[runtime.docker]</code> ci-dessus pour les contrôles d’image et de ressources. <code>git_operations</code> ne s’exécute pas dans ce conteneur : les commandes Git classées comme écriture sont rejetées pour le runtime Docker, tandis que les commandes classées comme lecture conservent leur isolation de lecture existante côté hôte. Utilisez l’outil shell pour les commandes Git qui doivent s’exécuter dans le conteneur.</p>
+<div class="os-tabs-src">
+<h4 id="sh-1"><a class="header" href="#sh-1">sh</a></h4>
+<pre><code class="language-sh">docker build -t zeroclaw-sandbox:local dev/sandbox/   # créer l'image de la boîte à outils groupée
+</code></pre>
+</div>
+
+<p>Points forts : isolation robuste, fonctionne sur n’importe quel système d’exploitation. Points faibles : coût de démarrage du conteneur à chaque invocation (100–500 ms). Idéal pour les déploiements en production où cette surcharge est acceptable.</p>
+<h3 id="ceinture-de-sécurité-macos"><a class="header" href="#ceinture-de-sécurité-macos">Ceinture de sécurité (macOS)</a></h3>
+<p>Sandbox macOS natif (<code>sandbox-exec</code>). Les profils sont au format SBPL : ZeroClaw en intègre un pour les exécutions d’outils. Fonctionne sur macOS 10.11+.</p>
+<p>Une erreur « Operation not permitted » signifie que le profil actif a refusé une opération ; elle ne démontre pas que l’outil de la CLI est incompatible avec Seatbelt. Vérifiez le chemin refusé et le profil de risque effectif avant de modifier l’accès au système de fichiers.</p>
+<p>Le profil autorise la lecture d’une courte liste d’autorisation de fichiers de configuration de la chaîne d’outils sous le répertoire personnel du compte courant résolu (<code>~/.cargo</code>, <code>~/.rustup</code>, <code>~/.nvm</code> et <code>~/.gitconfig</code>), avec <code>~/.cargo/credentials*</code> et les chemins interdits configurés refusés ensuite. Il résout HOME et les chemins exclus avant de construire ces règles. Les autres fichiers de configuration sous le répertoire personnel (le répertoire d’installation de ZeroClaw, <code>~/.docker</code>, <code>~/.kube</code>, <code>~/.npmrc</code>, les historiques de shell et les magasins d’identifiants similaires) restent fermés. Les quatre arborescences autorisées sont lisibles en entier ; un secret qui y est stocké relève donc de l’autorisation : un <code>npmrc</code> global géré par nvm sous <code>~/.nvm/versions/node/&lt;v&gt;/etc/</code>, ou un jeton <code>http.extraHeader</code> / <code>url.insteadOf</code> dans <code>~/.gitconfig</code>. Les fichiers <code>~/.cargo/credentials</code> et <code>~/.cargo/credentials.toml</code> de Cargo sont refusés explicitement. Les racines de l’espace de travail et les racines configurées explicitement en lecture-écriture, en lecture seule et en écriture seule conservent leurs droits actuels. Les ouvertures de fichiers internes d’un programme sont vérifiées par Seatbelt, même lorsque sa ligne de commande ne nomme pas ces fichiers.</p>
+<h3 id="none"><a class="header" href="#none"><code>none</code></a></h3>
+<p>Aucun sandboxing. Les outils s’exécutent avec tous les privilèges de l’utilisateur du service ZeroClaw. C’est ce que le mode YOLO permet. Bruyant, évident, intentionnel.</p>
+<h2 id="dépannage"><a class="header" href="#dépannage">Dépannage</a></h2>
+<ul>
+<li><strong>Aucun sandbox n’est actif</strong> : vérifiez <code>zeroclaw service status</code> et le journal. La sélection enregistre le backend retenu (« Landlock sandbox enabled (Linux kernel 5.13+) », « No sandbox backend available, using application-layer security »), et un backend demandé explicitement mais indisponible émet un avertissement avec son nom (« Firejail requested but not available, falling back to application-layer »). Le journal indique le résultat, et non chaque backend essayé.</li>
+<li><strong>Les outils fonctionnent en développement, mais échouent en service</strong> : l’utilisateur du service diffère souvent de l’utilisateur de la CLI. Vérifiez que les deux disposent des permissions liées au sandbox nécessaires (Landlock : aucune ; Bubblewrap : userns activé ; Docker : utilisateur du service dans le groupe <code>docker</code>).</li>
+<li><strong>Invocations d’outils lentes</strong> sur le runtime Docker : la première invocation télécharge l’image, les suivantes sont rapides. Pré-téléchargez avec <code>docker pull &lt;image&gt;</code>.</li>
+</ul>
+<h2 id="référence-du-code"><a class="header" href="#référence-du-code">Référence du code</a></h2>
+<ul>
+<li>Détection : <code>crates/zeroclaw-security/src/security/detect.rs</code></li>
+<li>Backends : <code>crates/zeroclaw-security/src/security/</code> (<code>landlock.rs</code>, <code>firejail.rs</code>, <code>bubblewrap.rs</code>, <code>docker.rs</code>, <code>seatbelt.rs</code>)</li>
+<li>Schéma : <code>RiskProfileConfig</code> et <code>DockerRuntimeConfig</code> dans <code>crates/zeroclaw-config/src/schema.rs</code></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../security/autonomy.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../security/tool-receipts.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+
+                    <footer class="pc-site-footer">
+                        <a href="https://www.zeroclaw.com/">zeroclaw.com</a>
+                    </footer>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../security/autonomy.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../security/tool-receipts.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../../_shared/theme/version-selector.js"></script>
+        <script src="../../../_shared/theme/lang-switcher.js"></script>
+        <script src="../../../_shared/theme/pc-enhance.js"></script>
+        <script src="../../../_shared/mermaid.min.js"></script>
+        <script src="../../../_shared/mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

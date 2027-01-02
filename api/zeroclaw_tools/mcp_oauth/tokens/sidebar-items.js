@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TokenErrorKind"],"fn":["bearer_header_value","exchange_code","refresh_tokens"],"struct":["TokenEndpointError"],"type":["TokenSet"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TranscriptionFailure"],"fn":["build_channel_transcription_manager","extension_for_audio_mime","failure_kind","manager_from_snapshot","mime_for_audio"],"mod":["live"],"struct":["AssemblyAiProvider","DeepgramProvider","GoogleSttProvider","GroqProvider","LocalWhisperProvider","OpenAiWhisperProvider","TranscriptionManager"]};

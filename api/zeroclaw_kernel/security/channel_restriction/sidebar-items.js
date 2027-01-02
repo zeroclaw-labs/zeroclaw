@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DETACHED_WORK_TOOLS"],"fn":["active_channel_tool_restriction","active_restriction_excludes","exclude_wrappers_of_excluded","merge_active_channel_restriction","with_channel_tool_restriction","with_inherited_channel_tool_restriction"]};

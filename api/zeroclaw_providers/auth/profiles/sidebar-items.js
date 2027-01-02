@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["REQUIRES_ENCRYPTED_STORAGE"],"enum":["AuthProfileKind"],"fn":["profile_id"],"struct":["AuthProfile","AuthProfilesData","AuthProfilesStore","TokenSet"]};

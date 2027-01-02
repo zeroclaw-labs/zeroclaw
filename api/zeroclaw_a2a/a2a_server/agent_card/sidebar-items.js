@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["static_card_producer"],"struct":["StaticAgentCard"],"trait":["AgentCardProducer"]};

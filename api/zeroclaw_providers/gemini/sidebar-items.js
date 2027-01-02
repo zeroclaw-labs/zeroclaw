@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["files_api"],"struct":["GeminiBuilder","GeminiModelProvider"]};

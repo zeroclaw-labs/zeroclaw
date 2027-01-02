@@ -1,0 +1,529 @@
+<!DOCTYPE HTML>
+<html lang="ja" class="default-dark sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>サンドボックス化 - ZeroClaw Docs</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="ランタイムは、ツールの呼び出しを OS…">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../../../_shared/favicon.svg">
+        <link rel="shortcut icon" href="../../../_shared/favicon.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../../../_shared/css/chrome.css">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets (pc-themes.css generated; ordered first) -->
+        <link rel="stylesheet" href="../../../_shared/theme/pc-themes.css">
+        <link rel="stylesheet" href="../../../_shared/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "default-dark";
+            const default_dark_theme = "default-dark";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-37197384.js"></script>
+        <script>
+            // Persist sidebar fold state across navigations. mdBook's toc.js
+            // expands only the active page's ancestor chain on every load,
+            // collapsing every other section the reader opened. Wrap the
+            // scrollbox element's connectedCallback so saved state is applied
+            // synchronously at the end of its own render — same paint, no
+            // flicker — and record state whenever a fold is toggled.
+            (function () {
+                var KEY = 'pc-sidebar-folds';
+                var proto = window.MDBookSidebarScrollbox
+                    && window.MDBookSidebarScrollbox.prototype;
+                var ce = window.customElements
+                    && window.customElements.get('mdbook-sidebar-scrollbox');
+                proto = (ce && ce.prototype) || proto;
+                if (!proto || proto.__pcFolds) { return; }
+                proto.__pcFolds = true;
+
+                function read() {
+                    try { return JSON.parse(localStorage.getItem(KEY)) || {}; }
+                    catch (e) { return {}; }
+                }
+                function write(s) {
+                    try { localStorage.setItem(KEY, JSON.stringify(s)); }
+                    catch (e) { /* storage unavailable */ }
+                }
+                function foldables(box) {
+                    return Array.prototype.filter.call(
+                        box.querySelectorAll('li.chapter-item'),
+                        function (li) {
+                            return li.querySelector(':scope > .chapter-link-wrapper > a.chapter-fold-toggle');
+                        }
+                    );
+                }
+                function keyFor(li) {
+                    var wrap = li.querySelector(':scope > .chapter-link-wrapper');
+                    if (!wrap) { return null; }
+                    var link = wrap.querySelector(':scope > a[href]');
+                    if (link) { return 'h:' + link.getAttribute('href'); }
+                    var strong = wrap.querySelector(':scope > span strong, :scope > a strong');
+                    return strong ? 'n:' + strong.textContent.trim() : null;
+                }
+                function applyState(box) {
+                    var state = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k == null || !(k in state)) { return; }
+                        // Never collapse the section holding the active page.
+                        if (!state[k] && li.querySelector('a.active')) { return; }
+                        li.classList.toggle('expanded', !!state[k]);
+                    });
+                }
+                function recordState(box) {
+                    var s = read();
+                    foldables(box).forEach(function (li) {
+                        var k = keyFor(li);
+                        if (k != null) { s[k] = li.classList.contains('expanded'); }
+                    });
+                    write(s);
+                }
+
+                var origConnected = proto.connectedCallback;
+                proto.connectedCallback = function () {
+                    if (origConnected) { origConnected.call(this); }
+                    var box = this;
+                    applyState(box);
+                    box.addEventListener('click', function (e) {
+                        if (!e.target.closest('a.chapter-fold-toggle, .chapter-link-wrapper')) {
+                            return;
+                        }
+                        requestAnimationFrame(function () { recordState(box); });
+                    });
+                };
+            })();
+        </script>
+<!-- seo:start -->
+        <link rel="canonical" href="https://docs.zeroclaw.com/stable/ja/security/sandboxing.html">
+        <meta property="og:type" content="article">
+        <meta property="og:site_name" content="ZeroClaw Docs">
+        <meta property="og:title" content="サンドボックス化 - ZeroClaw Docs">
+        <meta property="og:description" content="ランタイムは、ツールの呼び出しを OS…">
+        <meta property="og:url" content="https://docs.zeroclaw.com/stable/ja/security/sandboxing.html">
+        <meta name="twitter:card" content="summary">
+        <meta name="twitter:title" content="サンドボックス化 - ZeroClaw Docs">
+        <meta name="twitter:description" content="ランタイムは、ツールの呼び出しを OS…">
+        <!-- seo:end -->
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('default-dark')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed.
+             The user's saved preference (mdbook-sidebar) wins at every width so
+             navigating between pages never collapses an open sidebar. Only when
+             no preference is stored do we pick a width-based default, and only a
+             genuinely narrow (phone) viewport defaults to hidden. -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+            if (sidebar !== 'visible' && sidebar !== 'hidden') {
+                sidebar = document.body.clientWidth >= 768 ? 'visible' : 'hidden';
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                sidebar_toggle.checked = false;
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <!-- PC_THEME_LIST_START: generated from themes.json by `cargo xtask mdbook themes`; do not edit between markers -->
+                            <li role="none" class="pc-theme-group">Dark</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0c0e12;--s1:#38bdf8;--s2:#7dd3fc;--s3:#9aa0aa"></span><span class="pc-theme-name">Operator Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-ayu-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e14;--s1:#39bae6;--s2:#d2a6ff;--s3:#ffb454"></span><span class="pc-theme-name">Ayu Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-mocha"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e2e;--s1:#89b4fa;--s2:#cba6f7;--s3:#f9e2af"></span><span class="pc-theme-name">Catppuccin Mocha</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-cobalt2"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#193549;--s1:#ffc600;--s2:#ff9d00;--s3:#80ffbb"></span><span class="pc-theme-name">Cobalt2</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-code-red"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#160a0a;--s1:#ff3b3b;--s2:#ff8a5c;--s3:#ffb454"></span><span class="pc-theme-name">Code Red</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1e1e24;--s1:#22d3ee;--s2:#a78bfa;--s3:#f59e0b"></span><span class="pc-theme-name">Default Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-icy-blue"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#080e18;--s1:#64c8ff;--s2:#b48cff;--s3:#ffdc50"></span><span class="pc-theme-name">Icy Blue</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-dracula"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282a36;--s1:#bd93f9;--s2:#ff79c6;--s3:#50fa7b"></span><span class="pc-theme-name">Dracula</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2d353b;--s1:#a7c080;--s2:#83c092;--s3:#dbbc7f"></span><span class="pc-theme-name">Everforest Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#100f0f;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282828;--s1:#83a598;--s2:#d3869b;--s3:#fabd2f"></span><span class="pc-theme-name">Gruvbox Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hacker-green"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#0a0e0a;--s1:#00ff41;--s2:#00cc33;--s3:#008f11"></span><span class="pc-theme-name">Hacker Green</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-hazard"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#16140a;--s1:#ffd60a;--s2:#ffb454;--s3:#ff8a5c"></span><span class="pc-theme-name">Hazard</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#ffffff;--s2:#ff00ff;--s3:#ffff00"></span><span class="pc-theme-name">High Contrast Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-dragon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#181616;--s1:#8ba4b0;--s2:#a292a3;--s3:#c4b28a"></span><span class="pc-theme-name">Kanagawa Dragon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-wave"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1f1f28;--s1:#7e9cd8;--s2:#957fb8;--s3:#e6c384"></span><span class="pc-theme-name">Kanagawa Wave</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#212121;--s1:#89ddff;--s2:#c792ea;--s3:#ffcb6b"></span><span class="pc-theme-name">Material Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-monokai"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#272822;--s1:#f92672;--s2:#a6e22e;--s3:#e6db74"></span><span class="pc-theme-name">Monokai</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-night-owl"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#011627;--s1:#82aaff;--s2:#c792ea;--s3:#addb67"></span><span class="pc-theme-name">Night Owl</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#2e3440;--s1:#88c0d0;--s2:#81a1c1;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oled-black"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#000000;--s1:#22d3ee;--s2:#8b5cf6;--s3:#10b981"></span><span class="pc-theme-name">OLED Black</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-oxocarbon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#161616;--s1:#3ddbd9;--s2:#78a9ff;--s3:#42be65"></span><span class="pc-theme-name">Oxocarbon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#282c34;--s1:#61afef;--s2:#c678dd;--s3:#e5c07b"></span><span class="pc-theme-name">One Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#191724;--s1:#ebbcba;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-moon"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#232136;--s1:#ea9a97;--s2:#c4a7e7;--s3:#f6c177"></span><span class="pc-theme-name">Rosé Pine Moon</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-dark"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#002b36;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Dark</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#1a1b26;--s1:#7aa2f7;--s2:#bb9af7;--s3:#e0af68"></span><span class="pc-theme-name">Tokyo Night</span></button></li>
+                            <li role="none" class="pc-theme-group">Light</li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-operator-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#0284c7;--s2:#0ea5e9;--s3:#475569"></span><span class="pc-theme-name">Operator Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-catppuccin-latte"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eff1f5;--s1:#1e66f5;--s2:#8839ef;--s3:#df8e1d"></span><span class="pc-theme-name">Catppuccin Latte</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-default-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f4f4f5;--s1:#22d3ee;--s2:#8b5cf6;--s3:#f59e0b"></span><span class="pc-theme-name">Default Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-everforest-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#8da101;--s2:#35a77c;--s3:#dfa000"></span><span class="pc-theme-name">Everforest Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-flexoki-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fffcf0;--s1:#ce5d97;--s2:#879a39;--s3:#da702c"></span><span class="pc-theme-name">Flexoki Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-gruvbox-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fbf1c7;--s1:#076678;--s2:#8f3f71;--s3:#b57614"></span><span class="pc-theme-name">Gruvbox Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-high-contrast-white"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#ffffff;--s1:#000000;--s2:#600080;--s3:#806000"></span><span class="pc-theme-name">High Contrast White</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-kanagawa-lotus"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#f2ecbc;--s1:#4d699b;--s2:#b35b79;--s3:#836f4a"></span><span class="pc-theme-name">Kanagawa Lotus</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-material-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#6182b8;--s2:#7c4dff;--s3:#f76d47"></span><span class="pc-theme-name">Material Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-nord-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#eceff4;--s1:#5e81ac;--s2:#88c0d0;--s3:#a3be8c"></span><span class="pc-theme-name">Nord Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-one-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fafafa;--s1:#4078f2;--s2:#a626a4;--s3:#c18401"></span><span class="pc-theme-name">One Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-rose-pine-dawn"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#faf4ed;--s1:#d7827e;--s2:#907aa9;--s3:#ea9d34"></span><span class="pc-theme-name">Rosé Pine Dawn</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-solarized-light"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#fdf6e3;--s1:#268bd2;--s2:#2aa198;--s3:#b58900"></span><span class="pc-theme-name">Solarized Light</span></button></li>
+                            <li role="none" class="pc-theme-item"><button role="menuitem" class="theme" id="mdbook-theme-tokyo-night-day"><span class="pc-theme-swatch" aria-hidden="true" style="--s0:#e1e2e7;--s1:#2e7de9;--s2:#9854f1;--s3:#8c6c3e"></span><span class="pc-theme-name">Tokyo Night Day</span></button></li>
+                            <!-- PC_THEME_LIST_END -->
+                        </ul>
+                    </div>
+
+                    <h1 class="menu-title">ZeroClaw Docs</h1>
+
+                    <div class="right-buttons">
+                        <a href="https://github.com/zeroclaw-labs/zeroclaw" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://discord.gg/tQ88WUkPyJ" title="Join our Discord" aria-label="Join our Discord" rel="external noopener" target="_blank">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <aside id="pc-page-toc" class="pc-page-toc" aria-label="On this page"></aside>
+                    <main>
+                        <h1 id="サンドボックス化"><a class="header" href="#サンドボックス化">サンドボックス化</a></h1>
+<p>ランタイムは、ツールの呼び出しを OS レベルのサンドボックスでラップでき、ファイルシステムへのアクセスをワークスペースに制限し、親プロセスのシークレットへのアクセスを除去します。これは自律性システムやコマンドの許可リストとは異なります。それらはツールが実行可能かどうかを判断する_ポリシー_層であるのに対し、サンドボックスは実行中のツールが実際に実行された場合に何にアクセスできるかを制限する_メカニズム_層です。</p>
+<p>サンドボックス設定はリスクプロファイル上に存在します。各エージェントは <code>agents.&lt;alias&gt;.risk_profile</code> を介してリスクプロファイルを参照し、エージェントのサンドボックスの有効化/バックエンドはそのプロファイルから読み込まれます。</p>
+<p><strong>CLI モデルプロバイダー（例: <code>grok_cli</code>）:</strong> 外部 CLI は ZeroClaw のネイティブなツール承認フローの対象外です。上記のリスクプロファイルによるサンドボックス化では、外部 CLI を隔離できません。そのため、<code>grok_cli</code> ACP プロバイダーはデフォルトで <code>--sandbox strict</code>、<code>--permission-mode dontAsk</code>、および空の組み込みツールセットを注入し、ACP の権限リクエストを拒否します（CLI が <code>reject_once</code> を提供する場合はそれを選択し、それ以外の場合はリクエストをキャンセルします）。エイリアスの <code>extra_args</code> に明示的なバイパスフラグを指定すると、代わりにリクエストの <code>allow_once</code> オプションが選択されます。これは、Grok のアクティブな OS サンドボックスを無効にしたり、その拒否ルールを上書きしたりするものではありません。その他の権限モードでは、引き続きフェイルクローズになります。<a href="../providers/catalog.html#grok-build-cli-slot-grok_cli">カタログ → Grok Build CLI</a> を参照してください。</p>
+<p><code>sandbox_enabled = false</code>（または <code>sandbox_backend = "none"</code>）を指定すると、プロファイルに追加された OS レベルのサンドボックスラッパーが無効になります。ネイティブランタイムでは、これによりツールは OS サンドボックスなしで実行されます。<code>[runtime] kind = "docker"</code> の場合、Docker ランタイムは引き続きコンテナー境界として機能し、<code>docker-runtime</code> として報告されます。これらの設定により、ランタイム自体の <code>docker run</code> を 2 つ目のサンドボックスコンテナーでラップすることが防止されます。リスクプロファイルを構成の残りの部分に組み込む方法については、正式な <a href="../providers/configuration.html#minimal-working-example">最小限の動作例</a> を参照してください。</p>
+<h2 id="自動検出"><a class="header" href="#自動検出">自動検出</a></h2>
+<p><code>sandbox_backend = "auto"</code> は、サンドボックス作成時にバックエンドを解決します。解決順序は、プラットフォーム、バイナリのコンパイル時に有効化されたサンドボックス機能、そしてランタイムの種類によって決まります:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>プラットフォーム</th><th>試行順</th></tr>
+</thead>
+<tbody>
+<tr><td>Linux</td><td>Landlock（<code>sandbox-landlock</code> を付けてコンパイルした場合のみ） → Firejail</td></tr>
+<tr><td>macOS</td><td>Bubblewrap（<code>sandbox-bubblewrap</code> を指定してコンパイルした場合のみ）→ Seatbelt（<code>sandbox-exec</code>）</td></tr>
+<tr><td>Windows</td><td>OSレベルのバックエンドがありません</td></tr>
+</tbody>
+</table>
+</div>
+<p>Bubblewrapは Linux の自動検出チェーンに含まれておらず、明示的に指定した場合にのみ使用されます。LandlockとBubblewrapはコンパイル時の機能であり、その機能を有効にせずにビルドした場合、そのバックエンドは完全にスキップされます。どちらの機能も<code>default</code>機能セットにも、リリースビルドが使用する<code>dist</code>セットにも含まれていないため、標準ビルドでは Linux のリストは Firejail から始まり、macOS のリストは Seatbelt から始まります。</p>
+<p><code>auto</code> は Docker サンドボックスバックエンドを自動選択しません。<code>[runtime] kind = "native"</code>（デフォルト）の場合、デーモンに接続できても Docker は自動フォールバックの対象に含まれません。使用するには <code>sandbox_backend = "docker"</code> を設定してください。<code>kind = "docker"</code> の場合は、ランタイムコンテナ自体が境界となります。</p>
+<p>リストのいずれも利用できない場合、ネイティブランタイムでは選択は <code>none</code> で終わります。ツール呼び出しを包む OS レベルのサンドボックスはなく、上記で説明したアプリケーション層のセキュリティのみが適用されます。Docker ランタイムでは代わりに <code>docker-runtime</code> で終わり、コンテナの境界は維持されますが、2つ目のサンドボックスによるラッパーは追加されません。</p>
+<p>バックエンドを明示的に指定した場合、この一覧は順にたどられません。要求されたバックエンドがコンパイルに含まれていない、そのプラットフォームで動作しない、ランタイムの種類と互換性がない、または可用性プローブに失敗した場合、選択は次のバックエンドには進まず、直接 <code>none</code>（ネイティブ）または <code>docker-runtime</code>（Docker ランタイム）になります。</p>
+<p>バックエンドを強制的に指定するには、<code>sandbox_backend</code> にバックエンド名を設定します: <code>landlock</code>、<code>firejail</code>、<code>bubblewrap</code>、<code>docker</code>、<code>sandbox-exec</code>、または <code>none</code>。</p>
+<h2 id="サンドボックスが制限するもの"><a class="header" href="#サンドボックスが制限するもの">サンドボックスが制限するもの</a></h2>
+<h3 id="ファイルアクセス"><a class="header" href="#ファイルアクセス">ファイルアクセス</a></h3>
+<ul>
+<li><strong>読み取りアクセス</strong>: ワークスペース、<code>/usr</code>、<code>/lib</code>、<code>/etc</code>（読み取り専用）、および明示的に列挙された追加パスに制限されます。</li>
+<li><strong>書き込みアクセス</strong>: ワークスペースと <code>/tmp</code> に制限されています。</li>
+<li><strong>禁止パス</strong>: <code>[risk_profiles.&lt;alias&gt;].forbidden_paths</code> に列挙されたもの、または下の新しい <code>sandbox_policy</code> のテーブルは、現時点ではアプリケーション層で適用されます（下の<a href="#enforcement-matrix-what-actually-enforces-each-field-today">適用マトリクス</a> を参照）。OS のサンドボックスバックエンドは、まだこれらのフィールドを適用しません。例外は Seatbelt で、その独自のツールチェーンのドットファイル読み取りの付与の内側で、これらを拒否します（<a href="#seatbelt-macos">Seatbelt</a> を参照）。競合する許可と拒否のプレフィックスは、最も具体的に一致するものを優先し、同順位では拒否が勝ちます。<a href="./autonomy.html#path-rules">自律性のパスのルール</a> を参照してください。</li>
+</ul>
+<h2 id="サンドボックスのポリシーsandbox_policy"><a class="header" href="#サンドボックスのポリシーsandbox_policy">サンドボックスのポリシー（<code>sandbox_policy</code>）</a></h2>
+<p><code>[risk_profiles.&lt;alias&gt;.sandbox_policy]</code> は、ファイルシステムの制限の正規のモデルであり、同じリスクプロファイルのレガシーの <code>workspace_only</code>/<code>forbidden_paths</code>/<code>allowed_roots</code> のフィールドの上に重ねられます:</p>
+<pre><code class="language-toml">[risk_profiles.&lt;alias&gt;.sandbox_policy]
+# Read: deny-then-allow (default allow everywhere)
+deny_read  = ["~/.ssh", "~/.gnupg", "~/.aws"]
+allow_read = []               # re-allows within denied regions; a more specific allow wins, deny wins ties
+
+# Write: allow-only (default deny everywhere)
+allow_write = [".", "/tmp"]
+deny_write  = [".env"]        # exceptions within allowed; takes precedence over allow_write
+
+# Per-entry exceptions to the mandatory deny-write guardrail list below.
+# Re-permits ONLY the named file or subtree; siblings stay denied; operator
+# deny_write entries are never relaxable. A non-empty list emits a WARN.
+guardrail_exceptions = []
+</code></pre>
+<p><strong>ネットワークのフィールドはありません。</strong> <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a> に従い、<code>sandbox_policy</code> はファイルシステムのポリシーの部分です。ネットワークの形をしたキー（<code>allowed_domains</code>、<code>denied_domains</code>、<code>allow_unix_sockets</code>、生の <code>bubblewrap_args</code> のエスケープハッチ）は、受け入れて黙って無視するのではなく、未知のフィールドのエラーで <strong>解析時に拒否されます</strong>。裏で適用されないスキーマのフィールドは、フィールドがないことより悪質だからです。これらは、個別にレビューされたネットワークポリシーの RFC と、それを適用する利用側の実装とともにのみ戻ってきます。このテーブル内のどこであれ、未知のキーは解析に失敗するため、タイプミスによって制限が黙って失われることもありません。</p>
+<p><strong>優先順位</strong>: <code>allow_read</code> は、<strong>より具体的な許可パス</strong>については <code>deny_read</code> を上書きします（一致する拒否のエントリが少なくとも同じだけ具体的であれば、拒否が常に勝ちます）。<code>deny_write</code> は、より具体的な許可の例外なしに、<code>allow_write</code> を無条件に上書きします。</p>
+<p><strong>組み込みの既定のルートは同順位で負け、オペレーターのエントリはそうなりません。</strong> 既定の安全リストと既定の書き込みルートはどちらも <code>/tmp</code> を指定しているため、<em>既定の</em> 禁止ルートと同じ綴りの <code>allow_write</code> エントリは、同じ具体性では勝ちます。そうしなければ、既定値を上書きするために書かれた明示的な <code>allow_write = ["/tmp"]</code> が、その既定値によって黙って無効になってしまいます。付与よりも <em>厳密に</em> 具体的な既定のルートは、なお拒否します（<code>/etc</code> は、広い付与の下でも保護されたままです）。また、<strong>オペレーターが書いた</strong>拒否は、同順位では常に勝ちます。読み取り側では、出所によって、<code>/tmp</code> の形をした拒否エントリが既定値であるかどうかが決まります。既定の安全リストは <strong>レガシーの <code>forbidden_paths</code> のフォールバック</strong> を通じて提供されます（<code>RiskProfileConfig</code> の既定値とプリセットがそれを埋めます）。そのため、ちょうど <code>/tmp</code> にあるワークスペースは、その下でも読み取り可能なままです。明示的な <code>sandbox_policy.deny_read</code> は、<strong>どの綴りであっても（既定のエントリと同一のものを含め）</strong> オペレーターが書いたものであり、ワークスペースの付与を無効にします。</p>
+<p><strong>フィールドの有無が重要です。</strong> <code>deny_read</code>/<code>allow_read</code>/<code>allow_write</code>/<code>deny_write</code> のそれぞれは、有無を保持します。フィールドを省略すると、対応するレガシーのフィールドにフォールバックします（<code>forbidden_paths</code> は <code>deny_read</code> に、<code>allowed_roots</code> は <code>allow_read</code>/<code>allow_write</code> に対応します）。明示的な値は、空のリストであっても、またはスキーマの既定値と同じ形（<code>allow_write = [".", "/tmp"]</code>）であっても、常に無条件に優先され、レガシーのフォールバックとマージされることはありません。<code>workspace_only = true</code> は、<em>暗黙の</em> ワークスペースの付与だけを対象にします。明示的な <code>allow_write</code>（明示的な <code>[]</code> を含む）は、<code>workspace_only</code> にかかわらず権威を持ちます。ワークスペースを書き込み可能に保つには、リストに <code>"."</code> を指定してください。<code>Full</code> の自律性では、<code>workspace_only</code> は常に <code>false</code> として扱われます。エージェントごとの <code>workspace.unrestricted_filesystem</code> フラグも同じように組み合わさります。どちらも暗黙のワークスペースの範囲だけを解除し、正規の <code>deny_read</code>/<code>deny_write</code>/<code>allow_read</code>/<code>allow_write</code> を迂回することはありません。</p>
+<p><strong>必須の書き込み拒否のガードレール。</strong> <code>allow_write</code> にかかわらず、既定のパスの一覧は書き込みについて常にブロックされます。一覧全体を無効にするスイッチは、意図的に <strong>存在しません</strong>（<a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a> で却下されました。1 回の正当な書き込みを許可するために、無関係な既定の保護をすべて外すことをオペレーターに強いるためです）。この一覧には、シェルの設定（<code>.bashrc</code>、<code>.zshrc</code>、<code>.profile</code> など）、git の制御面（<code>.git/hooks/</code>、<code>.git/config</code>、<code>.gitconfig</code>、<code>.gitmodules</code>）、シークレットとエージェント制御の面（<code>.env</code>、<code>.mcp.json</code>、<code>.claude/agents/</code>）、エディターのプロジェクト制御ディレクトリ（<code>.vscode/</code>、<code>.idea/</code>）、そして ZeroClaw 自身の制御面（<code>config.toml</code>、<code>.secret_key</code>、<code>auth-profiles.json</code>、<code>IDENTITY.md</code>、<code>SOUL.md</code>、<code>shared/skills/</code>）が含まれます。</p>
+<p>ガードレールの範囲と照合は、2 つの実装が食い違わないように固定されています。エントリは、解決されたポリシーが付与するワークスペース <strong>およびその他のすべての書き込み可能なルート</strong> の下で適用されます。書き込みアクセスが無制限の場合は、<strong>どこでも</strong> 適用されます。照合は、解決されたコンポーネントに対するパスの末尾の一致です。ベアのエントリ（<code>.bashrc</code>）は、対象のルートの下にある任意の深さで、そのファイル名に一致します。ディレクトリのエントリ（末尾の <code>/</code>、たとえば <code>.git/hooks/</code>、<code>.vscode/</code>）は、そのディレクトリとそのすべての子孫を対象とします（入れ子になったリポジトリ自身の <code>.git/hooks/</code> も同じように対象になります）。<code>~/</code> で始まるエントリは、ホームからの相対の解決で展開されます。<code>path/segment</code> のエントリは、その相対的な末尾の一致だけに一致します。このスライスにはグロブの構文はありません。</p>
+<p>緩和は、<code>guardrail_exceptions</code> を通じて <strong>エントリごと</strong> に行われます。例外は同じ照合規則を使い、名指しされたファイルまたはサブツリーだけを再び許可します（<code>[".vscode/settings.json"]</code> の場合、<code>.vscode/</code> の残りは引き続き拒否されます）。オペレーターが指定した <code>deny_write</code> のエントリは絶対であり、例外では覆せません。例外が <code>deny_read</code> を弱めることは決してなく、空でない例外リストは目立つ WARN を出します。これらの既定値は、以前に成功していた書き込みをブロックすることがあるため、これは文書化された互換性の変更です。正当な書き込みがブロックされた場合のロールバックは、その特定のパスを <code>guardrail_exceptions</code> に追加することであり、リストを削除することではありません。</p>
+<p>ツールが端から端まで管理する 2 つのストアは、組み込みのガードレールではなく、オペレーターの <code>deny_write</code> のみで確認されます。許可された <code>git_operations</code> の書き込み中の Git 自身のメタデータと、<code>backup</code> が <code>backups/</code> ディレクトリ配下に書き込みまたはローテーションするアーカイブのコピーです（アーカイブされた <code>config.toml</code> は、インストールの設定ではなく、コピーです）。オペレーターの <code>deny_write</code> のエントリは、両方に引き続き適用されます。バックアップをワークスペースに復元することと、すべてのファイルツールは、完全なガードレールを保ちます。</p>
+<p><strong>削除された設定キーはありません。</strong> <code>forbidden_paths</code>/<code>allowed_roots</code> は、互換性のあるエイリアスとして、無期限に有効なままです。<code>sandbox_policy</code> に一切触れていない既存の設定では、何もする必要はありません。</p>
+<p><strong>書き込みが無制限の場合のレガシーの <code>allowed_roots</code> は、互換性の変更です。</strong> 従来は、<code>workspace_only = false</code>（または <code>Full</code> の自律性）のプロファイルにおける <code>allowed_roots</code> は、追加のみでした。書き込みの範囲を広げるだけで、他の場所への書き込みを制限することはありませんでした。正規のリゾルバーは、それを実際の書き込みの許可リストとして適用するようになりました。実効的な書き込み可能な集合は、ワークスペース、<code>/tmp</code>、および列挙されたルートです。それ以外はすべて、アプリケーション層で拒否されます。<strong>空でない</strong> レガシーのリストだけが、許可リストを導出します。省略された、または空の <code>allowed_roots</code> は存在しないものとして扱われ、書き込みは無制限のままです（<code>deny_write</code> とガードレールは別です）。アップグレード後の最初の起動では、影響を受けるプロファイルを名指しして、一度だけ警告します。以前の書き込みの範囲を戻すには、<code>allowed_roots</code> を削除するか、明示的な <code>sandbox_policy.allow_write</code> を設定してください。<code>workspace_only = true</code> で <code>allow_write</code> が省略されている場合、レガシーの <code>allowed_roots</code> は従来の意味を保ちます。列挙された各ルートは、ワークスペースと並んで、引き続き読み書き可能です。</p>
+<p><strong>委任の絞り込み。</strong> サブエージェントと、範囲を限定された委任の子ポリシーは、両側の <strong>実効的な</strong> 読み取り/書き込みの能力セット（暗黙のワークスペースアクセス、既定のフォールバックルート、エージェント間の付与を含む、完全に解決されたセット）に対して確認されます。生のオペレーターのリストとして比較されることは決してありません。子は、親の拒否を外すこと、親の付与を広げること、または親が共有していない <code>guardrail_exceptions</code> のエントリを持つことはできません。書き込みが制限されていない子（<code>allow_write</code> を省略した <code>workspace_only = false</code>）は、書き込みが制限された任意の親より広くなります。子のワークスペースは、子が読み書きできる場所では、親も読み書きできなければなりません。子は、親が読めない、親の書き込み専用のルートを読んではなりません。独立した委任は影響を受けません。対象は、呼び出し元が課したファイルシステムの上限なしに、自身の設定されたポリシーの下で実行されます。</p>
+<p><strong>セッションの作業ディレクトリ。</strong> セッションが独自の作業ディレクトリを提供すると、ポリシーはそれに再基準化されます。そして、エージェントに設定されたワークスペースは、ポリシーが与えたアクセス（読み書き、読み取りのみ、またはなし）でのみ到達可能なままです。相対の <code>deny_read</code> と <code>deny_write</code> のエントリは、両方のディレクトリに適用されます。それらを上書きするより深い付与も同様です。</p>
+<h3 id="適用マトリクス-現在各フィールドを実際に適用しているもの"><a class="header" href="#適用マトリクス-現在各フィールドを実際に適用しているもの">適用マトリクス: 現在、各フィールドを実際に適用しているもの</a></h3>
+<p>これは、オペレーターが最もよく誤るところです。<code>sandbox_policy</code> のフィールドを設定しても、それだけでは、OS レベルのサンドボックスがそのアクセスを閉じ込めていることにはなりません。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>フィールド</th><th>適用するもの:</th><th>次に対しては適用されません</th></tr>
+</thead>
+<tbody>
+<tr><td><code>deny_read</code> / <code>allow_read</code> / <code>allow_write</code> / <code>deny_write</code> / <code>guardrail_exceptions</code></td><td>使用中の OS サンドボックスバックエンドにかかわらず、アプリケーション層のパスガード（<code>SecurityPolicy</code>）。対象となる正確なツールと操作は次のとおりです。<strong>読み取り</strong>: <code>file_read</code>、<code>deliver_file</code>、<code>image_info</code>（<code>PathGuardedTool</code> の背後に登録）、<code>glob_search</code> と <code>content_search</code>（検索のルートと、すべての結果ファイルで、対象ごとに正規パスを確認）。<strong>書き込み</strong>: <code>file_write</code>、<code>file_edit</code>（部分的な変更の前に、正確な対象を確認）、<code>file_upload</code>、<code>file_upload_bundle</code>、<code>file_download</code>（それぞれの操作の境界で正規パスを確認）。<strong>リポジトリ操作</strong>: <code>git_operations</code>。これは直接登録され、自身の操作の境界でポリシーを適用します。リポジトリの探索を承認済みのルートに結び付け、書き込みに分類されるコマンドの前に、リポジトリ自身の Git メタデータ（<code>.git</code> ディレクトリ、リンクされたワークツリーとモジュールの Git ディレクトリ）をオペレーターの <code>deny_write</code> に対して確認します。Git が自身のインデックス、参照、オブジェクトを管理することは、組み込みのガードレールではブロックされません。ガードレールは、ツールが <code>.git/config</code> や <code>.git/hooks/</code> を直接書き込むことは、引き続き止めます。次に、各操作が読み取る（<code>diff</code>、<code>add</code>）、または作成、置換、削除する（<code>checkout</code>、<code>stash</code> の push/pop、<code>worktree</code> の add/remove）ワーキングツリーのファイルを一覧にし、いずれかが拒否された場合、または影響を受ける集合を正確に一覧にできない場合は、操作全体を拒否します。<code>checkout</code> と <code>worktree</code> の add では、ツールはまず参照を、Git が選択する正確なツリーに解決します。既存のブランチ、そうでなければ、その名前が解決される他の参照（タグやカスタム参照など。これはデタッチされます）、そうでなければ <code>worktree.guessRemote</code> を通じた一意のリモート追跡の一致（<code>checkout</code> と <code>worktree add</code> が、見つからないブランチ名に対して適用するものと同じ dwim です）、そうでなければコミット ID です。そして、同じ解決結果を一覧作成とその変更コマンドの両方に渡します。そのため、コマンドごとに Git が異なって解決する名前（タグとブランチの衝突、またはリモートの推測）によって、あるツリーを確認し、別のツリーに書き込むことはありません。正確に解決できない参照、またはリモートをまたいで曖昧な参照は、拒否されます。実行は、ライブの参照を指定することは決してありません。変更コマンドは、解決がピン留めしたコミット ID を実体化するため、確認されたツリーだけが書き込まれます。既存のブランチは、ファイルを書き換えない記号的な更新によって、その後に接続されます。また、ブランチがまだピン留めされたコミットを指しており、他のワークツリーがそれを保持していない場合に限ります。推測されたリモート追跡ブランチは、ピン留めされたコミットで直接作成されます。解決の後に移動または消滅した参照は、認可されたツリーがそのまま残った状態で、操作を失敗させます。タグとコミットの選択はデタッチされたままです。<code>stash</code> については、この集合はエントリの両半分を対象とします。<code>push</code> は、元に戻す追跡された変更を数え、<code>keep_index</code> の場合は、ステージされた内容に書き換えるファイルも数えます。また、<code>-u</code> の場合は、削除する未追跡のファイルを数えます。<code>pop</code> は、復元する追跡されたファイルと、そのエントリが作成された際の未追跡ファイルを数えます。インデックスがスタッシュの基点以降に追跡されたパスを削除、または種類を変更していた場合、Git はマージの間に書き込みをリダイレクトするかもしれないため、<code>pop</code> は復元を拒否します。それ以外の場合、<code>pop</code> は、確認済みのエントリをそのコミット ID で復元し、それをスタッシュの一覧に残します。Git はスタッシュのエントリを位置によってのみ削除し、別の Git のプロセスがその位置をずらす可能性があるため、削除は呼び出し元に委ねられます。一覧にあるパスはそれぞれ、Git が置換または削除するディレクトリエントリとして、またシンボリックリンクの対象として確認されます。そのため、許可された対象が、拒否された <code>.env</code> のリンクを置き換える許可になることはありません。書き込みに分類されるコマンドは <code>submodule.recurse=false</code> で実行されます。一覧はスーパープロジェクトのエントリだけを対象とするため、checkout はサブモジュールの記録されたコミットを更新しますが、その内部のファイルを書き換えることはありません。<code>worktree add</code> は、新しいワークツリーに作成する <code>.git</code> のリンクファイルも確認します。<code>worktree prune</code> は、共通の Git ディレクトリ配下の古い管理ディレクトリだけを削除します。これはメタデータの確認ですでにカバーされています。<code>commit</code> は、すでにステージされた内容を記録し、<code>log</code>/<code>branch</code>/<code>status</code> はメタデータを報告するため、どちらもファイルの内容には届きません。今後のファイル受け入れの面（#9488 の統一されたファイル/添付のアーキテクチャの Select named roots、#10526 のファイル解決）は、この同じリゾルバーの <code>allow_read</code>/<code>deny_read</code> を使わなければなりません。2 つ目の受け入れ経路は設けません。</td><td>任意のシェル/スクリプトの子プロセスの I/O。許可された <code>shell</code>/<code>python</code>/<code>node</code> の呼び出しは、現在、どのバックエンドでもこれらのリストによって制限されません。Git が自分で実行するヘルパープログラムについても同じです。読み取りに分類された <code>git_operations</code> のコマンドは、設定されたフィルタードライバー、<code>core.fsmonitor</code>、外部の diff と textconv、署名の表示、mailmap を無効にします。一方、書き込みに分類されたコマンドは、Git の通常の動作を保ちます（リポジトリのフック、フィルタードライバー、その他の設定されたヘルパーが実行され得ます）。これらは、ランタイムのサンドボックスアダプターを通るため、Docker ランタイムの下では拒否されます。そのアダプターが適用する閉じ込めは、これらのリストからではなく、選択されたバックエンド自身のベースラインから来ます。何もしないバックエンドは、何も閉じ込めません。どの OS サンドボックスバックエンド（Landlock、Bubblewrap、Seatbelt、Docker、Firejail）も、まだ解決されたポリシーを受け取っていません。それは <a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6996">RFC #6996</a> フェーズ 2 の、バックエンドごとに 1 つの PR としての後続の作業です。許可側に関する 1 つの注意点があります。正規のリゾルバーが <code>security.allowed_roots</code>、<code>allowed_roots_read_only</code>、<code>allowed_roots_write_only</code> に導出する階層は、追加のルートとして Landlock と Seatbelt に転送されます（<code>create_sandbox</code> を介する <code>SandboxExtraRoots</code>）。そのため、明示的な <code>allow_read</code>/<code>allow_write</code> のエントリはバックエンドのルールになり得ます。一方、対応する <code>deny_read</code>/<code>deny_write</code> はバックエンドによって適用されません。拒否の側はアプリケーション層だけで適用されます。ただし Seatbelt は、その独自のツールチェーンのドットファイルの読み取りの付与の内側では、<code>deny_read</code> のエントリを拒否します（<a href="#seatbelt-macos">Seatbelt</a> を参照）。</td></tr>
+<tr><td><code>allowed_domains</code> / <code>denied_domains</code> / <code>allow_unix_sockets</code> / <code>bubblewrap_args</code></td><td><strong>スキーマから削除されました</strong>（RFC #6996）: 不活性なキーを受け入れるのではなく、解析が未知のフィールドのエラーで失敗します。ネットワークの閉じ込めは、別の将来の RFC です。</td><td>n/a</td></tr>
+</tbody>
+</table>
+</div>
+<p>ランタイムは、サンドボックスが作成されるたびに、どのバックエンドが選択されているかにかかわらず、WARN を出します: <code>sandbox_policy denials are enforced for file tools only; shell child processes are not confined</code>。これは、どのバックエンドもまだポリシーを転送していないことを正確に示すためです。また、既定の書き込みガードレールは常に有効なため、すべてのプロファイルが拒否を持ちます。二層の実効的な姿勢の報告（正規のポリシーのアプリケーション層の適用と、バックエンドのベースラインの OS の閉じ込めを、バックエンドごとに別々に報告し、決して 1 つにまとめない）は、<a href="https://github.com/zeroclaw-labs/zeroclaw/issues/6971">#6971</a> が所有しています。その面が入るまで、この WARN が正直なシグナルです。バックエンド名を選んでも、それは抑制されません。</p>
+<h3 id="ネットワーク"><a class="header" href="#ネットワーク">ネットワーク</a></h3>
+<p>ネットワークアクセスはバックエンドごとに設定されており、ほとんどのバックエンドではこれを変更しません:</p>
+<ul>
+<li><strong>Landlock</strong> はファイルシステムへのアクセスのみを制御するため、ネットワークの送信（egress）は変わりません。</li>
+<li><strong>Firejail</strong> は <code>--noprofile</code> を付けて実行され、ネットワーク関連のフラグは指定されないため、ネットワークアクセスも変更されません。</li>
+<li><strong>Bubblewrap</strong> は <code>--unshare-all</code> を指定して実行され、<code>--share-net</code> は決して指定されないため、サンドボックスにはネットワークが提供されません。</li>
+<li><strong>Seatbelt</strong> はデフォルトで送信ネットワークを拒否し、<code>/var/run/mDNSResponder</code> を経由する DNS 名前解決と <code>localhost</code> への接続のみを許可します。</li>
+<li><strong>Docker</strong> は <code>docker</code> サンドボックスバックエンドに対して <code>--network none</code> を渡します。Docker ランタイムは <code>[runtime.docker].network</code> を渡し、そのデフォルト値は <code>none</code> です。</li>
+</ul>
+<p>ツール固有のネットワークゲート（browser、HTTP、web_fetch）は、それぞれのツール自身の設定ブロック（<code>[browser].allowed_domains</code>、<code>[http_request].allowed_domains</code>、<code>[web_fetch].allowed_domains</code>）に配置されます。</p>
+<p><code>http_request</code> では、プライベート/ローカルのターゲットはデフォルトでブロックされたままです。<code>[http_request].allowed_domains</code> を空でない状態に保ちながら、<code>localhost</code> や <code>10.0.0.1</code> などの名前付きプライベート/ローカルホストのみを許可するには、<code>[http_request].allowed_private_hosts</code> を使用してください。<code>allowed_domains = []</code> は引き続きリクエストを無効化します。既存の <code>[http_request].allow_private_hosts = true</code> 設定は、より広範な互換性のためのオプトインとして残ります。</p>
+<p><code>[web_fetch].allowed_domains = ["*"]</code> は、モデルが任意の公開アドレスを組み立てることを許し、モデルが組み立てたパスやクエリは、クリックなしで会話データを持ち出せます。<code>[web_fetch].provenance</code> は、そのアドレスを指したのは誰かに基づくルールを追加します。<code>enforce</code> モードでは、次のいずれかが成り立つ場合にのみ URL がフェッチされます:</p>
+<ol>
+<li>これは、モデルの外側から会話に届いた正確なリンクです。オペレーターまたはチャネルのメッセージ（ターンの実行中に送られたメッセージを含む）、<code>web_search_tool</code> の結果、または <code>web_fetch</code> が返したページです。比較では、スキーム、先頭の <code>www.</code>、既定のポート、末尾のスラッシュ、フラグメントを無視しますが、パスとクエリは保持します。</li>
+<li>そのホストは、この会話で信頼されたプリンシパルによって指定されたものです。信頼されていない入力のホストは数えません。チャネルのメッセージ、ゲートウェイの <code>/webhook</code>、チャネルの webhook、A2A のルートを通じたメッセージ（呼び出し元を認証しても、テキストを誰が書いたかはわからないため）、または実行中のターンを誘導するメッセージがこれに当たります。CLI、WebSocket、ACP、RPC のターンを開くメッセージは、そこに添付されたリソースのテキストを含めて、信頼されたプリンシパルのものと数えます。</li>
+<li>そのホスト、またはその親ドメインが <code>[web_fetch].known_hosts_file</code> に記載されています（1 行に 1 ホスト、<code>#</code> はコメント）。このファイルは、確認されるフェッチのたびに読み込まれます。</li>
+</ol>
+<p>それ以外の場合、フェッチは DNS の検索やリクエストの前に拒否されます。その際のエラーは、モデルに検索して結果のリンクを開くよう伝えます。別のホストへのリダイレクトは、従う前に同じルールを通過しなければなりません（<code>example.com</code> から <code>www.example.com</code> へは、別物とはみなされません）。リダイレクトされたページのリンクは、それを提供したホストに属します。任意の Firecrawl のフォールバックが、自身のサーバーで独自に従うリダイレクトは確認されません。ホストは、ルール 2 または 3 に自動的に加わることは決してありません。モデル自身の検索クエリや取得 URL が指すホストのリンクは記録されないため、そのクエリを繰り返すページが、アドレスを見たことにするわけではありません。比較は綴りと句読点を無視するため、非常に短いホストは偶然スキップされることがあります。検索の別の言い回しで、それを回避できます。検索結果や他のサイトのページにある IP アドレスへのリンクは、決して記録されません。対象外のもの: 送られてきたテキストを保存し、後のページで表示するサイト。古い文字コードで非 ASCII のクエリを読むサイト、または古い規則で国際化ホストを変換するサイト（<code>ß</code> から <code>ss</code> など）。<code>record</code> モードは、拒否されるはずだった各リクエストを（ホストのみ）記録し、それでもフェッチします。既定の <code>off</code> は、このルールを省きます。リンクの記録は、会話ごとにメモリ上に保持されます。チャットのセッション、チャネルまたは webhook のルーム、<code>/webhook</code> のセッション ID、または対話的な CLI の 1 回の実行で、次の <code>/clear</code> まで保持されます。ゲートウェイのチャットの <code>X-Session-Id</code> を送る <code>/webhook</code> の呼び出し元は、そのチャットの記録を共有します。オペレーターが指定したホストも含まれます。A2A のタスクは、独自の記録を持ちます。再起動の後は、以前のリンクを再び見る必要があります。データを中継するホストは、リストに入れないでください。アーカイバー、翻訳プロキシ、URL 短縮サービス、フォームやペーストのサービス、リクエストのキャッチャーなどです。</p>
+<h3 id="環境"><a class="header" href="#環境">環境</a></h3>
+<p>サンドボックスは <code>[risk_profiles.&lt;alias&gt;].shell_env_passthrough</code> に列挙された環境変数のみを引き渡します。継承されたシークレットは、明示的に渡されない限りサンドボックス化されたツールには到達しません。</p>
+<h3 id="プロセス制限"><a class="header" href="#プロセス制限">プロセス制限</a></h3>
+<p>シェルツールは、0 以外の場合に <code>[runtime_profiles.&lt;alias&gt;].shell_timeout_secs</code> を使います（プロファイルの既定値は 60 秒）。<code>[shell_tool].timeout_secs</code> を継承するには <code>0</code> に設定するか、プロファイルの値を希望のタイムアウトに設定してください。その他のツールごとの壁時計のタイムアウトは、そのツール自身の設定ブロックにあります。</p>
+<p>Docker ランタイムの場合、シェルのタイムアウトとキャンセルは、ローカルの Docker のランチャーを終了する前に、その呼び出しのコンテナを削除します。クリーンアップには、追加で最大 10 秒かかる場合があります。クリーンアップの失敗は、コンテナが停止したと主張するのではなく、報告されます。キャンセルのクリーンアップは、非同期ランタイムが実行されている間も続きます。ZeroClaw のプロセスが突然終了した場合は、クリーンアップを保証できません。強制削除からのゼロの終了ステータスだけでは、削除は確認されません。コンテナが存在しないことは、そのランチャーが作成を終えた後にのみ受け入れられます。ランタイムが所有するクリーンアップには現在、ランチャーと同じ閉じ込められていないホストの境界で、クリーンアップを明示的に許可するサンドボックスが必要です。本番のファクトリーは、必ずしも <code>NoopSandbox</code> を選ぶわけではありません。<code>sandbox_backend = "auto"</code> は、Linux または macOS で、閉じ込めるホストのサンドボックスを選ぶことがあります。そのサンドボックスと、ランタイムが所有するクリーンアップを組み合わせると、ランチャーを起動する前に拒否されます。クリーンアップは、選択されたサンドボックスを迂回しません。</p>
+<p><code>[runtime] kind = "docker"</code> と <code>sandbox_backend = "docker"</code> の場合、ファクトリーはランタイムのコンテナの境界（<code>docker-runtime</code>）を使い、2 つ目のサンドボックスのコンテナは追加しません。<code>sandbox_enabled = false</code> または <code>sandbox_backend = "none"</code> で追加のラッパーを無効にする場合、またはホストのバックエンドが利用できないときに <code>docker-runtime</code> にフォールバックする場合も、そのコンテナの境界は保持されます。これらのケースでは、ホストのラッパーに <code>NoopSandbox</code> を使い、クリーンアップを許可します。Docker 固有の制限（メモリ、CPU）は、エージェントのランタイムの種類が <code>docker</code> に設定されている場合、<code>[runtime.docker]</code> にあります。</p>
+<h3 id="シェルバイナリ"><a class="header" href="#シェルバイナリ">シェルバイナリ</a></h3>
+<p><code>[runtime].shell</code> が未設定の場合、ネイティブランタイムはプラットフォームのデフォルトを検出します。Windows では <code>pwsh</code>、<code>powershell</code>、<code>cmd.exe</code> の順に試行します。macOS では、まず現在のユーザーの passwd ログインシェルを使用し、次に <code>zsh</code>、<code>bash</code>、<code>/bin/sh</code> を試行します。Linux では、まず passwd ログインシェルを使用し、次に <code>bash</code>、<code>zsh</code>、<code>/bin/sh</code> を試行します。Android は <code>/system/bin/sh</code> に固定されたままです。インタープリターを明示的に選択するには、<code>[runtime].shell</code> を設定してください:</p>
+<pre><code class="language-toml">[runtime]
+shell = "bash"      # PATH を通じて解決されるか、絶対パスを使用します
+</code></pre>
+<p>POSIX互換シェルは Unix では <code>&lt;shell&gt; -c "&lt;command&gt;"</code> の形式で呼び出されます。<code>powershell</code>/<code>pwsh</code> は、サポートされるすべてのデスクトップホストで PowerShell の構文とポリシーを選択し、<code>&lt;interpreter&gt; -NoProfile -NonInteractive -Command &lt;command&gt;</code> として実行されます。そのため、プロファイルスクリプトがポリシーを迂回してコマンドを再定義することはできず、プロンプトによって実行がブロックされることもありません。値は、<code>PATH</code> 上にある裸のコマンド名（例: <code>"bash"</code> または <code>"pwsh"</code>）か、実行可能ファイルへの絶対パス（例: <code>"/bin/bash"</code>）のいずれかでなければなりません。設定の検証では、空の値や、区切り文字を含む相対パス（例: <code>"./sh"</code>、<code>"bin/sh"</code>）は拒否されます。プロセス起動の前に、ZeroClaw はコマンドごとに絶対シェルパスを再度正規化し、有効な <code>PATH</code> が指定されている場合はその値を使って裸のコマンド名を解決します。ランタイムファクトリーは、裸のコマンド名の正規化された起動パスをより早い段階で解決して保持することがあります。その他のパスは、コマンド準備時に保持された解決結果または環境の解決結果を使用します。対象は通常の実行可能ファイルでなければならず、失敗した場合は、ランタイムの構築またはコマンド準備の段階で、実行前にエラーを返します。明示的な設定は、デフォルトの自動検出より優先されます。Unix のログインシェルの検索には <code>getpwuid_r</code> を使用します。これが失敗する場合、または利用できない実行可能ファイルを示す場合は、プラットフォームごとのフォールバック順序が使用されます。注入された <code>PATH</code> に、選択された裸のデフォルトのコマンドが含まれていない場合は、インタープリターを切り替えるのではなく、準備が失敗します。</p>
+<p>Firejail、Bubblewrap、macOS Seatbelt は、ホストのコマンドをサンドボックス起動ツールに置き換えます。要求されたシェルの識別子が正規の実行ファイルパスと異なる場合（たとえば、<code>sh</code> が BusyBox のアプレットや Bash の互換モードを選択する場合）、ラッパーはその識別子を保持しつつ、検証済みの正規ターゲットを実行しなければなりません。Linux では、Firejail と Bubblewrap は、ホストプロセスの絶対 <code>PATH</code> エントリ上にある、<code>--argv0</code> をサポートする GNU 互換の <code>env</code> または <code>genv</code> を必要とします。ZeroClaw は各候補を最大 2 秒間プローブします。ヘルパーとそのライブラリは、サンドボックス内からアクセス可能でなければなりません。macOS では、Seatbelt はシステムの <code>/bin/bash</code> と固定の <code>exec -a</code> トランポリンを使用するため、GNU coreutils を別途インストールする必要はありません。このトランポリンは、要求された識別子とコマンド引数を、シェルのソースに補間するのではなく、プロセス引数として渡します。ZeroClaw は、必要なヘルパーを実行できない場合に、ファイルシステムへのアクセスを広げたり、サンドボックスなしのコマンドにフォールバックしたりすることはありません。Linux のホストヘルパーの検索では、TUI 専用の環境変数オーバーレイは使用されません。</p>
+<p>これらのアイデンティティ保持ラッパー起動では、<code>=</code> を含む正規のシェルパスは引き続き拒否されます。Linux では、<code>env</code> がそのようなオペランドを環境変数の代入として解釈するためです。<code>=</code> を含む Linux ヘルパーパスも同じ理由で拒否され、ヘルパーが見つからない場合やサポートされていない場合は準備エラーになります。直接のネイティブ実行、Landlock、および Docker の独立したコンテナ内シェル選択では、ホストのアイデンティティヘルパーは必要ありません。</p>
+<p><strong>Windows</strong> では、値によってファイル名からインタープリターのファミリーが選択されます。</p>
+<pre><code class="language-toml">[runtime]
+shell = "pwsh"        # PowerShell 7+   -&gt; pwsh -NoProfile -NonInteractive -Command &lt;cmd&gt;
+# shell = "powershell"  # Windows PowerShell 5.x
+# shell = "cmd"         # explicit cmd.exe /C "&lt;cmd&gt;"
+</code></pre>
+<p><code>powershell</code> と <code>pwsh</code>（<code>PATH</code> で解決される単純な名前、または <code>"C:\\Program Files\\PowerShell\\7\\pwsh.exe"</code> のような絶対パス）は PowerShell で実行されます。それ以外の明示的な値は、従来の動作に合わせて <code>cmd.exe /C</code> で実行されます。Windows では空または空白のみの値だけが拒否されます。インタプリタは起動時に検索されます。</p>
+<p>シェルツール、シェルをバックエンドとするスキルツール、cron/スケジュールのシェルジョブは、すべてこのランタイム選択を使用します。ランタイムはシェルの方言もセキュリティポリシーに報告するため、ポリシーはコマンドを実行するものと同じ言語を検証します。</p>
+<p>POSIXシェルは、ヒアドキュメント本体がどこで終わるか、またテキストがコマンドとして実行されるかを左右するいくつかの形式について意見が分かれます。bashは<code>&lt;&lt;$'EOF'</code>の区切り文字を展開し、バックスラッシュで継続された本体の行を終了子に結合し、<code>((x &lt;&lt; 1))</code>を算術式として解釈します。一方dashは、リテラルの<code>$EOF</code>行でそのヒアドキュメントを終了し、終了子を結合せず、<code>((...))</code>をネストしたサブシェルとして実行します。セキュリティポリシーは、bashがそれを実行していると確認できる場合にのみ、bashの文法でコマンドを読み取ります。具体的には、runtimeがネイティブであり、設定された<code>[runtime].shell</code>（または検出されたデフォルト）が正規化すると<code>bash</code>という名前の実行可能ファイルになる絶対パス（<code>/bin/bash</code>や、bashにリンクされた<code>/bin/sh</code>など）であり、かつリスクプロファイルのサンドボックスがコンテナになり得ないことが条件です。<code>bash</code>のような単純な名前は、コマンドを実行する際の<code>PATH</code>によって解決されるため、この条件には該当しません。また、接続されたTUIは自身の<code>PATH</code>を転送します。<code>auto</code>は、Dockerを選択する可能性があり、Dockerはイメージのプログラムを設定された名前またはパスで実行するため、コンテナである可能性があるものとして扱われます。それ以外のすべての場合（Docker runtimeを含む）では、ポリシーはシェルごとに読み方が異なる形式を拒否します。bashのバージョン間で意味が変わったエスケープ（<code>\c</code>、<code>\u</code>、<code>\U</code>）を含む<code>$'...'</code>区切り文字は、bashであっても拒否されます。</p>
+<p>同じランタイム選択がモデルに報告されます。システムプロンプトの <code>## Runtime</code> 行には、設定されたインタープリター (<code>bash</code>, <code>zsh</code>, <code>pwsh</code>, <code>powershell</code>, <code>cmd</code>) を示す <code>Shell:</code> フィールドが含まれます。また、登録済みツールがモデル作成のコマンド (<code>shell</code>, <code>cron_add</code>, <code>cron_update</code>, <code>schedule</code>) を受け取る場合は、<code>## Shell</code> セクションにそのシェルが受け付けるコマンド形式が一覧表示されるため、OS 名から推測するのではなく、PowerShell では <code>Get-ChildItem</code>、<code>cmd.exe</code> では <code>dir /a</code> とモデルが記述します。どちらもコマンドを構築する同じアダプターから取得されるため、報告されたシェルが実行されるものとずれることはありません。シェルアクセスのないランタイム (WASM など) では、両方とも省略されます。安全性セクションの削除に関する助言もシェルに応じて変わります。<code>trash</code> は、その環境に存在する場合にのみ提案されます。</p>
+<p>PowerShell のポリシーは、限定された文法を受け入れます。単純なコマンドの呼び出し、引用符の有無にかかわらない引数、およびパイプラインです。<code>$PSHOME</code> や <code>$PSVersionTable.PSVersion</code> のような単純な変数の読み取りは、単独の <code>Write-Output</code>/<code>echo</code> コマンドに限られます。そのため、後のコマンドからファイルシステムのパスを隠すことはできません。式と別の呼び出し形式（サブ式、丸括弧、スクリプトブロック、型リテラル/静的メソッド呼び出し、呼び出し演算子、リダイレクト、文の区切り、バッククォートのエスケープ、<code>$env:NAME</code> のようなスコープ付き変数、PowerShell のプロバイダーパス、直接のスクリプト実行、入れ子になったコマンドインタプリタを含む）は、高リスクに分類されます。PowerShell 専用の cmdlet 名は、言語をまたぐ既定の許可リストには追加されません。必要な cmdlet は <code>allowed_commands</code> に追加してください。許可リストは、コマンドを実行できるかどうかを決めますが、<code>block_high_risk_commands</code> は、許可リストにかかわらず高リスクのコマンドをブロックします。そのため、未知の cmdlet には、残りの承認のゲートが適用される前に、<code>block_high_risk_commands = false</code> も必要です。対応する承認と高リスクの設定とともに <code>"*"</code> をオプトインするのが代替手段です。既知の変更系の cmdlet は、中/高リスクの承認のゲートに従います。未知のベアのコマンドと <code>Verb-Noun</code> の cmdlet は、既定で高リスクです。</p>
+<p><code>cmd.exe</code> は、<code>PATH</code> より先に作業ディレクトリでベアのコマンド名を探し、すべての <code>PATHEXT</code> の拡張子を試すため、ワークスペースに書かれた <code>git.bat</code> は、許可リストにある <code>git</code> の代わりに実行されてしまいます。Windows では 3 つの規則がこれを防ぎます。ZeroClaw が起動するすべての Windows のシェルプロセスには <code>NoDefaultCurrentDirectoryInExePath=1</code> が付与され、これによって <code>cmd.exe</code> はベアの名前について作業ディレクトリをスキップします。PowerShell の子プロセスにも付与されるため、入れ子の <code>cmd /c</code> はそれを継承します。シェルツールとシェルを基盤とするスキルツールは、子の環境を作り直すときにそれを維持します。両方の Windows の方言の下で、パスの形をした実行ファイル（<code>.\tools\git.exe</code>、<code>tools\git.exe</code>、<code>C:\tools\git.exe</code>）は、まったく同じパスを綴る <code>allowed_commands</code> のエントリか、<code>"*"</code> によってのみ許可されます。<code>git</code> のようなベアのエントリは、<code>PATH</code> が解決するプログラムを表し、パスに一致することは決してありません。<code>cmd.exe</code> の下では、同名の <code>PATHEXT</code> の拡張子を持つファイルが、シェルが起動するディレクトリにある場合も、ベアのコマンドは拒否されます。シェルとスキルツールではそれはワークスペースであり、cron ジョブではデータディレクトリです。拒否のメッセージはそのファイルを名指しします。<code>cmd.exe</code> が自身で実装しているコマンド（<code>echo</code> や <code>dir</code> など）は、ファイルを探す前に実行されるため、除外されます。<code>cmd.exe</code> の下でワークスペースのスクリプトを意図的に実行するには、<code>.\name.cmd</code> として呼び出し、そのパスを <code>allowed_commands</code> に追加してください。PowerShell のポリシーが既に <code>.bat</code> と <code>.cmd</code> のファイルを拒否している点は、引き続き適用されます。</p>
+<p>Cron シェルジョブは、検証時と実行時の両方でグローバルなランタイム境界を継承します。ネイティブジョブは設定されたネイティブシェルを使用し、Docker ジョブは設定されたイメージ、マウント、ネットワーク、CPU、メモリ、読み取り専用ルートの設定を通じて実行されます。Cron の行に保存されるのはコマンドであり、コピーされたランタイムや方言ではありません。デーモンの再読み込みによってスケジューラとツールレジストリが再作成されると、既存のジョブは次回の実行時に新たに読み込まれた <code>[runtime]</code> 設定を使用します。スケジュールされた Cron の実行は再検証され、事前承認されることはありません。</p>
+<p>ネイティブランタイム種別にのみ適用されます。Docker はコンテナのシェルを使用し、Android（常に <code>/system/bin/sh</code>）ではこの設定が無視され、検証も行われません。</p>
+<h2 id="バックエンドごとのノート"><a class="header" href="#バックエンドごとのノート">バックエンドごとのノート</a></h2>
+<h3 id="landlock"><a class="header" href="#landlock">Landlock</a></h3>
+<p>Linuxネイティブのパス。ゼロセットアップ、カーネルで強制、非常に低いオーバーヘッド。カーネル5.13以上が必要です。</p>
+<p>制限事項:</p>
+<ul>
+<li>ネットワークの制限なし: Landlock はファイルシステムへのアクセスのみを制御します。</li>
+<li><code>forbidden_paths</code>/<code>sandbox_policy</code> の拒否は、まだ Landlock には転送されません（上の適用マトリクスを参照）。Landlock 自身のカーネルが適用するファイルシステムの閉じ込めは、それらのフィールドとは独立した固定の許可リストです。ワークスペースの読み書き、<code>/tmp</code> の読み書き、<code>/usr</code> と <code>/bin</code> の読み取りのみです。それ以外はすべて、<code>forbidden_paths</code>/<code>sandbox_policy</code> の設定にかかわらず、カーネルによって拒否されます。</li>
+</ul>
+<h3 id="bubblewrap-bwrap"><a class="header" href="#bubblewrap-bwrap">Bubblewrap (<code>bwrap</code>)</a></h3>
+<p>Flatpakのユーザー名前空間ベースのサンドボックス。ファイルシステムを制限し、ネットワークアクセスなしで実行します。<code>bubblewrap</code>のインストールが必要です。</p>
+<div class="os-tabs-src">
+<h4 id="debianubuntu"><a class="header" href="#debianubuntu">Debian/Ubuntu</a></h4>
+<pre><code class="language-sh">sudo apt install bubblewrap
+</code></pre>
+<h4 id="arch"><a class="header" href="#arch">Arch</a></h4>
+<pre><code class="language-sh">sudo pacman -S bubblewrap
+</code></pre>
+<h4 id="fedora"><a class="header" href="#fedora">Fedora</a></h4>
+<pre><code class="language-sh">sudo dnf install bubblewrap
+</code></pre>
+</div>
+
+<h3 id="firejail"><a class="header" href="#firejail">Firejail</a></h3>
+<p>SUIDベースのサンドボックス。古くから存在し、広く利用されています。</p>
+<div class="os-tabs-src">
+<h4 id="sh"><a class="header" href="#sh">sh</a></h4>
+<pre><code class="language-sh">sudo apt install firejail
+</code></pre>
+</div>
+
+<p>Firejailのデフォルトプロファイルはかなり緩やかで、ZeroClawは<code>--noprofile</code>を指定してそれを使わず、代わりに明示的なフラグセットを渡します。</p>
+<h3 id="docker"><a class="header" href="#docker">Docker</a></h3>
+<p>Dockerが動作する環境であればどこでも動作します。Dockerランタイムの種類(<code>[runtime] kind = "docker"</code>)は、各シェル呼び出しを使い捨てのコンテナ内で実行します。イメージやリソース制御については、上記の <code>[runtime.docker]</code> ブロックを参照してください。<code>git_operations</code> はそのコンテナ内では実行されません。書き込みに分類されるGitコマンドはDockerランタイムでは拒否され、読み取りに分類されるコマンドは既存のホスト側の読み取り分離を維持します。コンテナ内で実行する必要があるGitコマンドには、shellツールを使用してください。</p>
+<div class="os-tabs-src">
+<h4 id="sh-1"><a class="header" href="#sh-1">sh</a></h4>
+<pre><code class="language-sh">docker build -t zeroclaw-sandbox:local dev/sandbox/   # バンドルされたツールキットイメージをビルドする
+</code></pre>
+</div>
+
+<p>利点: 強力な分離性、あらゆるOSで動作する。欠点: 呼び出しごとにコンテナの起動コストがかかる（100〜500 ms）。オーバーヘッドが許容できる本番環境でのデプロイメントに最適。</p>
+<h3 id="シートベルト-macos"><a class="header" href="#シートベルト-macos">シートベルト (macOS)</a></h3>
+<p>ネイティブ macOS サンドボックス（<code>sandbox-exec</code>）。プロファイルは SBPL 形式で、ZeroClaw はツール実行用に 1 つ同梱しています。macOS 10.11 以降で動作します。</p>
+<p>「Operation not permitted」のエラーは、有効なプロファイルが操作を拒否したことを意味します。CLI ツールが Seatbelt と互換性がないことを示すものではありません。ファイルシステムのアクセスを変更する前に、拒否されたパスと、有効なリスクプロファイルを確認してください。</p>
+<p>このプロファイルは、解決された現在のアカウントのホームの下で、ツールチェーンのドットファイルの短い許可リストの読み取りを許可します（<code>~/.cargo</code>、<code>~/.rustup</code>、<code>~/.nvm</code>、<code>~/.gitconfig</code>）。その後、<code>~/.cargo/credentials*</code> と設定された禁止パスは拒否されます。これらのルールを構築する前に、HOME と除外されたパスを解決します。ホームの下にある他のドットファイル（ZeroClaw のインストールディレクトリ、<code>~/.docker</code>、<code>~/.kube</code>、<code>~/.npmrc</code>、シェルの履歴、および同様の資格情報のストアなど）は、閉じたままです。許可リストの 4 つのツリーはすべて全体が読み取り可能なため、そこに保存されたシークレットは付与の内側にあります。たとえば <code>~/.nvm/versions/node/&lt;v&gt;/etc/</code> 配下の nvm が管理するグローバルの <code>npmrc</code> や、<code>~/.gitconfig</code> 内の <code>http.extraHeader</code> / <code>url.insteadOf</code> のトークンです。Cargo の <code>~/.cargo/credentials</code> と <code>~/.cargo/credentials.toml</code> は、明示的に拒否されます。ワークスペースと、明示的に設定された読み書き、読み取りのみ、書き込みのみのルートは、既存の付与を保ちます。プログラムの内部のファイルの open は、そのコマンドラインがそれらのファイルを名指ししていなくても、Seatbelt によって確認されます。</p>
+<h3 id="none"><a class="header" href="#none"><code>none</code></a></h3>
+<p>サンドボックス化なし。ツールは ZeroClaw サービスユーザーのフル権限で実行されます。これが YOLO モードが有効にするものです。大げさで、明白で、意図的なものです。</p>
+<h2 id="トラブルシューティング"><a class="header" href="#トラブルシューティング">トラブルシューティング</a></h2>
+<ul>
+<li><strong>サンドボックスが有効ではありません</strong>: <code>zeroclaw service status</code> とジャーナルを確認してください。バックエンドの選択時に、最終的に選ばれたバックエンドがログに記録されます（「Landlock sandbox enabled (Linux kernel 5.13+)」、「No sandbox backend available, using application-layer security」）。明示的に要求したバックエンドが利用できない場合は、その名前を含む警告が出力されます（「Firejail requested but not available, falling back to application-layer」）。ログに記録されるのは最終的な結果であり、試行したすべてのバックエンドが記録されるわけではありません。</li>
+<li><strong>ツールが開発環境では動作するのにサービスでは失敗する</strong>: サービスユーザーは多くの場合、CLI ユーザーとは異なります。両者が必要なサンドボックス関連の権限を持っていることを確認してください（Landlock: 不要; Bubblewrap: userns 有効; Docker: サービスユーザーが <code>docker</code> グループに所属）。</li>
+<li>Docker ランタイムでの<strong>ツール呼び出しが遅い</strong>場合: 最初の呼び出しではイメージのプルが行われますが、以降は高速になります。<code>docker pull &lt;image&gt;</code> で事前にプルしておいてください。</li>
+</ul>
+<h2 id="コードリファレンス"><a class="header" href="#コードリファレンス">コードリファレンス</a></h2>
+<ul>
+<li>検出: <code>crates/zeroclaw-security/src/security/detect.rs</code></li>
+<li>バックエンド：<code>crates/zeroclaw-security/src/security/</code> (<code>landlock.rs</code>, <code>firejail.rs</code>, <code>bubblewrap.rs</code>, <code>docker.rs</code>, <code>seatbelt.rs</code>)</li>
+<li>スキーマ: <code>crates/zeroclaw-config/src/schema.rs</code> 内の <code>RiskProfileConfig</code> と <code>DockerRuntimeConfig</code></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../security/autonomy.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../security/tool-receipts.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+
+                    <footer class="pc-site-footer">
+                        <a href="https://www.zeroclaw.com/">zeroclaw.com</a>
+                    </footer>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../security/autonomy.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../security/tool-receipts.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../../../_shared/theme/version-selector.js"></script>
+        <script src="../../../_shared/theme/lang-switcher.js"></script>
+        <script src="../../../_shared/theme/pc-enhance.js"></script>
+        <script src="../../../_shared/mermaid.min.js"></script>
+        <script src="../../../_shared/mermaid-init.js"></script>
+
+
+
+    </div>
+    </body>
+</html>
