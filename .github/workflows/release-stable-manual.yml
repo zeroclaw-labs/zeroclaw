@@ -39,6 +39,11 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
     steps:
+      - name: Require master for a manual stable release
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Select master for a manual stable release."
+          exit 1
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Validate semver and Cargo.toml match
         id: check
@@ -84,6 +89,27 @@ jobs:
 
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${input_version}" >> "$GITHUB_OUTPUT"
+
+  # Exercise the same temporary keychain as the CLI signer before starting
+  # the ten release builds. Never sign a checked-out or downloaded payload here.
+  macos-cli-preflight:
+    name: Check macOS CLI signing access
+    needs: [validate]
+    if: github.ref == 'refs/heads/master' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test the signing key without writing a signature
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: python3 scripts/release/sign_macos_cli.py --preflight
 
   web:
     name: Build Web Dashboard
@@ -136,7 +162,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: [validate, web]
+    needs: [validate, web, macos-cli-preflight]
     runs-on: ${{ matrix.os }}
     # 180 min for the two macOS legs, 90 for the rest, as in the manual
     # Cross-Platform Build: with the plugin host its macOS dist jobs took
@@ -311,7 +337,7 @@ jobs:
 
   build-desktop:
     name: Build Desktop App (macOS Universal)
-    needs: [validate, web]
+    needs: [validate, web, macos-cli-preflight]
     runs-on: macos-15
     # Two kernel release builds (arm64 + x86_64) feed the universal sidecar,
     # then the universal app build on top. With the `dist` selection the
@@ -550,7 +576,7 @@ jobs:
   # assets to the required list in `publish`.
   build-desktop-linux:
     name: Build Desktop App (Linux x86_64)
-    needs: [validate, web]
+    needs: [validate, web, macos-cli-preflight]
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     continue-on-error: true
@@ -620,7 +646,7 @@ jobs:
 
   build-desktop-windows:
     name: Build Desktop App (Windows x86_64)
-    needs: [validate, web]
+    needs: [validate, web, macos-cli-preflight]
     runs-on: windows-latest
     timeout-minutes: 150
     continue-on-error: true
