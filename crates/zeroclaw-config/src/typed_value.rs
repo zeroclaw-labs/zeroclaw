@@ -81,6 +81,18 @@ pub fn coerce_for_set_prop(
                     format!("could not serialize JSON value: {e}"),
                 )
             }),
+        // Text is handed to `set_prop`, whose Object parser accepts a JSON
+        // object or a TOML inline table and reports a validation error for
+        // anything else. Legacy clients that sent the old String-kind text
+        // still work.
+        (Some(PropKind::Object), serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(s.clone())
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
         (Some(PropKind::Object), other) => Err(ConfigApiError::new(
             ConfigApiCode::ValueTypeMismatch,
             format!(
@@ -241,6 +253,28 @@ mod tests {
     fn empty_array_valid_for_string_array() {
         let s = coerce_for_set_prop(&serde_json::json!([]), Some(PropKind::StringArray)).unwrap();
         assert_eq!(s, "[]");
+    }
+
+    #[test]
+    fn object_field_accepts_json_object_and_legacy_text() {
+        let from_object = coerce_for_set_prop(
+            &serde_json::json!({"enable_thinking": false}),
+            Some(PropKind::Object),
+        )
+        .unwrap();
+        assert_eq!(from_object, r#"{"enable_thinking":false}"#);
+        assert_eq!(
+            coerce_for_set_prop(
+                &serde_json::Value::String("  { enable_thinking = false }  ".into()),
+                Some(PropKind::Object),
+            )
+            .unwrap(),
+            "{ enable_thinking = false }"
+        );
+        let err = coerce_for_set_prop(&serde_json::json!([1, 2]), Some(PropKind::Object))
+            .unwrap_err();
+        assert_eq!(err.code, ConfigApiCode::ValueTypeMismatch);
+        assert!(err.message.contains("object field requires a JSON object"));
     }
 
     #[test]
