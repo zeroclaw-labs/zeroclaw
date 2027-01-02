@@ -89,6 +89,7 @@ fn with_shell_cron_agent(mut cfg: Config) -> Config {
                 ..ModelProviderConfig::default()
             },
             server_fallback_models: Vec::new(),
+            ..AnthropicModelProviderConfig::default()
         },
     );
     cfg.risk_profiles.insert(
