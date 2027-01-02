@@ -1,3 +1,4 @@
+import { Button } from "./components/ui/Button";
 import {
   Component,
   createContext,
@@ -101,15 +102,15 @@ export class ErrorBoundary extends Component<
             >
               {this.state.error.message}
             </pre>
-            <button
+            <Button
               onClick={() => {
                 sessionStorage.removeItem("zeroclaw-chunk-reloaded");
                 this.setState({ error: null });
               }}
-              className="btn-electric mt-6 px-4 py-2 text-sm font-medium"
+              className="mt-6"
             >
               Try again
-            </button>
+            </Button>
           </div>
         </div>
       );

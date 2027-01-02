@@ -1310,14 +1310,14 @@ function AgentPeerGroupsTab({
             </option>
           ))}
         </select>
-        <button
+        <Button
           type="button"
           onClick={addToGroup}
           disabled={!pickerValue || adding}
-          className="btn-electric text-xs px-3 py-1 rounded-lg disabled:opacity-50"
+          size="sm"
         >
           {adding ? t("config.adding") : t("config.add")}
-        </button>
+        </Button>
         <Link
           to="/config/peer_groups"
           className="text-xs ml-auto hover:underline"

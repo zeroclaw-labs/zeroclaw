@@ -7,6 +7,7 @@
 // `agent` selects the agent whose workspace personality files are listed,
 // read and saved.
 
+import { Button } from '@/components/ui/Button';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ReactMarkdown from 'react-markdown';
@@ -448,7 +449,7 @@ export default function PersonalityEditor({ agent }: Props) {
               )}
             </span>
             <div className="flex items-center gap-2">
-              <button
+              <Button
                 type="button"
                 onClick={() => {
                   // Replacing real content needs explicit confirmation;
@@ -463,21 +464,20 @@ export default function PersonalityEditor({ agent }: Props) {
                     void insertTemplateIntoActive();
                   }
                 }}
-                className="btn-secondary text-sm px-3 py-1.5"
+                variant="ghost"
                 title={t('personality.insert_template_title')}
               >
                 {(activeBuf?.draft ?? '').trim().length > 0
                   ? t('personality.replace_with_template')
                   : t('personality.insert_template')}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 disabled={!dirty || saving || overLimit}
                 onClick={() => void onSave()}
-                className="btn-electric text-sm px-4 py-1.5"
               >
                 {saving ? t('personality.saving') : t('common.save')}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -508,22 +508,22 @@ export default function PersonalityEditor({ agent }: Props) {
             <strong>{conflict.filename}</strong> {t('personality.conflict_message')}
           </div>
           <div className="flex gap-2 flex-wrap">
-            <button
+            <Button
               type="button"
               onClick={resolveTakeTheirs}
-              className="btn-secondary text-sm px-3 py-1.5"
+              variant="ghost"
               title={t('personality.take_theirs_title')}
             >
               {t('personality.take_theirs')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               onClick={resolveKeepMine}
-              className="btn-secondary text-sm px-3 py-1.5"
+              variant="ghost"
               title={t('personality.keep_mine_title')}
             >
               {t('personality.keep_mine')}
-            </button>
+            </Button>
           </div>
           <details>
             <summary
