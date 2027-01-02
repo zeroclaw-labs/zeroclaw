@@ -3016,6 +3016,7 @@ fn all_tools_with_runtime_on_thread(
             "web_search_tool",
             WebSearchTool::from_config(root_config)
                 .with_codex_config(&root_config.web_search, live_config.clone())
+                .with_keenable_objective_config(&root_config.web_search, live_config.clone())
                 .rate_limited(security.clone())
         );
     }
@@ -8797,6 +8798,65 @@ permissions = ["http_client"]
              openai.codex (requires_openai_auth=true), producing an \
              openai-codex credential error; got: {error}"
         );
+    }
+
+    #[cfg(feature = "tools-external")]
+    #[test]
+    fn web_search_objective_setting_reaches_the_registered_tool() {
+        use zeroclaw_config::live::LiveConfig;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.web_search.search_provider = "keenable".into();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let live = LiveConfig::new(config.clone());
+        let offers_objective = |config: &Config, live: Option<&LiveConfig>| {
+            let tools = all_tools_with_runtime(
+                Arc::new(config.clone()),
+                &security,
+                &Default::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                Arc::new(zeroclaw_memory::NoneMemory::new("test-agent")),
+                None,
+                None,
+                &config.browser,
+                &config.http_request,
+                &config.web_fetch,
+                tmp.path(),
+                &config.agents,
+                None,
+                config,
+                None,
+                false,
+                None,
+                None,
+                None,
+                live.map(LiveConfig::handle),
+            )
+            .unwrap()
+            .tools;
+            let search = tools
+                .into_iter()
+                .find(|tool| tool.name() == "web_search_tool")
+                .unwrap();
+            move || {
+                search.parameters_schema()["properties"]
+                    .get("objective")
+                    .is_some()
+            }
+        };
+
+        let live_tool = offers_objective(&config, Some(&live));
+        assert!(!live_tool());
+        assert!(!offers_objective(&config, None)());
+        config.web_search.keenable_objective = true;
+        assert!(offers_objective(&config, None)());
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(live_tool());
     }
 
     #[tokio::test]
