@@ -60,6 +60,36 @@ struct PendingApprovalRegistration {
     guard: PendingApprovalGuard,
 }
 
+/// How long an inbound message stays available as a quoted-reply target.
+#[cfg(feature = "whatsapp-web")]
+const QUOTE_TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Upper bound on cached quote targets so a busy group cannot grow memory
+/// without limit. The oldest entry is evicted first.
+#[cfg(feature = "whatsapp-web")]
+const MAX_QUOTE_TARGETS: usize = 256;
+
+#[cfg(feature = "whatsapp-web")]
+struct CachedQuoteTarget {
+    recorded_at: std::time::Instant,
+    context: waproto::whatsapp::ContextInfo,
+}
+
+/// Quote context for recently received inbound messages, keyed by
+/// `(channel alias, originating chat JID, WhatsApp message id)`. `send()` only
+/// receives the inbound id through `SendMessage.in_reply_to`, so the quoted
+/// content and author stay in this bounded process cache until the reply is
+/// sent or the entry expires. The chat JID keeps an id collision between two
+/// chats on one account, or an inbound hook that reroutes the reply, from
+/// quoting content into the wrong destination.
+#[cfg(feature = "whatsapp-web")]
+type QuoteTargets = std::sync::LazyLock<
+    Mutex<std::collections::HashMap<(String, String, String), CachedQuoteTarget>>,
+>;
+
+#[cfg(feature = "whatsapp-web")]
+static QUOTE_TARGETS: QuoteTargets =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 /// Removes a parked token when the requesting future goes away.
 ///
 /// Every explicit cleanup path lives INSIDE the async body: send-failure and
@@ -378,6 +408,9 @@ pub struct WhatsAppWebChannel {
     /// When true, allowed unaddressed group messages become context-only
     /// history entries instead of being dropped.
     passive_group_context: bool,
+    /// When true, outbound replies attach a quoted reply to the inbound
+    /// message that triggered the turn.
+    quote_replies: bool,
     /// Polls this channel posted, so their votes can be read. Written by
     /// `send_poll`, read by the inbound handler.
     poll_targets: PollTargets,
@@ -532,6 +565,7 @@ struct WhatsAppInboundContext {
     self_chat_mode: bool,
     mention_only: bool,
     passive_group_context: bool,
+    quote_replies: bool,
     poll_targets: PollTargets,
     bot_phone: Arc<Mutex<Option<String>>>,
     bot_lid: Arc<Mutex<Option<String>>>,
@@ -558,6 +592,7 @@ impl WhatsAppWebChannel {
         let push_name = config.push_name.clone();
         let mention_only = config.mention_only;
         let passive_group_context = config.passive_group_context;
+        let quote_replies = config.quote_replies;
         let document_thumbnails = config.document_thumbnails;
         let mode = config.mode.clone();
         let dm_policy = config.dm_policy.clone();
@@ -621,6 +656,7 @@ impl WhatsAppWebChannel {
             peer_resolver,
             mention_only,
             passive_group_context,
+            quote_replies,
             poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             document_thumbnails,
             bot_phone: Arc::new(Mutex::new(bot_phone)),
@@ -1223,6 +1259,7 @@ impl WhatsAppWebChannel {
                 &context.tx,
                 context.alias.as_ref(),
                 &normalized,
+                &info.id,
                 reply_target,
                 content,
                 Vec::new(),
@@ -1420,10 +1457,21 @@ impl WhatsAppWebChannel {
             .await;
         }
 
+        if context.quote_replies && !info.id.is_empty() {
+            let quote_context = Self::quote_context_for_inbound(info, msg);
+            Self::remember_quote_target(
+                &context.alias,
+                &info.source.chat.to_non_ad_string(),
+                &info.id,
+                quote_context,
+            );
+        }
+
         Self::send_inbound_channel_message(
             &context.tx,
             context.alias.as_ref(),
             &normalized,
+            &info.id,
             reply_target,
             content,
             attachments,
@@ -2962,19 +3010,123 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
+    fn quote_context_for_inbound(
+        info: &wacore::types::message::MessageInfo,
+        msg: &waproto::whatsapp::Message,
+    ) -> waproto::whatsapp::ContextInfo {
+        wacore::proto_helpers::build_quote_context_with_info(
+            info.id.as_str(),
+            &info.source.sender,
+            &info.source.chat,
+            &info.source.chat,
+            msg,
+        )
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn remember_quote_target(
+        alias: &str,
+        origin_chat: &str,
+        message_id: &str,
+        context: waproto::whatsapp::ContextInfo,
+    ) {
+        if origin_chat.is_empty() || message_id.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut targets = QUOTE_TARGETS.lock();
+        targets.retain(|_, target| {
+            now.saturating_duration_since(target.recorded_at) < QUOTE_TARGET_TTL
+        });
+        if targets.len() >= MAX_QUOTE_TARGETS
+            && let Some(oldest) = targets
+                .iter()
+                .min_by_key(|(_, target)| target.recorded_at)
+                .map(|(key, _)| key.clone())
+        {
+            targets.remove(&oldest);
+        }
+        targets.insert(
+            (
+                alias.to_string(),
+                origin_chat.to_string(),
+                message_id.to_string(),
+            ),
+            CachedQuoteTarget {
+                recorded_at: now,
+                context,
+            },
+        );
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn quote_context_for_reply(
+        alias: &str,
+        destination_chat: &str,
+        message_id: Option<&str>,
+    ) -> Option<waproto::whatsapp::ContextInfo> {
+        let message_id = message_id.filter(|id| !id.is_empty())?;
+        if destination_chat.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let key = (
+            alias.to_string(),
+            destination_chat.to_string(),
+            message_id.to_string(),
+        );
+        let mut targets = QUOTE_TARGETS.lock();
+        if targets.get(&key).is_some_and(|target| {
+            now.saturating_duration_since(target.recorded_at) >= QUOTE_TARGET_TTL
+        }) {
+            targets.remove(&key);
+            return None;
+        }
+        targets.get(&key).map(|target| target.context.clone())
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn outbound_text_message(
+        text: String,
+        quote_context: Option<waproto::whatsapp::ContextInfo>,
+    ) -> waproto::whatsapp::Message {
+        match quote_context {
+            Some(context) => waproto::whatsapp::Message {
+                extended_text_message: waproto::whatsapp::message::ExtendedTextMessage {
+                    text: Some(text),
+                    context_info: context.into(),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None => waproto::whatsapp::Message {
+                conversation: Some(text),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[cfg(feature = "whatsapp-web")]
     async fn send_inbound_channel_message(
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
         alias: &str,
         sender: &str,
+        message_id: &str,
         reply_target: String,
         content: String,
         attachments: Vec<MediaAttachment>,
         passive_context: bool,
         conversation_scope: ChannelConversationScope,
     ) {
+        let id = if message_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            message_id.to_string()
+        };
         if let Err(e) = tx
             .send(ChannelMessage {
-                id: uuid::Uuid::new_v4().to_string(),
+                id,
                 channel: "whatsapp".to_string(),
                 channel_alias: Some(alias.to_string()),
                 sender: sender.to_string(),
@@ -3111,6 +3263,7 @@ impl WhatsAppWebChannel {
         path: &Path,
         document_thumbnails: bool,
         caption: Option<&str>,
+        quote_context: Option<&waproto::whatsapp::ContextInfo>,
     ) -> Result<()> {
         let bytes = tokio::fs::read(path)
             .await
@@ -3164,6 +3317,7 @@ impl WhatsAppWebChannel {
                     file_length: Some(upload.file_length),
                     mimetype: Some(mime),
                     caption: caption.map(str::to_string),
+                    context_info: quote_context.cloned().into(),
                     ..Default::default()
                 };
                 if let Some(preview) = image_preview {
@@ -3184,6 +3338,7 @@ impl WhatsAppWebChannel {
                     file_length: Some(upload.file_length),
                     mimetype: Some(mime),
                     caption: caption.map(str::to_string),
+                    context_info: quote_context.cloned().into(),
                     ..Default::default()
                 }
                 .into(),
@@ -3202,6 +3357,7 @@ impl WhatsAppWebChannel {
                         mimetype: Some(mime),
                         ptt: Some(matches!(marker.kind, WhatsAppMediaKind::Voice)),
                         seconds: Some(estimated_seconds),
+                        context_info: quote_context.cloned().into(),
                         ..Default::default()
                     }
                     .into(),
@@ -3225,6 +3381,7 @@ impl WhatsAppWebChannel {
                     file_name: Some(file_name.clone()),
                     title: Some(file_name),
                     caption: caption.map(str::to_string),
+                    context_info: quote_context.cloned().into(),
                     ..Default::default()
                 };
                 preview.apply_to(&mut document);
@@ -3248,6 +3405,7 @@ impl WhatsAppWebChannel {
         client: &whatsapp_rust::Client,
         to: &wacore_binary::jid::Jid,
         loc: &WhatsAppLocation,
+        quote_context: Option<&waproto::whatsapp::ContextInfo>,
     ) -> Result<()> {
         let outgoing = waproto::whatsapp::Message {
             location_message: waproto::whatsapp::message::LocationMessage {
@@ -3255,6 +3413,7 @@ impl WhatsAppWebChannel {
                 degrees_longitude: Some(loc.lng),
                 name: loc.name.clone(),
                 address: loc.address.clone(),
+                context_info: quote_context.cloned().into(),
                 ..Default::default()
             }
             .into(),
@@ -4979,6 +5138,16 @@ impl Channel for WhatsAppWebChannel {
         let deliverable_recipient = Self::resolve_outbound_recipient(&message.recipient);
         let to = self.recipient_to_jid(&deliverable_recipient)?;
         let (mut text_content, markers) = split_outbound_markers(message);
+        let destination_chat = to.to_non_ad_string();
+        let quote_context = if self.quote_replies {
+            Self::quote_context_for_reply(
+                &self.alias,
+                &destination_chat,
+                message.in_reply_to.as_deref(),
+            )
+        } else {
+            None
+        };
 
         // Voice chat mode: send text normally AND queue a voice note of the
         // final answer. Only substantive messages (not tool outputs) are queued.
@@ -5097,7 +5266,9 @@ impl Channel for WhatsAppWebChannel {
             let result = match marker {
                 WhatsAppMarker::Location(target) => {
                     match validate_whatsapp_location_target(target) {
-                        Ok(loc) => Self::send_location(&client, &to, &loc).await,
+                        Ok(loc) => {
+                            Self::send_location(&client, &to, &loc, quote_context.as_ref()).await
+                        }
                         Err(err) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -5156,6 +5327,7 @@ impl Channel for WhatsAppWebChannel {
                         caption.as_ref().and_then(|(caption_index, caption)| {
                             (*caption_index == index).then_some(caption.as_str())
                         }),
+                        quote_context.as_ref(),
                     )
                     .await
                 }
@@ -5199,10 +5371,8 @@ impl Channel for WhatsAppWebChannel {
         }
 
         // Send text message
-        let outgoing = waproto::whatsapp::Message {
-            conversation: Some(markdown_to_whatsapp(&text_content)),
-            ..Default::default()
-        };
+        let outgoing =
+            Self::outbound_text_message(markdown_to_whatsapp(&text_content), quote_context);
 
         // Box::pin the large future (~34KB) so it doesn't inflate the
         // enclosing Send future's stack slot — clippy::large_futures.
@@ -5328,6 +5498,7 @@ impl Channel for WhatsAppWebChannel {
                 self_chat_mode: self.self_chat_mode,
                 mention_only: self.mention_only,
                 passive_group_context: self.passive_group_context,
+                quote_replies: self.quote_replies,
                 poll_targets: Arc::clone(&self.poll_targets),
                 bot_phone: self.bot_phone.clone(),
                 bot_lid: self.bot_lid.clone(),
@@ -8224,6 +8395,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -8370,6 +8542,7 @@ mod tests {
                     self_chat_mode: false,
                     mention_only: false,
                     passive_group_context: false,
+                    quote_replies: false,
                     bot_phone: Arc::new(Mutex::new(None)),
                     bot_lid: Arc::new(Mutex::new(None)),
                     dm_mention_patterns: Arc::new(Vec::new()),
@@ -8572,6 +8745,7 @@ mod tests {
                 self_chat_mode: false,
                 mention_only: false,
                 passive_group_context: false,
+                quote_replies: false,
                 poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 bot_phone: Arc::new(Mutex::new(Some(BOT.to_string()))),
                 bot_lid: Arc::new(Mutex::new(None)),
@@ -8700,6 +8874,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -8801,6 +8976,7 @@ mod tests {
                 self_chat_mode: true,
                 mention_only: false,
                 passive_group_context: false,
+                quote_replies: false,
                 bot_phone: Arc::new(Mutex::new(None)),
                 bot_lid: Arc::new(Mutex::new(None)),
                 dm_mention_patterns: Arc::new(Vec::new()),
@@ -8898,6 +9074,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -9704,6 +9881,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -10518,6 +10696,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -10641,6 +10820,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(
@@ -10952,6 +11132,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -11108,6 +11289,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -12138,6 +12320,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -12255,6 +12438,7 @@ mod tests {
             self_chat_mode: false,
             mention_only: false,
             passive_group_context: false,
+            quote_replies: false,
             bot_phone: Arc::new(Mutex::new(None)),
             bot_lid: Arc::new(Mutex::new(None)),
             dm_mention_patterns: Arc::new(Vec::new()),
@@ -12964,6 +13148,7 @@ mod tests {
                 self_chat_mode,
                 mention_only: false,
                 passive_group_context: false,
+                quote_replies: false,
                 bot_phone: Arc::new(Mutex::new(None)),
                 bot_lid: Arc::new(Mutex::new(None)),
                 dm_mention_patterns: Arc::new(Vec::new()),
@@ -14541,6 +14726,257 @@ mod tests {
             let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
             assert_eq!(ch.document_thumbnails, enabled);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn quote_replies_defaults_on_and_follows_config() {
+        let default_cfg = zeroclaw_config::schema::WhatsAppConfig::default();
+        let default_channel = WhatsAppWebChannel::new(
+            &default_cfg,
+            "alias",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        );
+        assert!(default_cfg.quote_replies);
+        assert!(default_channel.quote_replies);
+
+        for enabled in [false, true] {
+            let cfg = zeroclaw_config::schema::WhatsAppConfig {
+                enabled: true,
+                session_path: Some("/tmp/test-whatsapp.db".into()),
+                quote_replies: enabled,
+                ..Default::default()
+            };
+            let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
+            assert_eq!(ch.quote_replies, enabled);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn outbound_text_uses_context_info_only_when_a_quote_is_available() {
+        let plain = WhatsAppWebChannel::outbound_text_message("hello".to_string(), None);
+        assert_eq!(plain.conversation.as_deref(), Some("hello"));
+        assert!(!plain.extended_text_message.is_set());
+
+        let context = waproto::whatsapp::ContextInfo {
+            stanza_id: Some("wamid-quote-1".to_string()),
+            participant: Some("15551234567@s.whatsapp.net".to_string()),
+            quoted_message: waproto::whatsapp::Message {
+                conversation: Some("which release?".to_string()),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        let quoted =
+            WhatsAppWebChannel::outbound_text_message("release 2".to_string(), Some(context));
+        assert!(quoted.conversation.is_none());
+        let extended = quoted
+            .extended_text_message
+            .as_option()
+            .expect("quoted replies use extendedTextMessage");
+        assert_eq!(extended.text.as_deref(), Some("release 2"));
+        let attached = extended
+            .context_info
+            .as_option()
+            .expect("quoted reply carries contextInfo");
+        assert_eq!(attached.stanza_id.as_deref(), Some("wamid-quote-1"));
+        assert_eq!(
+            attached.participant.as_deref(),
+            Some("15551234567@s.whatsapp.net")
+        );
+        assert_eq!(
+            attached
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("which release?")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn quote_context_for_inbound_carries_stanza_author_and_content() {
+        use wacore::types::message::{MessageInfo, MessageSource};
+
+        let info = MessageInfo {
+            source: MessageSource {
+                chat: Jid::group("120363012345678901"),
+                sender: Jid::pn("15551234567"),
+                is_from_me: false,
+                is_group: true,
+                ..Default::default()
+            },
+            id: "wamid-inbound-1".to_string(),
+            r#type: "text".to_string(),
+            push_name: "test_user".to_string(),
+            timestamp: chrono::Utc::now(),
+            ..Default::default()
+        };
+        let msg = waproto::whatsapp::Message {
+            conversation: Some("are we shipping today?".to_string()),
+            ..Default::default()
+        };
+        let context = WhatsAppWebChannel::quote_context_for_inbound(&info, &msg);
+        assert_eq!(context.stanza_id.as_deref(), Some("wamid-inbound-1"));
+        assert_eq!(
+            context.participant.as_deref(),
+            Some("15551234567@s.whatsapp.net")
+        );
+        assert!(
+            context.remote_jid.is_none(),
+            "a same-chat reply omits remoteJid"
+        );
+        assert_eq!(
+            context
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("are we shipping today?")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn quote_targets_are_scoped_by_alias_chat_and_message_id() {
+        let alias = "quote-target-test-alias";
+        let chat_a = Jid::group("120363000000000001").to_non_ad_string();
+        let chat_b = Jid::group("120363000000000002").to_non_ad_string();
+        let key = (alias.to_string(), chat_a.clone(), "wamid-1".to_string());
+        let context = waproto::whatsapp::ContextInfo {
+            stanza_id: Some("wamid-1".to_string()),
+            ..Default::default()
+        };
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_a, "wamid-1", context);
+
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some("wamid-1")).is_some(),
+            "the inbound message id resolves the quote context"
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply("other-alias", &chat_a, Some("wamid-1"))
+                .is_none(),
+            "another channel alias cannot quote this message"
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_b, Some("wamid-1")).is_none(),
+            "another chat cannot quote this message"
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, None).is_none(),
+            "messages without an in_reply_to stay standalone"
+        );
+        QUOTE_TARGETS.lock().remove(&key);
+
+        let expired_key = (
+            alias.to_string(),
+            chat_a.clone(),
+            "wamid-expired".to_string(),
+        );
+        QUOTE_TARGETS.lock().insert(
+            expired_key.clone(),
+            CachedQuoteTarget {
+                recorded_at: std::time::Instant::now()
+                    - QUOTE_TARGET_TTL
+                    - std::time::Duration::from_secs(1),
+                context: waproto::whatsapp::ContextInfo {
+                    stanza_id: Some("wamid-expired".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some("wamid-expired"))
+                .is_none()
+        );
+        assert!(
+            !QUOTE_TARGETS.lock().contains_key(&expired_key),
+            "an expired quote target is dropped"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn duplicate_message_ids_in_different_chats_do_not_cross_quote() {
+        let alias = "quote-target-chat-collision-alias";
+        let chat_a = Jid::group("120363000000000011").to_non_ad_string();
+        let chat_b = Jid::group("120363000000000012").to_non_ad_string();
+        let chat_c = Jid::group("120363000000000013").to_non_ad_string();
+        let message_id = "wamid-collision";
+        let key_a = (alias.to_string(), chat_a.clone(), message_id.to_string());
+        let key_b = (alias.to_string(), chat_b.clone(), message_id.to_string());
+
+        let context_a = waproto::whatsapp::ContextInfo {
+            stanza_id: Some(message_id.to_string()),
+            quoted_message: waproto::whatsapp::Message {
+                conversation: Some("from chat a".to_string()),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        let context_b = waproto::whatsapp::ContextInfo {
+            stanza_id: Some(message_id.to_string()),
+            quoted_message: waproto::whatsapp::Message {
+                conversation: Some("from chat b".to_string()),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_a, message_id, context_a);
+        WhatsAppWebChannel::remember_quote_target(alias, &chat_b, message_id, context_b);
+
+        let quoted_in_a =
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_a, Some(message_id))
+                .expect("chat a should resolve its own quote");
+        assert_eq!(
+            quoted_in_a
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("from chat a")
+        );
+        let quoted_in_b =
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_b, Some(message_id))
+                .expect("chat b should resolve its own quote");
+        assert_eq!(
+            quoted_in_b
+                .quoted_message
+                .as_option()
+                .and_then(|message| message.conversation.as_deref()),
+            Some("from chat b")
+        );
+        assert!(
+            WhatsAppWebChannel::quote_context_for_reply(alias, &chat_c, Some(message_id)).is_none(),
+            "a third chat in the same account cannot quote either chat's message"
+        );
+
+        let mut targets = QUOTE_TARGETS.lock();
+        targets.remove(&key_a);
+        targets.remove(&key_b);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn inbound_channel_message_keeps_the_whatsapp_message_id() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        WhatsAppWebChannel::send_inbound_channel_message(
+            &tx,
+            "alias",
+            "+15551234567",
+            "wamid-provider-42",
+            "120363012345678901@g.us".to_string(),
+            "hello".to_string(),
+            Vec::new(),
+            false,
+            ChannelConversationScope::Sender,
+        )
+        .await;
+        let message = rx.recv().await.expect("inbound message delivered");
+        assert_eq!(message.id, "wamid-provider-42");
     }
 
     #[test]
