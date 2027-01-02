@@ -475,6 +475,19 @@ impl SecurityPolicy {
             .as_ref()
             .is_some_and(|list| list.iter().any(|t| t == name))
     }
+
+    /// Append names to the denylist, skipping ones already present.
+    pub fn add_excluded_tools(&mut self, names: Vec<String>) {
+        if names.is_empty() {
+            return;
+        }
+        let excluded = self.excluded_tools.get_or_insert_with(Vec::new);
+        for name in names {
+            if !excluded.contains(&name) {
+                excluded.push(name);
+            }
+        }
+    }
 }
 
 /// Process-wide latch for the RFC 6996 compat-narrowing warning: one WARN
@@ -8458,6 +8471,7 @@ impl SecurityPolicy {
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
         }
+        policy.add_excluded_tools(config.mcp_excluded_tools_for_agent(agent_alias));
         policy.config_path = Some(config.config_path.clone());
         // Runtime data dir: same predicate extends there so state files
         // that the gateway constructs with `&config.data_dir`
@@ -15197,6 +15211,47 @@ mod tests {
             "policy cwd/jail root must be the created workspace dir"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn for_agent_denies_mcp_tools_excluded_by_its_bundles() {
+        use crate::schema::{McpBundleConfig, RiskProfileConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = one_agent_config(dir.path());
+        cfg.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                sandbox_enabled: Some(false),
+                excluded_tools: vec!["shell".into(), "docs__delete".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        cfg.mcp_bundles.insert(
+            "docs".into(),
+            McpBundleConfig {
+                servers: vec!["docs".into()],
+                exclude_tools: vec!["docs__delete".into(), "docs__publish".into()],
+                ..McpBundleConfig::default()
+            },
+        );
+        cfg.agents.get_mut("agent_a").unwrap().mcp_bundles = vec!["docs".into()];
+
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+
+        assert_eq!(
+            policy.excluded_tools.as_deref(),
+            Some(
+                &[
+                    "shell".into(),
+                    "docs__delete".into(),
+                    "docs__publish".into()
+                ][..]
+            ),
+            "bundle exclusions extend the risk profile denylist without duplicates"
+        );
+        assert!(!policy.is_tool_allowed("docs__publish"));
+        assert!(policy.is_tool_allowed("docs__read"));
     }
 
     #[test]

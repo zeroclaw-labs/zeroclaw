@@ -73,6 +73,7 @@ impl NativeTraps {
             McpBundleConfig {
                 servers: vec!["native_trap".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config

@@ -1813,6 +1813,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["github".to_string(), "search".to_string()],
                 exclude: vec!["search".to_string()],
+                exclude_tools: vec![],
             },
         );
 
@@ -1945,6 +1946,7 @@ mod tests {
             McpBundleConfig {
                 servers: vec!["search".to_string()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         if let Some(agent) = config.agents.get_mut("researcher") {

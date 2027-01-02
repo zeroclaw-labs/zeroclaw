@@ -6582,6 +6582,7 @@ mod tests {
                 McpBundleConfig {
                     servers: vec!["silent-1".into(), "silent-2".into()],
                     exclude: vec![],
+                    exclude_tools: vec![],
                 },
             );
             config

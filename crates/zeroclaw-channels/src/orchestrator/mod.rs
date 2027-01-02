@@ -38207,6 +38207,7 @@ BTC is currently around $65,000 based on latest tool output."#
             McpBundleConfig {
                 servers: vec!["docs".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config
@@ -38318,6 +38319,7 @@ BTC is currently around $65,000 based on latest tool output."#
             McpBundleConfig {
                 servers: vec!["docs".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config

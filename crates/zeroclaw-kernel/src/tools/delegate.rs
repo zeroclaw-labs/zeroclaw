@@ -2545,21 +2545,28 @@ impl DelegateTool {
     fn resolve_tool_policy_from_config(
         &self,
         config: Option<&Config>,
+        agent_name: &str,
         risk_profile: &str,
     ) -> Option<SecurityPolicy> {
-        let Some(config) = config else {
-            return self.resolve_tool_policy(risk_profile);
+        let mut policy = match config {
+            Some(config) => {
+                let profile = config.risk_profiles.get(risk_profile)?;
+                SecurityPolicy {
+                    allowed_tools: profile.effective_allowed_tools(),
+                    excluded_tools: if profile.excluded_tools.is_empty() {
+                        None
+                    } else {
+                        Some(profile.excluded_tools.clone())
+                    },
+                    ..SecurityPolicy::default()
+                }
+            }
+            None => self.resolve_tool_policy(risk_profile)?,
         };
-        let profile = config.risk_profiles.get(risk_profile)?;
-        Some(SecurityPolicy {
-            allowed_tools: profile.effective_allowed_tools(),
-            excluded_tools: if profile.excluded_tools.is_empty() {
-                None
-            } else {
-                Some(profile.excluded_tools.clone())
-            },
-            ..SecurityPolicy::default()
-        })
+        if let Some(config) = config.or(self.root_config.as_deref()) {
+            policy.add_excluded_tools(config.mcp_excluded_tools_for_agent(agent_name));
+        }
+        Some(policy)
     }
 
     fn delegate_admits_with_mcp(policy: &SecurityPolicy, name: &str) -> bool {
@@ -5681,9 +5688,11 @@ impl DelegateTool {
             target_config,
             registry: approval_registry,
         } = approval_context;
-        let Some(tool_policy) =
-            self.resolve_tool_policy_from_config(target_config, &agent_config.risk_profile)
-        else {
+        let Some(tool_policy) = self.resolve_tool_policy_from_config(
+            target_config,
+            agent_name,
+            &agent_config.risk_profile,
+        ) else {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -11998,7 +12007,7 @@ mod tests {
         let tool = DelegateTool::new(HashMap::new(), None, test_security());
 
         let flag_policy = tool
-            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "deny_flag")
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "agentic", "deny_flag")
             .expect("deny_flag policy resolves from live config");
         assert_eq!(flag_policy.allowed_tools, Some(Vec::new()));
         assert!(!DelegateTool::delegate_admits_with_mcp(
@@ -12011,7 +12020,7 @@ mod tests {
         ));
 
         let sentinel_policy = tool
-            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "legacy_none")
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "agentic", "legacy_none")
             .expect("legacy_none policy resolves from live config");
         assert_eq!(sentinel_policy.allowed_tools, Some(Vec::new()));
         assert!(!DelegateTool::delegate_admits_with_mcp(
@@ -12022,6 +12031,47 @@ mod tests {
             &sentinel_policy,
             "server__tool"
         ));
+    }
+
+    #[test]
+    fn resolve_tool_policy_from_config_denies_target_bundle_excluded_tools() {
+        let mut config = Config::default();
+        config
+            .risk_profiles
+            .insert("agentic_test".to_string(), RiskProfileConfig::default());
+        config.mcp_bundles.insert(
+            "docs".to_string(),
+            zeroclaw_config::schema::McpBundleConfig {
+                servers: vec!["docs".to_string()],
+                exclude_tools: vec!["docs__delete".to_string()],
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "agentic".to_string(),
+            AliasedAgentConfig {
+                mcp_bundles: vec!["docs".to_string()],
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_risk_profiles(agentic_risk_profiles_with_excluded(Vec::new(), Vec::new()))
+            .with_root_config(Arc::new(config.clone()));
+
+        for policy in [
+            tool.resolve_tool_policy_from_config(Some(&config), "agentic", "agentic_test"),
+            tool.resolve_tool_policy_from_config(None, "agentic", "agentic_test"),
+        ] {
+            let policy = policy.expect("policy resolves");
+            assert!(!DelegateTool::delegate_admits_with_mcp(
+                &policy,
+                "docs__delete"
+            ));
+            assert!(DelegateTool::delegate_admits_with_mcp(
+                &policy,
+                "docs__read"
+            ));
+        }
     }
 
     #[tokio::test]

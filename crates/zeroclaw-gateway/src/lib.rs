@@ -9353,6 +9353,7 @@ path = "{trigger_path}"
             McpBundleConfig {
                 servers: vec!["docs".into()],
                 exclude: Vec::new(),
+                exclude_tools: Vec::new(),
             },
         );
         config

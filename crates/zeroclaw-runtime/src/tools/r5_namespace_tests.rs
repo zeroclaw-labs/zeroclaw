@@ -913,6 +913,7 @@ fn late_grant(config: &mut Config, url: &str) {
         zeroclaw_config::schema::McpBundleConfig {
             servers: vec!["late".into()],
             exclude: Vec::new(),
+            exclude_tools: Vec::new(),
         },
     );
     config.agents.get_mut("namespace").unwrap().mcp_bundles = vec!["late-bundle".into()];
