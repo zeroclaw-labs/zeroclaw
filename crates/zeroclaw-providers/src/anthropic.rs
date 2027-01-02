@@ -2761,17 +2761,30 @@ impl AnthropicModelProvider {
         }
     }
 
+    /// Retain optional usage details from the preferred observation first.
+    fn with_fallback_usage_details(
+        mut preferred: TokenUsage,
+        fallback: Option<&TokenUsage>,
+    ) -> TokenUsage {
+        preferred.reasoning_tokens = preferred
+            .reasoning_tokens
+            .or_else(|| fallback.and_then(|usage| usage.reasoning_tokens));
+        preferred.provider_total_tokens = preferred
+            .provider_total_tokens
+            .or_else(|| fallback.and_then(|usage| usage.provider_total_tokens));
+        preferred.provider_cost_usd = preferred
+            .provider_cost_usd
+            .or_else(|| fallback.and_then(|usage| usage.provider_cost_usd));
+        preferred
+    }
+
     /// Merge two observations of the same attempt without adding them.
     fn merge_terminal_usage(
         top: Option<&TokenUsage>,
         entry: Option<&TokenUsage>,
     ) -> Option<TokenUsage> {
         let complete_and_coherent = |usage: &TokenUsage| {
-            usage.input_tokens.is_some_and(|input| {
-                let cached = usage.cached_input_tokens.unwrap_or(0);
-                let written = usage.cache_creation_input_tokens.unwrap_or(0);
-                cached <= input && written <= input.saturating_sub(cached)
-            }) && usage.output_tokens.is_some()
+            crate::dispatch::cache_partition_input(usage).is_some() && usage.output_tokens.is_some()
         };
         if top.is_none() && entry.is_none() {
             return None;
@@ -2782,17 +2795,7 @@ impl AnthropicModelProvider {
         if let Some(top) = top
             && complete_and_coherent(top)
         {
-            let mut observation = top.clone();
-            observation.reasoning_tokens = observation
-                .reasoning_tokens
-                .or_else(|| entry.and_then(|u| u.reasoning_tokens));
-            observation.provider_total_tokens = observation
-                .provider_total_tokens
-                .or_else(|| entry.and_then(|u| u.provider_total_tokens));
-            observation.provider_cost_usd = observation
-                .provider_cost_usd
-                .or_else(|| entry.and_then(|u| u.provider_cost_usd));
-            return Some(observation);
+            return Some(Self::with_fallback_usage_details(top.clone(), entry));
         }
         // Prefer a coherent complete observation over a field-wise merge
         // that could pair one input total with another attempt view's cache
@@ -2800,41 +2803,26 @@ impl AnthropicModelProvider {
         if let Some(entry) = entry
             && complete_and_coherent(entry)
         {
-            let mut observation = entry.clone();
-            observation.reasoning_tokens = observation
-                .reasoning_tokens
-                .or_else(|| top.and_then(|u| u.reasoning_tokens));
-            observation.provider_total_tokens = observation
-                .provider_total_tokens
-                .or_else(|| top.and_then(|u| u.provider_total_tokens));
-            observation.provider_cost_usd = observation
-                .provider_cost_usd
-                .or_else(|| top.and_then(|u| u.provider_cost_usd));
-            return Some(observation);
+            return Some(Self::with_fallback_usage_details(entry.clone(), top));
         }
-        Some(TokenUsage {
-            input_tokens: top
-                .and_then(|u| u.input_tokens)
-                .or_else(|| entry.and_then(|u| u.input_tokens)),
-            output_tokens: top
-                .and_then(|u| u.output_tokens)
-                .or_else(|| entry.and_then(|u| u.output_tokens)),
-            cached_input_tokens: top
-                .and_then(|u| u.cached_input_tokens)
-                .or_else(|| entry.and_then(|u| u.cached_input_tokens)),
-            cache_creation_input_tokens: top
-                .and_then(|u| u.cache_creation_input_tokens)
-                .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
-            reasoning_tokens: top
-                .and_then(|u| u.reasoning_tokens)
-                .or_else(|| entry.and_then(|u| u.reasoning_tokens)),
-            provider_total_tokens: top
-                .and_then(|u| u.provider_total_tokens)
-                .or_else(|| entry.and_then(|u| u.provider_total_tokens)),
-            provider_cost_usd: top
-                .and_then(|u| u.provider_cost_usd)
-                .or_else(|| entry.and_then(|u| u.provider_cost_usd)),
-        })
+        Some(Self::with_fallback_usage_details(
+            TokenUsage {
+                input_tokens: top
+                    .and_then(|u| u.input_tokens)
+                    .or_else(|| entry.and_then(|u| u.input_tokens)),
+                output_tokens: top
+                    .and_then(|u| u.output_tokens)
+                    .or_else(|| entry.and_then(|u| u.output_tokens)),
+                cached_input_tokens: top
+                    .and_then(|u| u.cached_input_tokens)
+                    .or_else(|| entry.and_then(|u| u.cached_input_tokens)),
+                cache_creation_input_tokens: top
+                    .and_then(|u| u.cache_creation_input_tokens)
+                    .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
+                ..top.cloned().unwrap_or_default()
+            },
+            entry,
+        ))
     }
 
     /// Keep the larger usable lower bounds for an incomplete terminal view.
@@ -2847,10 +2835,7 @@ impl AnthropicModelProvider {
             .and_then(|usage| usage.output_tokens)
             .max(entry.and_then(|usage| usage.output_tokens));
         let eligible_input = |usage: &TokenUsage| {
-            let input = usage.input_tokens?;
-            input
-                .checked_sub(usage.cached_input_tokens.unwrap_or(0))?
-                .checked_sub(usage.cache_creation_input_tokens.unwrap_or(0))?;
+            let input = crate::dispatch::cache_partition_input(usage)?;
             input.checked_add(output.unwrap_or(0))?;
             Some(input)
         };
@@ -2861,21 +2846,16 @@ impl AnthropicModelProvider {
             (None, None) => return Self::merge_terminal_usage(top, entry),
         }?;
 
-        Some(TokenUsage {
-            input_tokens: input_record.input_tokens,
-            output_tokens: output,
-            cached_input_tokens: input_record.cached_input_tokens,
-            cache_creation_input_tokens: input_record.cache_creation_input_tokens,
-            reasoning_tokens: top
-                .and_then(|usage| usage.reasoning_tokens)
-                .or_else(|| entry.and_then(|usage| usage.reasoning_tokens)),
-            provider_total_tokens: top
-                .and_then(|usage| usage.provider_total_tokens)
-                .or_else(|| entry.and_then(|usage| usage.provider_total_tokens)),
-            provider_cost_usd: top
-                .and_then(|usage| usage.provider_cost_usd)
-                .or_else(|| entry.and_then(|usage| usage.provider_cost_usd)),
-        })
+        Some(Self::with_fallback_usage_details(
+            TokenUsage {
+                input_tokens: input_record.input_tokens,
+                output_tokens: output,
+                cached_input_tokens: input_record.cached_input_tokens,
+                cache_creation_input_tokens: input_record.cache_creation_input_tokens,
+                ..top.cloned().unwrap_or_default()
+            },
+            entry,
+        ))
     }
 
     /// Detect a nonconforming response whose top-level usage already sums the
@@ -2915,6 +2895,17 @@ impl AnthropicModelProvider {
             return false;
         };
         Self::usage_equal(Some(&sum), top)
+    }
+
+    fn foreign_iterations(iterations: &[AnthropicUsageIteration]) -> bool {
+        iterations.is_empty()
+            || iterations.iter().enumerate().any(|(index, iteration)| {
+                match iteration.kind.as_deref() {
+                    Some("message") => false,
+                    Some("fallback_message") => index + 1 != iterations.len(),
+                    _ => true,
+                }
+            })
     }
 
     /// Project a decoded response into physical usage observations without
@@ -2975,14 +2966,7 @@ impl AnthropicModelProvider {
             });
         };
 
-        let foreign = iterations.is_empty()
-            || iterations.iter().enumerate().any(|(index, iteration)| {
-                match iteration.kind.as_deref() {
-                    Some("message") => false,
-                    Some("fallback_message") => index + 1 != iterations.len(),
-                    _ => true,
-                }
-            });
+        let foreign = Self::foreign_iterations(iterations);
         let mut entries: Vec<_> = iterations.iter().map(Self::iteration_record).collect();
         let sum_signature = entries.last().is_some_and(|terminal| {
             !Self::usage_equal(terminal.usage.as_ref(), top.as_ref())
@@ -3198,18 +3182,7 @@ impl AnthropicModelProvider {
             let reason = match iterations {
                 None if fallback_blocks == 0 => "incomplete_top_level_usage",
                 None => "handoff_without_iterations",
-                Some(iterations)
-                    if iterations.is_empty()
-                        || iterations.iter().enumerate().any(
-                            |(index, iteration)| match iteration.kind.as_deref() {
-                                Some("message") => false,
-                                Some("fallback_message") => index + 1 != iterations.len(),
-                                _ => true,
-                            },
-                        ) =>
-                {
-                    "foreign_iterations"
-                }
+                Some(iterations) if Self::foreign_iterations(iterations) => "foreign_iterations",
                 Some(iterations) if iterations.len() > 1 && chain.prior.is_empty() => {
                     "summed_iterations"
                 }
@@ -11220,22 +11193,38 @@ data: {\"type\":\"message_stop\"}\n\n";
             .build()
     }
 
-    async fn accounted_messages_response(
+    async fn accounted_messages_fixture(
         body: serde_json::Value,
         fallbacks: bool,
-    ) -> crate::dispatch::AccountedChatOutcome {
-        let (addr, server) = spawn_messages_server(body).await;
+    ) -> (wiremock::MockServer, AnthropicModelProvider) {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
         let provider = AnthropicModelProvider::builder("test")
             .credential(Some("test-key"))
-            .base_url(&format!("http://{addr}"))
+            .base_url(&server.uri())
             .server_fallback_models(if fallbacks {
                 vec!["model-b".to_string()]
             } else {
                 Vec::new()
             })
             .build();
+        (server, provider)
+    }
+
+    async fn accounted_messages_response(
+        body: serde_json::Value,
+        fallbacks: bool,
+    ) -> crate::dispatch::AccountedChatOutcome {
+        let (_server, provider) = accounted_messages_fixture(body, fallbacks).await;
         let messages = [ChatMessage::user("hello")];
-        let outcome = crate::dispatch::ProviderDispatch::from_ref(&provider)
+        crate::dispatch::ProviderDispatch::from_ref(&provider)
             .chat_accounted_outcome(
                 ProviderChatRequest {
                     messages: &messages,
@@ -11246,9 +11235,32 @@ data: {\"type\":\"message_stop\"}\n\n";
                 "model-a",
                 None,
             )
+            .await
+    }
+
+    async fn abandoned_message_attempts(
+        provider: &AnthropicModelProvider,
+    ) -> Vec<crate::dispatch::AccountedAttempt> {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
             .await;
-        server.abort();
-        outcome
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        attempts
     }
 
     #[test]
@@ -12029,32 +12041,15 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_fallback_chargeability_is_drained_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
         let mut body =
             refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
         body["stop_reason"] = serde_json::json!("max_tokens");
         let (addr, server) = spawn_messages_server(body).await;
         let provider = refusal_test_provider(addr);
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
         assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
         server.abort();
     }
 
@@ -12100,6 +12095,67 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(merged.reasoning_tokens, Some(0));
         assert_eq!(merged.provider_total_tokens, Some(12));
         assert_eq!(merged.provider_cost_usd, Some(0.0));
+
+        let partial_top = TokenUsage {
+            input_tokens: Some(5),
+            cached_input_tokens: Some(1),
+            reasoning_tokens: Some(0),
+            provider_cost_usd: Some(0.0),
+            ..TokenUsage::default()
+        };
+        let complete_entry = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cached_input_tokens: Some(2),
+            reasoning_tokens: Some(9),
+            provider_total_tokens: Some(99),
+            provider_cost_usd: Some(0.5),
+            ..TokenUsage::default()
+        };
+        let details = |usage: &TokenUsage| {
+            (
+                usage.reasoning_tokens,
+                usage.provider_total_tokens,
+                usage.provider_cost_usd,
+            )
+        };
+
+        // A coherent complete entry keeps its own details ahead of partial top data.
+        let merged =
+            AnthropicModelProvider::merge_terminal_usage(Some(&partial_top), Some(&complete_entry))
+                .expect("complete entry");
+        assert_eq!(details(&merged), (Some(9), Some(99), Some(0.5)));
+        let entry_without_details = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
+            ..complete_entry.clone()
+        };
+        let merged = AnthropicModelProvider::merge_terminal_usage(
+            Some(&partial_top),
+            Some(&entry_without_details),
+        )
+        .expect("complete entry with fallback details");
+        assert_eq!(details(&merged), (Some(0), None, Some(0.0)));
+
+        // Partial merging selects the entry's input group but retains top-first details.
+        let merged = AnthropicModelProvider::merge_partial_terminal_usage(
+            Some(&partial_top),
+            Some(&complete_entry),
+        )
+        .expect("partial merge");
+        assert_eq!(merged.input_tokens, Some(10));
+        assert_eq!(merged.cached_input_tokens, Some(2));
+        assert_eq!(details(&merged), (Some(0), Some(99), Some(0.0)));
+
+        let partial_entry = TokenUsage {
+            input_tokens: None,
+            ..complete_entry
+        };
+        let merged =
+            AnthropicModelProvider::merge_terminal_usage(Some(&partial_top), Some(&partial_entry))
+                .expect("incomplete observations");
+        assert_eq!(details(&merged), (Some(0), Some(99), Some(0.0)));
     }
 
     #[test]
@@ -12170,25 +12226,13 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn fallback_chain_spends_one_generation_attempt() {
         use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
 
-        let server = MockServer::start().await;
         let body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
         ]));
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
+        let (_server, provider) = accounted_messages_fixture(body, true).await;
         let budget = GenerationAttemptBudget::new(1);
         let scope = AccountedChatScope::new();
         let messages = [ChatMessage::user("hello")];
@@ -12215,9 +12259,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn accounted_incomplete_fallback_keeps_both_attempts_as_lower_bounds() {
-        use crate::dispatch::ProviderDispatch;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12226,31 +12267,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([
             {"type": "fallback"}, {"type": "text", "text": "partial"}
         ]);
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".to_string()])
-            .build();
-        let messages = [ChatMessage::user("hello")];
-        let outcome = ProviderDispatch::from_ref(&provider)
-            .chat_accounted_outcome(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking_level: None,
-                    thinking: None,
-                },
-                "model-a",
-                None,
-            )
-            .await;
+        let outcome = accounted_messages_response(body, true).await;
         let Err(error) = outcome.result else {
             panic!("expected an incomplete response");
         };
@@ -12267,8 +12284,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn accounted_incomplete_fallback_keeps_invalid_prior_observation() {
-        use crate::dispatch::{AttemptUsageOutcome, ProviderDispatch};
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use crate::dispatch::AttemptUsageOutcome;
 
         for prior in [
             serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 7}),
@@ -12287,31 +12303,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             body["content"] = serde_json::json!([
                 {"type": "fallback"}, {"type": "text", "text": "partial"}
             ]);
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".to_string()])
-                .build();
-            let messages = [ChatMessage::user("hello")];
-            let outcome = ProviderDispatch::from_ref(&provider)
-                .chat_accounted_outcome(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking_level: None,
-                        thinking: None,
-                    },
-                    "model-a",
-                    None,
-                )
-                .await;
+            let outcome = accounted_messages_response(body, true).await;
             let Err(error) = outcome.result else {
                 panic!("expected incomplete response");
             };
@@ -12346,8 +12338,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_incomplete_fallback_keeps_invalid_prior_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12356,33 +12346,11 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([
             {"type": "fallback"}, {"type": "text", "text": "partial"}
         ]);
-        let (addr, server) = spawn_messages_server(body).await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&format!("http://{addr}"))
-            .server_fallback_models(vec!["model-b".to_string()])
-            .build();
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let (_server, provider) = accounted_messages_fixture(body, true).await;
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(7), None);
         assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
-        server.abort();
     }
 
     #[tokio::test]
@@ -12441,8 +12409,6 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn abandoned_incomplete_fallback_drains_expanded_attempts_once() {
-        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
-
         let mut body = accounted_body(serde_json::json!([
             {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
             {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
@@ -12451,26 +12417,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         body["content"] = serde_json::json!([{"type": "text", "text": "partial"}]);
         let (addr, server) = spawn_messages_server(body).await;
         let provider = refusal_test_provider(addr);
-        let scope = AccountedChatScope::new();
-        let messages = [ChatMessage::user("hello")];
-        let result = scope
-            .scope(ProviderDispatch::from_ref(&provider).chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "model-a",
-                None,
-            ))
-            .await;
-        assert!(result.is_err());
-        let attempts = scope.take_abandoned_anthropic_incomplete();
+        let attempts = abandoned_message_attempts(&provider).await;
         assert_eq!(attempts.len(), 2);
         assert_accounted_attempt(&attempts[0], "model-a", true, "unknown", Some(7), Some(2));
         assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
-        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
         server.abort();
     }
 

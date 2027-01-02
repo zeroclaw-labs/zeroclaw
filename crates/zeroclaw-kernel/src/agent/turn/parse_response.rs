@@ -424,25 +424,25 @@ pub(crate) async fn record_accepted_chat_response(
         turn_id: Some(ctx.turn_id.to_string()),
         messages: capture_llm_messages(history, Some(response_text), native_tool_calls),
     });
-    let cost_usd = if crate::agent::cost::goal_operation_accounting_is_scoped() {
-        usage.and_then(|usage| {
+    let usage = AccountedAttempt::accepted_usage(accepted_attempt, usage);
+    let input_tokens = usage.and_then(|usage| usage.input_tokens);
+    let output_tokens = usage.and_then(|usage| usage.output_tokens);
+    let cost_usd = usage.and_then(|usage| {
+        if crate::agent::cost::goal_operation_accounting_is_scoped() {
             accepted_attempt.map_or_else(
                 || crate::agent::cost::compute_cost_usd(effective_provider, effective_model, usage),
                 |attempt| crate::agent::cost::compute_attempt_cost_usd(attempt, usage),
             )
-        })
-    } else {
-        usage
-            .and_then(|usage| {
-                record_accepted_attempt_cost_usage(
-                    effective_provider,
-                    effective_model,
-                    usage,
-                    accepted_attempt,
-                )
-            })
+        } else {
+            record_accepted_attempt_cost_usage(
+                effective_provider,
+                effective_model,
+                usage,
+                accepted_attempt,
+            )
             .map(|(_total_tokens, cost_usd)| cost_usd)
-    };
+        }
+    });
     // Exactly one per accepted response, even when the provider returned no
     // usage data, so terminal identity and context-window accounting describe
     // the accepted serving provider/model. Ordinary sessions settle rejected
@@ -451,14 +451,12 @@ pub(crate) async fn record_accepted_chat_response(
     // included, with its Goal accountant, so this event's cost is a pure
     // projection and writes no ledger row.
     //
-    // `input_tokens` stays strictly provider-reported: `None` here means the
-    // provider reported nothing, and every accounting/persistence consumer
-    // depends on that. Local OpenAI-compatible servers (llama.cpp and
-    // similar) routinely omit `usage`, which would leave the context meter
-    // with a budget but no numerator, so publish a *separate*, explicitly
-    // estimated value for display only.
+    // `input_tokens` contains the measured input from the accepted usage
+    // observation. If that observation has no measured input, leave the
+    // field absent for accounting and persistence. A separate display-only
+    // estimate gives the context meter a numerator when a provider omits
+    // input usage, as some local OpenAI-compatible servers do.
     //
-    // Deliberately computed only when the provider omitted `input_tokens`.
     // Substituting an estimate into `input_tokens` would break the documented
     // invariant that `cached_input_tokens` is a subset of the total: a
     // cached-only response (total absent, cached 80_000) would otherwise

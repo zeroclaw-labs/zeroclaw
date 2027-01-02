@@ -198,8 +198,8 @@ use the recorded dollar amounts.
 
 Each `TokenUsage` record carries two pricing-provenance fields:
 
-- `unpriced_tokens`: the input, cached-input, or output token subset whose
-  effective rate was unavailable. It is `0` for fully priced calls, including
+- `unpriced_tokens`: the input, cached-input, or output token subset for which
+  cost could not be determined. It is `0` for fully priced calls, including
   calls priced at a deliberately free `0.0` input or output rate and calls
   whose `0.0` cached-input rate fell back to the standard input rate.
 - `pricing_available`: compatibility summary of that provenance. New records
@@ -229,10 +229,9 @@ missing provenance cannot be reconstructed safely after the fact.
 
 `cost_usd` is computed at record time from the rate sheet in effect
 **at that moment**. Records are immutable: if the operator adds
-rates after some requests have already been recorded, those existing
-records keep `cost_usd = 0`. Only requests made after the rate is
-configured (and the daemon reloaded so the orchestrator's pricing
-map rebuilds) carry a non-zero cost.
+rates after some requests have already been recorded, those records keep the
+original `cost_usd`, including any partial cost. The new rates apply only to
+later requests after the daemon reloads and rebuilds its pricing map.
 
 This is the most common surprise after first enabling the rate sheet.
 The fix is to wait for new requests; there's no retroactive repricing.
@@ -259,9 +258,10 @@ warning banner ahead of the hard limit; defaults to 80%.
 
 Budget comparisons use recorded `cost_usd`, so they cannot account for the
 `unpriced_tokens` subset. A daily or monthly total below its cap is not a safety
-assurance while the current month contains unpriced tokens. Configure the
-missing rate dimensions and generate a new request before relying on cap
-enforcement; existing ledger rows are never retroactively repriced.
+assurance while the current month contains unpriced tokens. If rates are
+missing, configure them and verify pricing on a new request. Usage with an
+unidentified model or unknown chargeability stays outside the spending cap even
+with rates configured. Existing ledger rows are never retroactively repriced.
 
 The mode applies to the shared `daily_limit_usd` and `monthly_limit_usd`
 limits. It is read together with the limits at each check, so it follows the
@@ -446,10 +446,12 @@ request.
 **`zeroclaw status` says pricing is unavailable even though some rates are configured.**
 Pricing is resolved per token-bearing dimension. For example, an input rate
 does not price output tokens, and a cached-input rate does not price uncached
-input. Add the dimensions named by the runtime warning. A configured `0.0`
-input or output rate is a valid free rate and does not trigger the status
-warning; a configured `0.0` cached-input rate bills cached tokens at the
-standard input rate and does not trigger it either.
+input. If the runtime logs `Cost tracking: pricing is incomplete`, add the rate
+dimensions it names. Usage with an unidentified model or unknown chargeability
+produces no missing-rate warning and stays unpriced even with rates configured.
+A configured `0.0` input or output rate is a valid free rate and does not
+trigger the status warning. A configured `0.0` cached-input rate falls back to
+the standard input rate.
 
 **Drift detected against `cost.rates.*` paths after save.** A pre
 v0.8.0 daemon mangled hyphenated HashMap keys in the dirty-save path,
@@ -458,10 +460,10 @@ v0.8.0+ it's a real bug: the dirty-path resolution lives in
 `crates/zeroclaw-config/src/schema.rs::apply_dirty_path`; file an
 issue with the daemon version and the path that drifted.
 
-**`missing_pricing` warns spam the log.** The runtime emits this once per
-`(provider_type, model)` pair when a token-bearing input, cached-input, or
-output dimension remains unpriced after `resolve_rates_opt` merges configured,
-live, and global-catalog rates. The warning names the incomplete dimensions; a
+**The log warns repeatedly about incomplete pricing.** The runtime emits this
+warning once per `(model_provider, model)` pair per process when a token-bearing
+input, cached-input, or output dimension remains unpriced after configured,
+live, and global-catalog rates are merged. The warning names the incomplete dimensions; a
 partially configured model can therefore warn even though another dimension is
 already priced. Add only the missing dimensions for the exact model id named by
 the warning. Some providers return versioned ids such as

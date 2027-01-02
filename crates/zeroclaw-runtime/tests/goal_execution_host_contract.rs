@@ -1718,6 +1718,7 @@ enum AnthropicCase {
     CompleteRefusal,
     CompleteHandoff,
     CompleteHandoffStreamed,
+    MissingTerminalTopOutput { emit_events: bool },
     UnattributedTerminal,
     CostLimitedUnpricedHandoff,
     KnownUnbilledFallback,
@@ -1726,6 +1727,17 @@ enum AnthropicCase {
     MissingOutputFallback,
     UnattributedTerminalRefusal,
     AllRefused(&'static str),
+}
+
+impl AnthropicCase {
+    fn emits_events(self) -> bool {
+        matches!(
+            self,
+            Self::CompleteHandoffStreamed
+                | Self::KnownUnbilledFallbackStreamed
+                | Self::MissingTerminalTopOutput { emit_events: true }
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2226,10 +2238,8 @@ impl ScriptedLease {
         }
 
         let server = MockServer::start().await;
-        let streamed = matches!(
-            case,
-            AnthropicCase::CompleteHandoffStreamed | AnthropicCase::KnownUnbilledFallbackStreamed
-        );
+        let streamed = case.emits_events();
+        let cached_handoff = matches!(case, AnthropicCase::CompleteHandoffStreamed);
         let chargeability_case = matches!(
             case,
             AnthropicCase::KnownUnbilledFallback
@@ -2270,7 +2280,7 @@ impl ScriptedLease {
         let terminal_input =
             if chargeability_case || matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
                 412
-            } else if streamed {
+            } else if cached_handoff {
                 12
             } else {
                 50
@@ -2309,6 +2319,7 @@ impl ScriptedLease {
                 | AnthropicCase::CompleteRefusal
                 | AnthropicCase::CompleteHandoff
                 | AnthropicCase::CompleteHandoffStreamed
+                | AnthropicCase::MissingTerminalTopOutput { .. }
                 | AnthropicCase::UnattributedTerminal
                 | AnthropicCase::UnattributedTerminalRefusal
                 | AnthropicCase::CostLimitedUnpricedHandoff
@@ -2323,6 +2334,7 @@ impl ScriptedLease {
                 AnthropicCase::CompleteRefusal
                     | AnthropicCase::CompleteHandoff
                     | AnthropicCase::CompleteHandoffStreamed
+                    | AnthropicCase::MissingTerminalTopOutput { .. }
                     | AnthropicCase::CostLimitedUnpricedHandoff
                     | AnthropicCase::KnownUnbilledFallback
                     | AnthropicCase::KnownUnbilledFallbackStreamed
@@ -2341,13 +2353,16 @@ impl ScriptedLease {
                     first["output_tokens"] = serde_json::json!(0);
                 }
                 first
-            } else if streamed {
+            } else if cached_handoff {
                 serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 10,
                     "cache_read_input_tokens": 4, "cache_creation_input_tokens": 1, "output_tokens": 2})
             } else {
                 serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10})
             };
             usage["iterations"] = serde_json::json!([first, terminal]);
+        }
+        if matches!(case, AnthropicCase::MissingTerminalTopOutput { .. }) {
+            usage.as_object_mut().unwrap().remove("output_tokens");
         }
         let mut response_body = serde_json::json!({
             "model": "model-b",
@@ -6209,8 +6224,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
 
     const CHILD_ENV: &str = "ZEROCLAW_GOAL_ANTHROPIC_FALLBACK_TEST_CHILD";
     if std::env::var_os(CHILD_ENV).is_none() {
-        // The provider's HTTP-client cache is process-wide and must not reuse
-        // connections owned by another test's Tokio runtime.
+        // Keep this host fixture in its existing isolated test process.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -6241,6 +6255,8 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
         AnthropicCase::CompleteRefusal,
         AnthropicCase::CompleteHandoff,
         AnthropicCase::CompleteHandoffStreamed,
+        AnthropicCase::MissingTerminalTopOutput { emit_events: false },
+        AnthropicCase::MissingTerminalTopOutput { emit_events: true },
         AnthropicCase::UnattributedTerminal,
         AnthropicCase::CostLimitedUnpricedHandoff,
     ];
@@ -6249,11 +6265,12 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
     }) {
         let overflow = matches!(case, AnthropicCase::OverflowingNativeInput);
         let cost_limited_unpriced = matches!(case, AnthropicCase::CostLimitedUnpricedHandoff);
+        let missing_top_output = matches!(case, AnthropicCase::MissingTerminalTopOutput { .. });
         let mut fixture = EngineFixture::with_ingress(
             &[],
             &[SCRIPTED_COMPLETE],
             Some(ScriptedFault::ParentAnthropic(case)),
-            ingress,
+            ingress.clone(),
         )
         .await;
         assert_eq!(
@@ -6263,7 +6280,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                     fixture.scope.task_id(),
                     fixture.scope.session_id(),
                     fixture.scope.execution_epoch(),
-                    (!overflow).then_some(1_000),
+                    (!overflow && !missing_top_output).then_some(1_000),
                     cost_limited_unpriced.then_some(1.0),
                 )
                 .await
@@ -6302,7 +6319,8 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             )
             .unwrap(),
         );
-        let streamed = matches!(case, AnthropicCase::CompleteHandoffStreamed);
+        let streamed = case.emits_events();
+        let cached_handoff = matches!(case, AnthropicCase::CompleteHandoffStreamed);
         let engine = fixture.runtime.execution_engine(factory);
         let settings = host_settings(&fixture.config);
         let request = fixture.request.take().unwrap();
@@ -6338,6 +6356,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 | AnthropicCase::CompleteRefusal
                 | AnthropicCase::CompleteHandoff
                 | AnthropicCase::CompleteHandoffStreamed
+                | AnthropicCase::MissingTerminalTopOutput { .. }
                 | AnthropicCase::UnattributedTerminal
                 | AnthropicCase::CostLimitedUnpricedHandoff
         );
@@ -6409,7 +6428,7 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                 .0,
             if overflow {
                 u64::MAX
-            } else if streamed {
+            } else if cached_handoff {
                 34
             } else if chain {
                 165
@@ -6426,7 +6445,10 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
         );
         if chain {
             assert_eq!(rows[0].usage.model, "model-a");
-            assert_eq!(rows[0].usage.total_tokens, if streamed { 17 } else { 110 });
+            assert_eq!(
+                rows[0].usage.total_tokens,
+                if cached_handoff { 17 } else { 110 }
+            );
         }
         let terminal = rows.last().unwrap();
         if overflow {
@@ -6434,7 +6456,10 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             assert_eq!(terminal.usage.output_tokens, 0);
             assert_eq!(terminal.usage.cached_input_tokens, 1);
         } else {
-            assert_eq!(terminal.usage.total_tokens, if streamed { 17 } else { 55 });
+            assert_eq!(
+                terminal.usage.total_tokens,
+                if cached_handoff { 17 } else { 55 }
+            );
         }
         assert_eq!(
             terminal.usage.model,
@@ -6453,21 +6478,24 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
         } else {
             assert!(terminal.usage.pricing_available);
         }
-        if complete_handoff && !streamed {
+        if (complete_handoff && !cached_handoff) || missing_top_output {
             assert!((rows[0].usage.cost_usd - 0.00012).abs() < 1e-12);
             assert!((terminal.usage.cost_usd - 0.00017).abs() < 1e-12);
         }
-        if streamed {
-            assert!(rows.iter().all(|row| {
-                row.task_id.as_deref() == Some(fixture.scope.task_id())
-                    && row.provider_ref.as_deref() == Some("primary")
-            }));
+        if cached_handoff {
             assert_eq!(rows[0].usage.input_tokens, 15);
             assert_eq!(rows[0].usage.cached_input_tokens, 4);
             assert_eq!(rows[0].usage.cache_creation_input_tokens, 1);
             assert!((rows[0].usage.cost_usd - 0.000_017_5).abs() < 1e-12);
             assert!((terminal.usage.cost_usd - 0.000_056).abs() < 1e-12);
-
+        }
+        if streamed || missing_top_output {
+            assert!(rows.iter().all(|row| {
+                row.task_id.as_deref() == Some(fixture.scope.task_id())
+                    && row.provider_ref.as_deref() == Some("primary")
+            }));
+        }
+        if streamed {
             let script = fixture.driver.script.lock().unwrap();
             let usage: Vec<_> = script
                 .events
@@ -6501,7 +6529,13 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                     usage[0].3,
                     usage[0].5
                 ),
-                ("primary", "model-a", Some(15), Some(2), false)
+                (
+                    "primary",
+                    "model-a",
+                    Some(if cached_handoff { 15 } else { 100 }),
+                    Some(if cached_handoff { 2 } else { 10 }),
+                    false,
+                )
             );
             assert_eq!(
                 (
@@ -6511,10 +6545,73 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
                     usage[1].3,
                     usage[1].5
                 ),
-                ("primary", "model-b", Some(12), Some(5), true)
+                (
+                    "primary",
+                    "model-b",
+                    Some(if cached_handoff { 12 } else { 50 }),
+                    Some(5),
+                    true,
+                )
             );
             assert!((usage[0].4.unwrap() - rows[0].usage.cost_usd).abs() < 1e-12);
             assert!((usage[1].4.unwrap() - terminal.usage.cost_usd).abs() < 1e-12);
+        }
+        if missing_top_output {
+            assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+            assert_eq!(
+                fixture.task().await.execution_epoch,
+                fixture.scope.execution_epoch() + 1
+            );
+            let (reopened_tracker, _) = real_goal_accounting(&fixture);
+            let (tokens, cost, priced) = reopened_tracker
+                .get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id())
+                .unwrap();
+            assert_eq!(tokens, 165);
+            assert!(priced);
+            assert!((cost - 0.00029).abs() < 1e-12);
+
+            let reopened_store = Arc::new(
+                SqliteTaskStore::new(fixture.driver.control_db.parent().unwrap()).unwrap(),
+            );
+            let reopened_goal = reopened_store
+                .get_goal_task(fixture.scope.task_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reopened_goal.accounting_state,
+                GoalAccountingState::OutcomeUnknown
+            );
+            assert!(
+                reopened_goal.pending_call_id.is_none()
+                    && reopened_goal.pending_call_epoch.is_none()
+            );
+            let resumed = GoalRuntime::new(reopened_store)
+                .submit(
+                    &settings,
+                    ingress,
+                    fixture.driver.clone(),
+                    GoalCommand::Resume { response: None },
+                )
+                .await
+                .unwrap();
+            let (response, request) = resumed.into_parts();
+            let GoalResponse::Terminal(terminal) = response else {
+                panic!("expected terminal Goal, got {response:?}");
+            };
+            assert_eq!(terminal.task_id, fixture.scope.task_id());
+            assert_eq!(terminal.status, TaskStatus::Failed);
+            assert_eq!(
+                terminal.accounting_state,
+                GoalAccountingState::OutcomeUnknown
+            );
+            assert_eq!(
+                terminal.execution_epoch,
+                fixture.scope.execution_epoch() + 1
+            );
+            assert!(terminal.token_limit.is_none() && terminal.cost_limit_usd.is_none());
+            assert!(!terminal.resumable && request.is_none());
+            assert_eq!(fixture.steps(), steps);
         }
     }
 }

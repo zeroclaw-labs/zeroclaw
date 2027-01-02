@@ -12996,21 +12996,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     .map(|m| m.model.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                let warn_fallback = format!(
-                                    "  ⚠ Pricing unavailable for {count} model(s) ({tokens} tokens uncosted): {models}. \
-Recorded spend is understated and daily/monthly caps CANNOT be enforced for these. \
-Add pricing to the active provider profile or supply a catalog entry."
-                                );
                                 eprintln!(
                                     "{}",
-                                    ta(
+                                    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
                                         "cli-status-pricing-unavailable",
                                         &[
                                             ("count", &count),
                                             ("tokens", &tokens),
                                             ("models", &models),
                                         ],
-                                        &warn_fallback
                                     )
                                 );
                             }

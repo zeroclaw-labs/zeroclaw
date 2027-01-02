@@ -8114,8 +8114,8 @@ mod trim_budget_tests {
 
 #[cfg(test)]
 pub(crate) fn run_anthropic_test_in_fresh_process(test_name: &str, child_env: &str) -> bool {
-    // The real provider uses a process-wide HTTP-client cache. Keep these
-    // fixtures separate from connections spawned by other tests' runtimes.
+    // Run the selected fixture in a child process. Inside the child, return
+    // false so the test runs its fixture.
     if std::env::var_os(child_env).is_some() {
         return false;
     }
@@ -8135,6 +8135,42 @@ pub(crate) fn run_anthropic_test_in_fresh_process(test_name: &str, child_env: &s
 }
 
 #[cfg(test)]
+async fn anthropic_messages_fixture(
+    body: serde_json::Value,
+) -> (
+    wiremock::MockServer,
+    zeroclaw_providers::anthropic::AnthropicModelProvider,
+) {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = zeroclaw_providers::anthropic::AnthropicModelProvider::builder("test")
+        .credential(Some("test-key"))
+        .base_url(&server.uri())
+        .server_fallback_models(vec!["model-b".into()])
+        .build();
+    (server, provider)
+}
+
+#[cfg(test)]
+fn read_required_cost_records(
+    workspace: &std::path::Path,
+) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+    let ledger = std::fs::read_to_string(workspace.join("state/costs.jsonl"))
+        .expect("persisted cost ledger");
+    ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[cfg(test)]
 mod active_route_context_tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -8149,6 +8185,7 @@ mod active_route_context_tests {
     #[derive(Default)]
     struct RouteObserver {
         responses: Mutex<Vec<(String, String)>>,
+        usage: Mutex<Vec<(Option<u64>, Option<u64>)>>,
     }
 
     impl crate::observability::Observer for RouteObserver {
@@ -8156,6 +8193,8 @@ mod active_route_context_tests {
             if let ObserverEvent::LlmResponse {
                 model_provider,
                 model,
+                input_tokens,
+                output_tokens,
                 ..
             } = event
             {
@@ -8163,6 +8202,10 @@ mod active_route_context_tests {
                     .lock()
                     .expect("response lock")
                     .push((model_provider.clone(), model.clone()));
+                self.usage
+                    .lock()
+                    .expect("usage lock")
+                    .push((*input_tokens, *output_tokens));
             }
         }
 
@@ -8726,30 +8769,17 @@ vision_model_provider = "custom.vision"
     }
     #[tokio::test]
     async fn unknown_fallback_chargeability_emits_usage_without_cost() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::model_provider::ChatRequest;
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
         use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        let (_server, provider) = super::anthropic_messages_fixture(serde_json::json!({
                 "model": "model-b", "stop_reason": "end_turn",
                 "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}}, {"type": "text", "text": "done"}],
                 "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
                     {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 0},
                     {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
                 ]}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
+            })).await;
         let messages = [ChatMessage::user("hello")];
         let scope = AccountedChatScope::new();
         let result = scope
@@ -8788,13 +8818,6 @@ vision_model_provider = "custom.vision"
 
     #[tokio::test]
     async fn anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity() {
-        if super::run_anthropic_test_in_fresh_process(
-            "agent::turn::active_route_context_tests::anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity",
-            "ZEROCLAW_ANTHROPIC_FALLBACK_TURN_TEST_CHILD",
-        ) {
-            return;
-        }
-
         use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
@@ -8858,7 +8881,7 @@ vision_model_provider = "custom.vision"
             }
         }
 
-        #[derive(Debug)]
+        #[derive(Clone, Debug)]
         struct Case {
             requested: &'static str,
             terminal_model: Option<&'static str>,
@@ -8949,33 +8972,15 @@ vision_model_provider = "custom.vision"
                 expected_cost: 170.0 / 1_000_000.0,
             },
         ];
-        let semantic_empty_case = Case {
-            requested: "model-a",
-            terminal_model: Some("model-b"),
-            top_model: Some("model-b"),
-            prior: true,
-            handoff: false,
-            poison_sink: false,
-            expected_model: "model-b",
-            expected_route: "model-b",
-            expected_cost: 170.0 / 1_000_000.0,
-        };
-        let stream_recovery_case = Case {
-            requested: "model-a",
-            terminal_model: Some("model-b"),
-            top_model: Some("model-b"),
-            prior: true,
-            handoff: false,
-            poison_sink: false,
-            expected_model: "model-b",
-            expected_route: "model-b",
-            expected_cost: 170.0 / 1_000_000.0,
-        };
-        for (case, semantic_empty, stream_recovery) in cases
+        let semantic_empty_case = cases[0].clone();
+        let stream_recovery_case = cases[0].clone();
+        let partial_case = cases[0].clone();
+        for (case, semantic_empty, stream_recovery, partial) in cases
             .into_iter()
-            .map(|case| (case, false, false))
-            .chain(std::iter::once((semantic_empty_case, true, false)))
-            .chain(std::iter::once((stream_recovery_case, false, true)))
+            .map(|case| (case, false, false, false))
+            .chain(std::iter::once((semantic_empty_case, true, false, false)))
+            .chain(std::iter::once((stream_recovery_case, false, true, false)))
+            .chain(std::iter::once((partial_case, false, false, true)))
         {
             let server = MockServer::start().await;
             let route = Arc::new(Mutex::new(None));
@@ -8994,6 +8999,12 @@ vision_model_provider = "custom.vision"
                 body["usage"]["iterations"] = serde_json::json!([
                     {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10}, terminal
                 ]);
+            }
+            if partial {
+                body["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("output_tokens");
             }
             if case.handoff {
                 body["content"] =
@@ -9143,13 +9154,7 @@ vision_model_provider = "custom.vision"
                 assert_eq!((&*usage[1].0, usage[1].1), ("model-b", false));
                 assert!((usage[0].2.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
                 assert!((usage[1].2.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
-                let ledger =
-                    std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-                        .unwrap();
-                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let rows = crate::agent::turn::read_required_cost_records(workspace.path());
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0].usage.model, "model-a");
                 assert_eq!(rows[1].usage.model, "model-b");
@@ -9250,6 +9255,12 @@ vision_model_provider = "custom.vision"
                 observer.responses.lock().unwrap().last().unwrap().1,
                 case.expected_model
             );
+            if partial {
+                assert_eq!(
+                    observer.usage.lock().unwrap().last(),
+                    Some(&(Some(50), None))
+                );
+            }
             if !case.poison_sink {
                 let route = route.lock().unwrap();
                 let route = route.as_ref().unwrap();

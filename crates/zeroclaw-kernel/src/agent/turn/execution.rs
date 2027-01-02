@@ -493,8 +493,12 @@ impl ResolvedModelAccess<'_> {
                 };
                 // Only a semantically valid result controls accepted context
                 // usage and successful response telemetry.
-                let accepted_cost_usd = if goal_scoped {
-                    response.usage.as_ref().and_then(|usage| {
+                let usage = zeroclaw_providers::dispatch::AccountedAttempt::accepted_usage(
+                    accepted_attempt,
+                    response.usage.as_ref(),
+                );
+                let accepted_cost_usd = usage.and_then(|usage| {
+                    if goal_scoped {
                         accepted_attempt.map_or_else(
                             || {
                                 crate::agent::cost::compute_cost_usd(
@@ -505,9 +509,7 @@ impl ResolvedModelAccess<'_> {
                             },
                             |attempt| crate::agent::cost::compute_attempt_cost_usd(attempt, usage),
                         )
-                    })
-                } else {
-                    response.usage.as_ref().and_then(|usage| {
+                    } else {
                         crate::agent::cost::record_accepted_attempt_cost_usage(
                             accounted_provider,
                             accounted_model,
@@ -515,8 +517,8 @@ impl ResolvedModelAccess<'_> {
                             accepted_attempt,
                         )
                         .map(|(_, cost_usd)| cost_usd)
-                    })
-                };
+                    }
+                });
                 // The accepted leaf is always projected (even usage-less, so
                 // terminal identity stays coherent); the caller emits it with
                 // `accepted: true`.
@@ -524,21 +526,14 @@ impl ResolvedModelAccess<'_> {
                     provider_ref: accounted_provider.to_string(),
                     model: accounted_model.to_string(),
                     accepted_route_model,
-                    input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
-                    cached_input_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.cached_input_tokens),
-                    output_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens),
+                    input_tokens: usage.and_then(|usage| usage.input_tokens),
+                    cached_input_tokens: usage.and_then(|usage| usage.cached_input_tokens),
+                    output_tokens: usage.and_then(|usage| usage.output_tokens),
                     cost_usd: accepted_cost_usd,
                     accepted: true,
-                    // The caller (max_iter) fills this from the summary
-                    // request's message history when the provider omitted
-                    // `input_tokens`, so the context meter keeps its numerator
-                    // after the final-summary event.
+                    // The final-summary caller can estimate input from the
+                    // request history if accepted usage has no measured input.
+                    // Only the context meter uses that estimate.
                     estimated_input_tokens: None,
                 });
                 settlement.map_err(Settlement)?;
@@ -718,6 +713,51 @@ mod run_model_query_tests {
     use zeroclaw_providers::reliable::ReliableModelProvider;
     use zeroclaw_providers::traits::TokenUsage;
     use zeroclaw_providers::{ChatMessage, ModelProvider, ReliableRejectedCompletionUsage};
+
+    async fn anthropic_query_fixture(
+        body: serde_json::Value,
+        config: zeroclaw_config::schema::CostConfig,
+        rates: std::collections::HashMap<String, f64>,
+    ) -> (
+        wiremock::MockServer,
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        tempfile::TempDir,
+        Arc<crate::cost::CostTracker>,
+        ToolLoopCostTrackingContext,
+    ) {
+        let (server, provider) = crate::agent::turn::anthropic_messages_fixture(body).await;
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(crate::cost::CostTracker::new(config, workspace.path()).unwrap());
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(std::collections::HashMap::from([(
+                "anthropic.test".to_string(),
+                rates,
+            )])),
+        );
+        (server, provider, workspace, tracker, ctx)
+    }
+
+    async fn run_anthropic_fixture_query(
+        provider: &zeroclaw_providers::anthropic::AnthropicModelProvider,
+        ctx: ToolLoopCostTrackingContext,
+        request: ChatRequest<'_>,
+        summaries: &mut Vec<super::SettledAttemptSummary>,
+    ) -> anyhow::Result<ChatResponse> {
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: provider,
+                    provider_name: "anthropic.test",
+                    model: "model-a",
+                    dispatch_model: "model-a",
+                    temperature: None,
+                }
+                .run_model_query(request, summaries)
+                .await
+            })
+            .await
+    }
 
     /// Provider stub returning a fixed reply WITH token usage, so the seam's
     /// cost-recording path has something to record.
@@ -1899,72 +1939,40 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn semantic_empty_fallback_settles_all_attempts_as_rejected() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "model": "model-b",
-                "content": [],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
-                    {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
-                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
-                ]}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let tracker = Arc::new(
-            crate::cost::CostTracker::new(
-                zeroclaw_config::schema::CostConfig::default(),
-                workspace.path(),
-            )
-            .unwrap(),
-        );
-        let ctx = ToolLoopCostTrackingContext::new(
-            tracker,
-            Arc::new(HashMap::from([(
-                "anthropic.test".to_string(),
-                HashMap::from([
-                    ("model-a.input".to_string(), 1.0),
-                    ("model-a.output".to_string(), 2.0),
-                    ("model-b.input".to_string(), 3.0),
-                    ("model-b.output".to_string(), 4.0),
-                ]),
-            )])),
-        );
+        let body = serde_json::json!({
+            "model": "model-b",
+            "content": [],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+            ]}
+        });
+        let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+            body,
+            zeroclaw_config::schema::CostConfig::default(),
+            HashMap::from([
+                ("model-a.input".to_string(), 1.0),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+            ]),
+        )
+        .await;
         let messages = [ChatMessage::user("hello")];
         let mut summaries = Vec::new();
-        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(ctx), async {
-                ResolvedModelAccess {
-                    model_provider: &provider,
-                    provider_name: "anthropic.test",
-                    model: "model-a",
-                    dispatch_model: "model-a",
-                    temperature: None,
-                }
-                .run_model_query(
-                    ChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                        thinking_level: None,
-                    },
-                    &mut summaries,
-                )
-                .await
-            })
-            .await;
+        let result = run_anthropic_fixture_query(
+            &provider,
+            ctx,
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            },
+            &mut summaries,
+        )
+        .await;
         assert!(result.is_err());
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().all(|summary| !summary.accepted));
@@ -1972,11 +1980,7 @@ mod run_model_query_tests {
         assert_eq!(summaries[1].model, "model-b");
         assert!((summaries[0].cost_usd.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
         assert!((summaries[1].cost_usd.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
-        let stored = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].usage.model, "model-a");
         assert_eq!(rows[1].usage.model, "model-b");
@@ -1987,90 +1991,54 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn incomplete_fallback_invalid_prior_is_not_billed_in_ordinary_turns() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
         let mut results = Vec::new();
         for partial in [false, true] {
-            let server = MockServer::start().await;
             let prior = if partial {
                 serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 7})
             } else {
                 serde_json::json!({"type": "message", "model": "model-a"})
             };
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "model": "model-b",
-                    "content": [{"type": "fallback"}, {"type": "text", "text": "partial"}],
-                    "stop_reason": "max_tokens",
-                    "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
-                        prior,
-                        {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
-                    ]}
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".into()])
-                .build();
-            let workspace = tempfile::TempDir::new().unwrap();
-            let tracker = Arc::new(
-                crate::cost::CostTracker::new(
-                    zeroclaw_config::schema::CostConfig::default(),
-                    workspace.path(),
-                )
-                .unwrap(),
-            );
-            let ctx = ToolLoopCostTrackingContext::new(
-                tracker,
-                Arc::new(HashMap::from([(
-                    "anthropic.test".to_string(),
-                    HashMap::from([
-                        ("model-a.input".to_string(), 1.0),
-                        ("model-a.output".to_string(), 2.0),
-                        ("model-b.input".to_string(), 3.0),
-                        ("model-b.output".to_string(), 4.0),
-                    ]),
-                )])),
-            );
+            let body = serde_json::json!({
+                "model": "model-b",
+                "content": [{"type": "fallback"}, {"type": "text", "text": "partial"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
+                    prior,
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                ]}
+            });
+            let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                body,
+                zeroclaw_config::schema::CostConfig::default(),
+                HashMap::from([
+                    ("model-a.input".to_string(), 1.0),
+                    ("model-a.output".to_string(), 2.0),
+                    ("model-b.input".to_string(), 3.0),
+                    ("model-b.output".to_string(), 4.0),
+                ]),
+            )
+            .await;
             let turn_usage = Arc::clone(&ctx.turn_usage);
             let messages = [ChatMessage::user("hello")];
             let mut summaries = Vec::new();
-            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(ctx), async {
-                    ResolvedModelAccess {
-                        model_provider: &provider,
-                        provider_name: "anthropic.test",
-                        model: "model-a",
-                        dispatch_model: "model-a",
-                        temperature: None,
-                    }
-                    .run_model_query(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking: None,
-                            thinking_level: None,
-                        },
-                        &mut summaries,
-                    )
-                    .await
-                })
-                .await;
+            let result = run_anthropic_fixture_query(
+                &provider,
+                ctx,
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                &mut summaries,
+            )
+            .await;
             assert!(result.is_err());
             assert_eq!(summaries.len(), 1);
             assert_eq!(summaries[0].model, "model-b");
             let usage = *turn_usage.lock();
-            let stored =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].usage.model, "model-b");
             assert_eq!(rows[0].usage.total_tokens, 55);
@@ -2094,19 +2062,14 @@ mod run_model_query_tests {
 
     #[tokio::test]
     async fn run_model_query_prices_anthropic_fallback_attempts_by_attribution() {
-        if super::super::run_anthropic_test_in_fresh_process(
-            "agent::turn::execution::run_model_query_tests::run_model_query_prices_anthropic_fallback_attempts_by_attribution",
-            "ZEROCLAW_ANTHROPIC_FALLBACK_QUERY_TEST_CHILD",
-        ) {
-            return;
-        }
-
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
-
-        for (attributed, overflow) in [(true, false), (false, false), (true, true)] {
-            let server = MockServer::start().await;
+        for (attributed, overflow, partial, explicit_zero) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
             let (prior_input, prior_output, input, read, output) = if overflow {
                 (7, 0, u64::MAX - 1, 1, 0)
             } else {
@@ -2128,6 +2091,12 @@ mod run_model_query_tests {
                 {"type": "message", "model": "model-a", "input_tokens": prior_input, "output_tokens": prior_output},
                 terminal
             ]);
+            if partial {
+                usage.as_object_mut().unwrap().remove("output_tokens");
+            }
+            if explicit_zero {
+                usage["output_tokens"] = serde_json::json!(0);
+            }
             let mut content = Vec::new();
             if overflow {
                 // Zero output needs an aligned, explicitly billable handoff.
@@ -2146,65 +2115,43 @@ mod run_model_query_tests {
             if attributed {
                 body["model"] = serde_json::json!("model-b");
             }
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".to_string()])
-                .build();
-            let workspace = tempfile::TempDir::new().unwrap();
-            let tracker = Arc::new(
-                crate::cost::CostTracker::new(
-                    zeroclaw_config::schema::CostConfig::default(),
-                    workspace.path(),
-                )
-                .unwrap(),
-            );
-            let ctx = ToolLoopCostTrackingContext::new(
-                tracker,
-                Arc::new(HashMap::from([(
-                    "anthropic.test".to_string(),
-                    HashMap::from([
-                        ("model-a.input".to_string(), 1.0),
-                        ("model-a.output".to_string(), 2.0),
-                        ("model-b.input".to_string(), 3.0),
-                        ("model-b.output".to_string(), 4.0),
-                        ("model-b.cached_input".to_string(), 0.5),
-                        ("(unattributed).input".to_string(), 99.0),
-                        ("(unattributed).output".to_string(), 99.0),
-                    ]),
-                )])),
-            );
+            let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                body,
+                zeroclaw_config::schema::CostConfig::default(),
+                HashMap::from([
+                    ("model-a.input".to_string(), 1.0),
+                    ("model-a.output".to_string(), 2.0),
+                    ("model-b.input".to_string(), 3.0),
+                    ("model-b.output".to_string(), 4.0),
+                    ("model-b.cached_input".to_string(), 0.5),
+                    ("(unattributed).input".to_string(), 99.0),
+                    ("(unattributed).output".to_string(), 99.0),
+                ]),
+            )
+            .await;
             let turn_usage = Arc::clone(&ctx.turn_usage);
             let messages = [ChatMessage::user("hello")];
             let mut summaries = Vec::new();
-            TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(ctx), async {
-                    ResolvedModelAccess {
-                        model_provider: &provider,
-                        provider_name: "anthropic.test",
-                        model: "model-a",
-                        dispatch_model: "model-a",
-                        temperature: None,
-                    }
-                    .run_model_query(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking_level: None,
-                            thinking: None,
-                        },
-                        &mut summaries,
-                    )
-                    .await
-                })
-                .await
-                .expect("fallback response");
+            let response = run_anthropic_fixture_query(
+                &provider,
+                ctx,
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                &mut summaries,
+            )
+            .await
+            .expect("fallback response");
+            if partial {
+                assert_eq!(response.usage.as_ref().unwrap().output_tokens, None);
+            }
+            if explicit_zero {
+                assert_eq!(response.usage.as_ref().unwrap().output_tokens, Some(0));
+                assert_eq!(summaries[1].output_tokens, Some(0));
+            }
             assert_eq!(summaries.len(), 2);
             assert_eq!(summaries[0].model, "model-a");
             assert!(!summaries[0].accepted);
@@ -2237,6 +2184,8 @@ mod run_model_query_tests {
             }
             let expected = if overflow {
                 (input as f64 * 3.0 + 0.5) / 1_000_000.0
+            } else if explicit_zero {
+                150.0 / 1_000_000.0
             } else if attributed {
                 170.0 / 1_000_000.0
             } else {
@@ -2252,18 +2201,14 @@ mod run_model_query_tests {
                 ),
                 if overflow {
                     (u64::MAX, 0, u64::MAX)
+                } else if explicit_zero {
+                    (150, 10, 50)
                 } else {
                     (150, 15, 50)
                 }
             );
             assert!((usage.cost_usd - (prior_cost + expected)).abs() < 1e-12);
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-                    .expect("persisted cost ledger");
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
             assert_eq!(rows[0].usage.total_tokens, prior_input + prior_output);
@@ -2275,7 +2220,10 @@ mod run_model_query_tests {
                     "(unattributed)"
                 }
             );
-            assert_eq!(rows[1].usage.total_tokens, input + read + output);
+            assert_eq!(
+                rows[1].usage.total_tokens,
+                input + read + if explicit_zero { 0 } else { output }
+            );
             assert_eq!(rows[1].usage.cached_input_tokens, read);
             assert_eq!(rows[0].usage.cost_usd, summaries[0].cost_usd.unwrap());
             assert_eq!(rows[1].usage.cost_usd, summaries[1].cost_usd.unwrap());
@@ -2297,10 +2245,8 @@ mod run_model_query_tests {
         }
 
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
         use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
         // A top-level model without a matching iteration model is priced as B
         // while remaining unsettled; complete but unpriced usage also fences
@@ -2312,6 +2258,7 @@ mod run_model_query_tests {
             refusal,
             invalid_first,
             unpriced_terminal,
+            missing_top_output,
         ) in [
             (
                 Some("model-b"),
@@ -2320,11 +2267,22 @@ mod run_model_query_tests {
                 false,
                 false,
                 false,
+                false,
+            ),
+            (
+                Some("model-b"),
+                Some("model-b"),
+                GoalAccountingState::OutcomeUnknown,
+                false,
+                false,
+                false,
+                true,
             ),
             (
                 None,
                 None,
                 GoalAccountingState::OutcomeUnknown,
+                false,
                 false,
                 false,
                 false,
@@ -2333,6 +2291,7 @@ mod run_model_query_tests {
                 None,
                 Some("model-b"),
                 GoalAccountingState::OutcomeUnknown,
+                false,
                 false,
                 false,
                 false,
@@ -2344,12 +2303,14 @@ mod run_model_query_tests {
                 true,
                 false,
                 false,
+                false,
             ),
             (
                 None,
                 None,
                 GoalAccountingState::OutcomeUnknown,
                 true,
+                false,
                 false,
                 false,
             ),
@@ -2360,6 +2321,7 @@ mod run_model_query_tests {
                 false,
                 true,
                 false,
+                false,
             ),
             (
                 Some("model-b"),
@@ -2368,9 +2330,9 @@ mod run_model_query_tests {
                 false,
                 false,
                 true,
+                false,
             ),
         ] {
-            let server = MockServer::start().await;
             let mut terminal = serde_json::json!({"type": "fallback_message"});
             if let Some(model) = terminal_model {
                 terminal["model"] = serde_json::json!(model);
@@ -2393,17 +2355,13 @@ mod run_model_query_tests {
             if let Some(model) = top_model {
                 body["model"] = serde_json::json!(model);
             }
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".to_string()])
-                .build();
+            if missing_top_output {
+                body["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("output_tokens");
+            }
+            let (_server, provider) = crate::agent::turn::anthropic_messages_fixture(body).await;
             let (store, _fixture_factory, tracker, scope, directory) =
                 crate::goal_accounting::tests::fixture().await;
             let mut rates = HashMap::from([
@@ -2478,19 +2436,17 @@ mod run_model_query_tests {
                         .downcast_ref::<zeroclaw_api::model_provider::ModelRefusalError>()
                         .is_some()
                 );
+            } else if missing_top_output {
+                let response = result.expect("accepted response with partial top-level usage");
+                assert_eq!(response.usage.unwrap().output_tokens, None);
             } else {
                 assert!(result.is_ok(), "{result:?}");
             }
 
             let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
             assert_eq!(goal.accounting_state, expected_state);
-            assert!(goal.pending_call_id.is_none());
-            let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
-                .expect("Goal ledger");
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+            let rows = crate::agent::turn::read_required_cost_records(directory.path());
             assert_eq!(rows.len(), 2, "each attempt must be recorded exactly once");
             assert!(
                 rows.iter()
@@ -2536,6 +2492,15 @@ mod run_model_query_tests {
             assert_eq!(terminal_summary.model, rows[1].usage.model);
             assert!((terminal_summary.cost_usd.unwrap() - expected_terminal_cost).abs() < 1e-12);
             assert_eq!(terminal_summary.accepted, !refusal);
+            if missing_top_output {
+                assert_eq!(
+                    (
+                        terminal_summary.input_tokens,
+                        terminal_summary.output_tokens
+                    ),
+                    (Some(50), Some(5))
+                );
+            }
             let usage = *turn_usage.lock();
             assert_eq!(
                 (
@@ -3343,85 +3308,44 @@ mod run_model_query_tests {
         .await;
     }
 
-    async fn check_fallback_refusal_chargeability(
-        trigger: Option<serde_json::Value>,
-        expected_cost: Option<f64>,
-        expected_unpriced: u64,
-        stop_reason: &str,
-        budget_check: bool,
-        prior_output: u64,
-    ) {
+    #[tokio::test]
+    async fn accepted_terminal_usage_reaches_persisted_budget_limits() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+        use zeroclaw_config::cost::types::BudgetCheck;
+        use zeroclaw_config::schema::CostConfig;
 
-        let server = MockServer::start().await;
-        let mut fallback = serde_json::json!({
-            "type": "fallback",
-            "from": {"model": "model-a"},
-            "to": {"model": "model-b"}
-        });
-        if let Some(trigger) = trigger {
-            fallback["trigger"] = trigger;
-        }
-        Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "model": "model-b",
-                    "content": [fallback, {"type": "text", "text": "done"}],
-                    "stop_reason": stop_reason,
-                    "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
-                        {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": prior_output},
-                        {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+        for daily in [true, false] {
+            for explicit_zero in [false, true] {
+                let mut body = serde_json::json!({
+                    "model": "model-b", "content": [{"type":"text", "text":"done"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 50, "iterations": [
+                        {"type":"fallback_message", "model":"model-b", "input_tokens":50, "output_tokens":5}
                     ]}
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let tracker = Arc::new(
-            crate::cost::CostTracker::new(
-                zeroclaw_config::schema::CostConfig {
-                    daily_limit_usd: if budget_check { 0.5 } else { 10.0 },
-                    ..Default::default()
-                },
-                workspace.path(),
-            )
-            .unwrap(),
-        );
-        let ctx = ToolLoopCostTrackingContext::new(
-            Arc::clone(&tracker),
-            Arc::new(HashMap::from([(
-                "anthropic.test".to_string(),
-                HashMap::from([
-                    (
-                        "model-a.input".to_string(),
-                        if budget_check { 1000.0 } else { 1.0 },
-                    ),
-                    ("model-a.output".to_string(), 2.0),
-                    ("model-b.input".to_string(), 3.0),
-                    ("model-b.output".to_string(), 4.0),
-                ]),
-            )])),
-        );
-        let turn_usage = Arc::clone(&ctx.turn_usage);
-        let messages = [ChatMessage::user("hello")];
-        let mut summaries = Vec::new();
-        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(ctx), async {
-                ResolvedModelAccess {
-                    model_provider: &provider,
-                    provider_name: "anthropic.test",
-                    model: "model-a",
-                    dispatch_model: "model-a",
-                    temperature: None,
+                });
+                if explicit_zero {
+                    body["usage"]["output_tokens"] = serde_json::json!(0);
                 }
-                .run_model_query(
+                let config = CostConfig {
+                    enabled: true,
+                    daily_limit_usd: if daily { 0.000160 } else { 1.0 },
+                    monthly_limit_usd: if daily { 1.0 } else { 0.000160 },
+                    ..Default::default()
+                };
+                let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                    body,
+                    config.clone(),
+                    HashMap::from([
+                        ("model-b.input".to_string(), 3.0),
+                        ("model-b.output".to_string(), 4.0),
+                    ]),
+                )
+                .await;
+                let messages = [ChatMessage::user("hello")];
+                let mut summaries = Vec::new();
+                let response = run_anthropic_fixture_query(
+                    &provider,
+                    ctx,
                     ChatRequest {
                         messages: &messages,
                         tools: None,
@@ -3431,8 +3355,92 @@ mod run_model_query_tests {
                     &mut summaries,
                 )
                 .await
-            })
-            .await;
+                .expect("accepted response");
+                assert_eq!(
+                    response.usage.unwrap().output_tokens,
+                    explicit_zero.then_some(0)
+                );
+                assert_eq!(summaries.len(), 1);
+                let reopened = crate::cost::CostTracker::new(config, workspace.path()).unwrap();
+                assert_eq!(
+                    matches!(
+                        reopened.check_budget(0.0).unwrap(),
+                        BudgetCheck::Exceeded { .. }
+                    ),
+                    !explicit_zero
+                );
+                let rows = crate::agent::turn::read_required_cost_records(workspace.path());
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].usage.model, "model-b");
+                assert_eq!(
+                    rows[0].usage.total_tokens,
+                    if explicit_zero { 50 } else { 55 }
+                );
+                let expected = if explicit_zero { 0.000150 } else { 0.000170 };
+                assert!((rows[0].usage.cost_usd - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    async fn check_fallback_refusal_chargeability(
+        trigger: Option<serde_json::Value>,
+        expected_cost: Option<f64>,
+        expected_unpriced: u64,
+        stop_reason: &str,
+        budget_check: bool,
+        prior_output: u64,
+    ) {
+        use std::collections::HashMap;
+
+        let mut fallback = serde_json::json!({
+            "type": "fallback",
+            "from": {"model": "model-a"},
+            "to": {"model": "model-b"}
+        });
+        if let Some(trigger) = trigger {
+            fallback["trigger"] = trigger;
+        }
+        let body = serde_json::json!({
+            "model": "model-b",
+            "content": [fallback, {"type": "text", "text": "done"}],
+            "stop_reason": stop_reason,
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": prior_output},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+            ]}
+        });
+        let (_server, provider, workspace, tracker, ctx) = anthropic_query_fixture(
+            body,
+            zeroclaw_config::schema::CostConfig {
+                daily_limit_usd: if budget_check { 0.5 } else { 10.0 },
+                ..Default::default()
+            },
+            HashMap::from([
+                (
+                    "model-a.input".to_string(),
+                    if budget_check { 1000.0 } else { 1.0 },
+                ),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+            ]),
+        )
+        .await;
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+        let messages = [ChatMessage::user("hello")];
+        let mut summaries = Vec::new();
+        let result = run_anthropic_fixture_query(
+            &provider,
+            ctx,
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            },
+            &mut summaries,
+        )
+        .await;
         if stop_reason == "max_tokens" {
             let error = result.expect_err("an incomplete response remains an error");
             let incomplete = error
@@ -3446,12 +3454,7 @@ mod run_model_query_tests {
         } else {
             result.expect("fallback response");
         }
-        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
-            .expect("persisted cost ledger");
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].usage.total_tokens, 535 + prior_output);
         let serialized = serde_json::to_value(&rows[0]).unwrap();
@@ -3502,79 +3505,47 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn anthropic_terminal_refusal_chargeability_reaches_ledger() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
         for (category, expected, unpriced) in [
             (serde_json::json!("cyber"), 0.0, 0),
             (serde_json::json!("bio"), 0.001236, 0),
             (serde_json::json!("unrecognized"), 0.0, 412),
         ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "model": "model-b", "stop_reason": "refusal", "stop_details": {"category": category},
-                    "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}],
-                    "usage": {"input_tokens": 412, "output_tokens": 0, "iterations": [
-                        {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
-                        {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 0}
-                    ]}
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".into()])
-                .build();
-            let workspace = tempfile::TempDir::new().unwrap();
-            let tracker = Arc::new(
-                crate::cost::CostTracker::new(Default::default(), workspace.path()).unwrap(),
-            );
-            let ctx = ToolLoopCostTrackingContext::new(
-                tracker,
-                Arc::new(HashMap::from([(
-                    "anthropic.test".to_string(),
-                    HashMap::from([
-                        ("model-a.input".to_string(), 1.0),
-                        ("model-a.output".to_string(), 2.0),
-                        ("model-b.input".to_string(), 3.0),
-                        ("model-b.output".to_string(), 4.0),
-                    ]),
-                )])),
-            );
+            let body = serde_json::json!({
+                "model": "model-b", "stop_reason": "refusal", "stop_details": {"category": category},
+                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}],
+                "usage": {"input_tokens": 412, "output_tokens": 0, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 0}
+                ]}
+            });
+            let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                body,
+                Default::default(),
+                HashMap::from([
+                    ("model-a.input".to_string(), 1.0),
+                    ("model-a.output".to_string(), 2.0),
+                    ("model-b.input".to_string(), 3.0),
+                    ("model-b.output".to_string(), 4.0),
+                ]),
+            )
+            .await;
             let messages = [ChatMessage::user("hello")];
             let mut summaries = Vec::new();
-            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(ctx), async {
-                    ResolvedModelAccess {
-                        model_provider: &provider,
-                        provider_name: "anthropic.test",
-                        model: "model-a",
-                        dispatch_model: "model-a",
-                        temperature: None,
-                    }
-                    .run_model_query(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking: None,
-                            thinking_level: None,
-                        },
-                        &mut summaries,
-                    )
-                    .await
-                })
-                .await;
+            let result = run_anthropic_fixture_query(
+                &provider,
+                ctx,
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                &mut summaries,
+            )
+            .await;
             assert!(result.is_err(), "refusal must remain an error");
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[1].usage.model, "model-b");
             assert!((rows[1].usage.cost_usd - expected).abs() < 1e-12);
@@ -3586,77 +3557,45 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn anthropic_fallback_cache_bands_reach_ledger_for_billed_and_unbilled() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
         for (category, expected) in [("cyber", 0.0), ("bio", 0.000310)] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "model": "model-b", "stop_reason": "end_turn",
-                    "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": category}}, {"type": "text", "text": "done"}],
-                    "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
-                        {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30},
-                        {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
-                    ]}
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let provider = AnthropicModelProvider::builder("test")
-                .credential(Some("test-key"))
-                .base_url(&server.uri())
-                .server_fallback_models(vec!["model-b".into()])
-                .build();
-            let workspace = tempfile::TempDir::new().unwrap();
-            let tracker = Arc::new(
-                crate::cost::CostTracker::new(Default::default(), workspace.path()).unwrap(),
-            );
-            let ctx = ToolLoopCostTrackingContext::new(
-                tracker,
-                Arc::new(HashMap::from([(
-                    "anthropic.test".to_string(),
-                    HashMap::from([
-                        ("model-a.input".to_string(), 2.0),
-                        ("model-a.cached_input".to_string(), 1.0),
-                        ("model-a.cache_write".to_string(), 3.0),
-                        ("model-a.output".to_string(), 4.0),
-                        ("model-b.input".to_string(), 3.0),
-                        ("model-b.output".to_string(), 4.0),
-                    ]),
-                )])),
-            );
+            let body = serde_json::json!({
+                "model": "model-b", "stop_reason": "end_turn",
+                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": category}}, {"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
+                ]}
+            });
+            let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+                body,
+                Default::default(),
+                HashMap::from([
+                    ("model-a.input".to_string(), 2.0),
+                    ("model-a.cached_input".to_string(), 1.0),
+                    ("model-a.cache_write".to_string(), 3.0),
+                    ("model-a.output".to_string(), 4.0),
+                    ("model-b.input".to_string(), 3.0),
+                    ("model-b.output".to_string(), 4.0),
+                ]),
+            )
+            .await;
             let messages = [ChatMessage::user("hello")];
             let mut summaries = Vec::new();
-            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(ctx), async {
-                    ResolvedModelAccess {
-                        model_provider: &provider,
-                        provider_name: "anthropic.test",
-                        model: "model-a",
-                        dispatch_model: "model-a",
-                        temperature: None,
-                    }
-                    .run_model_query(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking: None,
-                            thinking_level: None,
-                        },
-                        &mut summaries,
-                    )
-                    .await
-                })
-                .await;
+            let result = run_anthropic_fixture_query(
+                &provider,
+                ctx,
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                &mut summaries,
+            )
+            .await;
             result.expect("fallback succeeds");
-            let ledger =
-                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = crate::agent::turn::read_required_cost_records(workspace.path());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].usage.model, "model-a");
             assert_eq!(
@@ -3674,43 +3613,27 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn dropped_fallback_handoff_settles_each_attempt_once() {
         use std::collections::HashMap;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-        use zeroclaw_providers::anthropic::AnthropicModelProvider;
         use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "model": "model-b", "stop_reason": "max_tokens",
-                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}, {"type": "text", "text": "partial"}],
-                "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
-                    {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
-                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
-                ]}
-            })))
-            .expect(1)
-            .mount(&server).await;
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&server.uri())
-            .server_fallback_models(vec!["model-b".into()])
-            .build();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let tracker =
-            Arc::new(crate::cost::CostTracker::new(Default::default(), workspace.path()).unwrap());
-        let ctx = ToolLoopCostTrackingContext::new(
-            tracker,
-            Arc::new(HashMap::from([(
-                "anthropic.test".to_string(),
-                HashMap::from([
-                    ("model-a.input".to_string(), 1.0),
-                    ("model-a.output".to_string(), 2.0),
-                    ("model-b.input".to_string(), 3.0),
-                    ("model-b.output".to_string(), 4.0),
-                ]),
-            )])),
-        );
+        let body = serde_json::json!({
+            "model": "model-b", "stop_reason": "max_tokens",
+            "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}}, {"type": "text", "text": "partial"}],
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+            ]}
+        });
+        let (_server, provider, workspace, _tracker, ctx) = anthropic_query_fixture(
+            body,
+            Default::default(),
+            HashMap::from([
+                ("model-a.input".to_string(), 1.0),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+            ]),
+        )
+        .await;
         let messages = [ChatMessage::user("hello")];
         TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(Some(ctx), async {
@@ -3737,11 +3660,7 @@ mod run_model_query_tests {
                 assert!(scope.take().attempts().is_empty());
             })
             .await;
-        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
-        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = crate::agent::turn::read_required_cost_records(workspace.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (
