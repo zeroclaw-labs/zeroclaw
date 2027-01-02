@@ -30,7 +30,12 @@ pub struct SystemBrowserLauncher;
 
 impl BrowserLauncher for SystemBrowserLauncher {
     fn launch(&self, url: &Url) -> Result<()> {
-        let mut command = build_launch_command(url);
+        Self::spawn_opener(build_launch_command(url), url)
+    }
+}
+
+impl SystemBrowserLauncher {
+    fn spawn_opener(mut command: std::process::Command, url: &Url) -> Result<()> {
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -183,12 +188,19 @@ mod tests {
     }
 
     #[test]
-    fn system_launcher_opens_the_loopback_free_authorization_url_without_panic() {
-        // Not every CI box has xdg-open; launching is best-effort anyway.
-        // This only pins that constructing and calling the launcher cannot
-        // panic on a missing opener (the flow prints the URL instead).
-        let result =
-            SystemBrowserLauncher.launch(&Url::parse("https://127.0.0.1:1/nope").expect("url"));
-        assert!(result.is_ok() || result.unwrap_err().to_string().contains("browser"));
+    fn system_launcher_reports_a_missing_opener_without_panicking() {
+        // An absolute path in an empty directory cannot resolve to a real opener on PATH.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = std::process::Command::new(dir.path().join("missing-opener"));
+        let url = Url::parse("https://auth.example/authorize").expect("url");
+        command.arg(url.as_str());
+
+        let err = SystemBrowserLauncher::spawn_opener(command, &url).expect_err("missing opener");
+        assert!(err.to_string().contains("browser"), "got: {err}");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
     }
 }
