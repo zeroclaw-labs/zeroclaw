@@ -216,6 +216,23 @@ Work through in order.
 
 The sender must be in the agent's peer set, see [Who can talk to the agent](#who-can-talk-to-the-agent) at the top of this page. For diagnosis, temporarily set `external_peers = ["*"]` and restart the daemon.
 
+### Owner notice for turned-away senders
+
+A turned-away sender gets no public reply; the message is dropped silently. To surface attempts to the operator, set `owner_user_id` on the channel alias:
+
+```toml
+[channels.matrix.mybot]
+# ...connection settings...
+owner_user_id = "@operator:matrix.example.org"
+```
+
+When set, the channel sends the operator a DM naming the sender, the source room, and a bounded single-line preview (160 chars) of the turned-away message, plus an authorization hint. Notes:
+
+- The DM room is created on first use (encrypted, `is_direct`) and reused. Restart or rebuild the Matrix listener after setting, changing, or removing `owner_user_id` to apply the change. Blank values behave as unset.
+- Notices are limited to one per (sender, room) pair and one in total per alias every five minutes. Other attempts within that alias's window are silently suppressed. Homeserver send rate limits still apply.
+- The sender allowlist is checked before room and mention filtering. A turned-away sender's message can trigger a notice even from a room outside `allowed_rooms` or without mentioning the bot. A sender who passes the allowlist and is then rejected by the room or mention filter does not trigger a notice.
+- Unlike Telegram's `owner_chat_id` there is **no sender-echo guard**: Matrix sends no public stub, so the notice is the only signal; an operator testing from an unauthorized MXID still receives it.
+
 ### C. Token and identity
 
 Secrets are encrypted at rest and not retrievable: `zeroclaw config get` prints `[masked]` for any secret field. To run the checks below, use the access token you minted in [§3](#3-token-path-alternative-obtaining-access_token-and-device_id) (or mint a fresh one) and your own homeserver URL.
@@ -464,7 +481,7 @@ RUST_LOG=zeroclaw::channels::matrix=debug,matrix_sdk_crypto=debug zeroclaw daemo
 - Keep Matrix tokens out of logs and screenshots.
 - Start with permissive `external_peers = ["*"]`, tighten to explicit user IDs once verified.
 - Always use canonical room IDs in `allowed_rooms`: aliases are not resolved for the inbound allowlist (they are resolved only for outbound `delivery.to`).
-- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages.
+- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages. Tool approval prompts go in the same thread as the turn's replies, including the thread a top-level message opens.
 - **Thread root context:** the first inbound message ZeroClaw sees in any given thread is prefixed with `[Thread root from @sender]: <root body>` so the agent has the conversation that triggered the reply. Threads the bot itself started skip the preamble. Tracking is in-memory only; after a daemon restart, the next message in each active thread re-injects the preamble exactly once.
 - **Inline-reply media:** `channels.matrix.mention_only = true` makes the bot ignore naked media uploads (no text body to mention against). When the user inline-replies to such a dropped event with a question (`@bot can you see this?`), ZeroClaw walks the reply's `m.relates_to.m.in_reply_to.event_id`, fetches the parent event, and pulls its media into the current message: the agent's vision pipeline sees the image even though the original upload was filtered out.
 - **Attachments thread alongside text:** `room.send_attachment` calls carry an `AttachmentConfig::reply(...)` with `EnforceThread::Threaded` when a thread anchor is present, so PDFs / images / voice notes land inside the bot's thread instead of the main timeline.

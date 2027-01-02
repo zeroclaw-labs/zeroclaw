@@ -762,6 +762,12 @@ async fn persist_and_swap_prepared(
         .next_revision()
         .map_err(|e| error_response(config_commit_admission_error(e)))?;
     let config_path = new_config.config_path.clone();
+    let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
+        error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            error.to_string(),
+        ))
+    })?;
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
@@ -856,10 +862,12 @@ async fn persist_and_swap_prepared(
             "device refresh fence could not be finalized; affected refresh stays unavailable"
         );
     }
-    commit
-        .publish(revision, new_config)
+    let port_applied = commit
+        .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
-    pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !port_applied {
+        pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(prepared_channel_generation)
 }
 
@@ -1158,6 +1166,18 @@ pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<D
 pub(crate) async fn try_compute_drift(
     in_memory: &zeroclaw_config::schema::Config,
 ) -> Result<Vec<DriftEntry>, ConfigApiError> {
+    compare_drift(in_memory, DriftPurpose::Reload).await
+}
+
+enum DriftPurpose {
+    Reload,
+    ProtectWrite,
+}
+
+async fn compare_drift(
+    in_memory: &zeroclaw_config::schema::Config,
+    purpose: DriftPurpose,
+) -> Result<Vec<DriftEntry>, ConfigApiError> {
     let path = &in_memory.config_path;
     let raw = match tokio::fs::read_to_string(path).await {
         Ok(s) => s,
@@ -1213,6 +1233,20 @@ pub(crate) async fn try_compute_drift(
             .unwrap_or(zeroclaw_config::traits::UNSET_DISPLAY);
         if mem_display == disk_display {
             continue;
+        }
+        // Boot fills in built-ins on an existing default profile only. Suppress
+        // just that difference for reload notices. Keep the original disk
+        // values for real differences and the PATCH conflict check. List order
+        // matters here: a reload must reproduce the exact live list.
+        if matches!(purpose, DriftPurpose::Reload)
+            && name == "risk_profiles.default.auto_approve"
+            && let Some(disk_profile) = on_disk.risk_profiles.get_mut("default")
+            && let Some(live_profile) = in_memory.risk_profiles.get("default")
+        {
+            disk_profile.ensure_default_auto_approve();
+            if disk_profile.auto_approve == live_profile.auto_approve {
+                continue;
+            }
         }
         let is_sensitive = mem
             .or(disk)
@@ -2241,11 +2275,24 @@ pub struct DriftResponse {
     pub drifted: Vec<DriftEntry>,
 }
 
-/// `GET /api/config/drift` — explicit drift summary for clients that want just
-/// the diff. Same `DriftEntry` shape used in `ListResponse.drifted`.
-pub async fn handle_drift(State(state): State<AppState>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub struct DriftQuery {
+    #[serde(default)]
+    pub for_write: bool,
+}
+
+/// `GET /api/config/drift` — reload notices by default. For inspecting a
+/// PATCH conflict, compare the stored list before boot fills in defaults.
+pub async fn handle_drift(State(state): State<AppState>, Query(q): Query<DriftQuery>) -> Response {
     let config = state.config.read().clone();
-    let drifted = compute_drift(&config).await;
+    let drifted = if q.for_write {
+        match compare_drift(&config, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        }
+    } else {
+        compute_drift(&config).await
+    };
     axum::Json(DriftResponse { drifted }).into_response()
 }
 
@@ -3540,7 +3587,10 @@ pub async fn handle_patch(
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if !override_drift {
-        let drifted = compute_drift(&working).await;
+        let drifted = match compare_drift(&working, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        };
         if !drifted.is_empty() {
             let touched: std::collections::HashSet<String> = ops
                 .iter()
@@ -3558,7 +3608,7 @@ pub async fn handle_patch(
                     format!(
                         "on-disk config has drifted from in-memory state on \
                          {} path(s) being patched: {}. Send `X-ZeroClaw-Override-Drift: true` \
-                         to overwrite, or GET /api/config/drift to inspect first.",
+                         to overwrite, or GET /api/config/drift?for_write=true to inspect first.",
                         conflicts.len(),
                         conflict_paths.join(", "),
                     ),
@@ -3995,13 +4045,14 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            // Keep the large config preparation future off the handler's
+            // stack, as in preflight_reload.
+            let prepare = zeroclaw_config::schema::Config::prepare_from_migrated_toml(
                 &new_content,
                 &config_path,
                 &data_dir,
-            )
-            .await
-            {
+            );
+            let mut prepared = match Box::pin(prepare).await {
                 Ok(config) => config,
                 Err(e) => {
                     return error_response(ConfigApiError::new(
@@ -4040,6 +4091,7 @@ pub async fn handle_migrate(
             // dropped request cannot leave a replaced file without its
             // publication.
             let replace_config_path = config_path.clone();
+            #[cfg(unix)]
             let replace_parent = parent.clone();
             let response_backup_path = backup_path.display().to_string();
             let pending_reload = Arc::clone(&state.pending_reload);
@@ -4431,6 +4483,9 @@ mod tests {
             config: authority.live_handle(),
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider),
             model: "test-model".into(),
             temperature: None,
@@ -4460,6 +4515,10 @@ mod tests {
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -5796,8 +5855,26 @@ mod tests {
     /// validation, which for migration acceptance is stricter than
     /// resilient boot. The original file, backup state, and published
     /// pair must all remain unchanged.
-    #[tokio::test]
-    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+    #[test]
+    fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner() {
         // A valid, unencrypted v1 body; migration acceptance is tested,
         // not secret hydration.
         let v1 = zeroclaw_config::migration::generate(
@@ -5822,8 +5899,10 @@ mod tests {
         let state = test_state(temp_config(&install));
         let revision_before = state.config.revision();
 
+        // `Config` grows with every provider slot. Boxing the handler future
+        // keeps it off the default test-thread stack in unoptimized builds.
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
@@ -7901,14 +7980,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
 
         // Persist failed -> error response, not a clean rename.
@@ -7970,14 +8049,14 @@ mod tests {
             to: "to".to_string(),
         };
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(resp.status().is_success(), "a clean rename returns success");
 
@@ -8057,14 +8136,14 @@ mod tests {
         // Re-issue the SAME rename. Beforethis returned 404 (from absent in
         // the committed config); now it resumes and re-runs the lagging effects.
         let guard = state.begin_config_commit().await.unwrap();
-        let resp = rename_agent_cascade(
+        let resp = Box::pin(rename_agent_cascade(
             &state,
             &None,
             config.clone(),
             &body,
             guard,
             test_agent_rename_leases(&state, &body),
-        )
+        ))
         .await;
         assert!(
             resp.status().is_success(),
@@ -8341,6 +8420,212 @@ mod tests {
         );
     }
 
+    fn drift_test_router(state: &AppState) -> axum::Router {
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &state.config.read(),
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state.clone())
+    }
+
+    #[tokio::test]
+    async fn drift_comparison_error_blocks_patch_and_inspection_but_not_reload_notices() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let router = drift_test_router(&state);
+        let revision = state.config.revision();
+        let raw = "[gateway]\nhost = \"unterminated-sentinel\n";
+        tokio::fs::write(&path, raw).await.unwrap();
+
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let reload = router
+            .clone()
+            .oneshot(get("/api/config/drift"))
+            .await
+            .unwrap();
+        let (status, body) = response_json(reload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["drifted"], serde_json::json!([]));
+        let invalid = router
+            .clone()
+            .oneshot(get("/api/config/drift?for_write=bad"))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            invalid.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+
+        let patch = Request::patch("/api/config")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"[{"op":"replace","path":"/gateway/port","value":8181}]"#,
+            ))
+            .unwrap();
+        for request in [get("/api/config/drift?for_write=true"), patch] {
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(body["message"].as_str().unwrap().contains("malformed"));
+            assert!(!body.to_string().contains("unterminated-sentinel"));
+        }
+        assert_eq!(state.config.revision(), revision);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn drift_reports_effective_defaults_but_patch_protects_external_edits() {
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = temp_config(&tmp);
+        let path = setup.config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        tokio::fs::write(&path, &raw).await.unwrap();
+        let config = Box::pin(zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            &raw,
+            &path,
+            &setup.data_dir,
+        ))
+        .await
+        .unwrap();
+        let tools = &config.risk_profiles["default"].auto_approve;
+        assert!(tools.iter().any(|tool| tool == "custom_tool"));
+        assert!(tools.iter().any(|tool| tool == "read_image"));
+        let state = test_state(config.clone());
+        let router = drift_test_router(&state);
+        for uri in [
+            "/api/config/drift",
+            "/api/config/list?prefix=risk_profiles.default",
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            if uri == "/api/config/drift" {
+                assert_eq!(body["drifted"], serde_json::json!([]));
+            } else {
+                assert!(body.get("drifted").is_none(), "{:?}", body["drifted"]);
+            }
+        }
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+
+        // PATCH remains conservative both before and after a real external
+        // edit that doesn't change the list after the boot merge.
+        let edited = raw.replace("\"custom_tool\"", "\"custom_tool\", \"file_read\"");
+        for saved in [&raw, &edited] {
+            if saved == &edited {
+                tokio::fs::write(&path, saved).await.unwrap();
+            }
+            assert!(compute_drift(&config).await.is_empty());
+            let patch = axum::http::Request::builder()
+                .method("PATCH")
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"[{"op":"replace","path":"/risk_profiles/default/auto_approve","value":[]}]"#,
+                ))
+                .unwrap();
+            let (status, body) = response_json(router.clone().oneshot(patch).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            let inspect = "/api/config/drift?for_write=true";
+            assert!(body["message"].as_str().unwrap().contains(inspect));
+            let request = axum::http::Request::builder()
+                .uri(inspect)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            let rows = body["drifted"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["path"], "risk_profiles.default.auto_approve");
+            let disk = rows[0]["on_disk_value"].as_str().unwrap();
+            assert!(disk.contains("custom_tool"));
+            assert_eq!(disk.contains("file_read"), saved == &edited);
+            assert!(!disk.contains("read_image"));
+            assert!(
+                rows[0]["in_memory_value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_image")
+            );
+            assert_eq!(&tokio::fs::read_to_string(&path).await.unwrap(), saved);
+            assert_eq!(
+                state.config.read().risk_profiles["default"].auto_approve,
+                *tools
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_drift_still_reports_custom_approvals_always_ask_and_named_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = temp_config(&tmp).config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n\
+             [risk_profiles.worker]\nauto_approve = []\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        config.config_path = path.clone();
+        config
+            .risk_profiles
+            .get_mut("default")
+            .unwrap()
+            .ensure_default_auto_approve();
+        for (edited, expected) in [
+            (
+                raw.replace("\"custom_tool\"", ""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace("\"custom_tool\"", "\"custom_tool\", \"extra_tool\""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace(
+                    "[risk_profiles.worker]",
+                    "always_ask = [\"read_image\"]\n[risk_profiles.worker]",
+                ),
+                "risk_profiles.default.always_ask",
+            ),
+            (
+                raw.replace("auto_approve = []", "auto_approve = [\"file_read\"]"),
+                "risk_profiles.worker.auto_approve",
+            ),
+        ] {
+            tokio::fs::write(&path, edited).await.unwrap();
+            let drift = try_compute_drift(&config).await.unwrap();
+            assert_eq!(
+                drift.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+                [expected]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn compute_drift_surfaces_mismatched_non_secret_field() {
         let (_tmp, path) = temp_config_path();
@@ -8489,6 +8774,11 @@ mod tests {
         const SECRET: &str = "gw-live-8d2c4f1a-DISTINCTIVE-6b9e3a70";
         const SENTINEL: &str = "api_config test: end of drift";
 
+        if crate::ran_capture_test_in_child(
+            "api_config::tests::compute_drift_keeps_an_unparseable_line_out_of_the_log",
+        ) {
+            return;
+        }
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
@@ -9990,8 +10280,9 @@ mod tests {
                         // The entry the pairing caller writes for a new group.
                         let on_disk: toml::Table = toml::from_str(&written).unwrap();
                         let expected: toml::Table = toml::from_str(
-                            "admin_for_agent_scope = false\nchannel = \"telegram.default\"\n\
-                             external_peers = [\"444\"]\noutput_modality = \"mirror\"\n",
+                            "admin_for_agent_scope = false\nattachments_enabled = false\n\
+                             channel = \"telegram.default\"\nexternal_peers = [\"444\"]\n\
+                             output_modality = \"mirror\"\n",
                         )
                         .unwrap();
                         assert_eq!(

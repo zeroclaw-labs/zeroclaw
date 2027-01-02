@@ -129,8 +129,10 @@ This **enrollment code** issues a certificate and nothing else: `POST /pair`
 refuses it, so a party that sees it cannot turn it into a bearer token. It is
 separate from the gateway's pairing code, and minting either one leaves the
 other pending. Enrollment always requires a code, even when
-`[gateway].require_pairing` is off. A gateway pairing code is also accepted by
-`POST /enroll`, once: enrolling with it spends it, so it can no longer pair.
+`[gateway].require_pairing` is off. An unbound gateway pairing code is also
+accepted by `POST /enroll`, once: enrolling with it spends it, so it can no
+longer pair. A roster-bound gateway code is refused without being consumed;
+redeem it at the gateway's `POST /pair` route to obtain that user's bearer token.
 Then, on the workstation:
 
 ```sh
@@ -511,8 +513,9 @@ the browsers that use it, in two distinct ways:
   pairing code and the issued certificate, and could use an observed pairing
   code to enrol a client of its own.** Give the frontdoor an enrollment code
   (`zeroclaw security enroll-paircode --new`): the gateway's `POST /pair`
-  refuses it. A gateway pairing code also enrolls here, but a relay that saw
-  one could pair a bearer token with it instead, if it can reach the gateway.
+  refuses it. An unbound gateway pairing code also enrolls here, but a relay
+  that saw one could pair a bearer token with it instead, if it can reach the
+  gateway.
 
 What the relay does **not** get is the private key: the browser generates the
 keypair with WebCrypto and transmits only a CSR.
@@ -907,18 +910,29 @@ OS lock on `tls/ledger.db.refresh.lock`; do not remove or replace this file
 while a daemon is running. Certificate reads and revocations do not take that
 lock.
 
-A daemon older than the ledger it opens refuses to start rather than misread it.
-To go back from v4 to a release that expects schema version 2 or 3, stop the
-daemon and run:
+Schema version 5 adds the `refresh_provider_bindings` table and ties each refresh
+grant to the provider configuration it was issued under. Grants stored by
+version 3 or 4 carry no such record, so the upgrade discards them: those devices
+sign in again once their access token expires.
+
+An older release does not open a newer ledger. It refuses to start its secure
+(WSS) listener and to run the certificate commands, and the error names both
+versions; the rest of the daemon still starts. To go back from version 5 to a
+release that expects schema version 2, 3 or 4 (v0.9.1 expects 4), stop the
+daemon, back up `<data_dir>/tls/ledger.db`, and run:
 
 ```bash
-sqlite3 <data_dir>/tls/ledger.db \
-  "DROP TABLE refresh_grants; PRAGMA user_version = 2;"
+db="<data_dir>/tls/ledger.db"
+# Only a version 5 ledger is changed. All three steps happen together or not at all.
+if [ "$(sqlite3 -readonly "$db" 'PRAGMA user_version;')" = 5 ]; then
+  sqlite3 -bail "$db" "BEGIN IMMEDIATE; DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2; COMMIT;"
+else
+  echo "Not a version 5 ledger; nothing changed."
+fi
 ```
 
-A v3 build recreates an empty refresh-grant table on open. Dropping the table
-only ends device sign-in refresh: those devices sign in again once their access
-token expires. Every certificate and revocation is kept.
+The older release recreates the tables it needs on open. Dropping them only ends
+device sign-in refresh. Every certificate and revocation is kept.
 
 ### Undelivered certificates
 

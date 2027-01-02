@@ -134,7 +134,7 @@ The `dev` agent runs from the CLI (no channel binding required, `zeroclaw agent 
 
 ## Local-small no-text-fallback profile
 
-Small local models usually need a runtime profile, not a provider-specific mode. Keep the Ollama provider focused on connection details, then use `[runtime_profiles.<alias>]` to tighten the prompt/tool loop behavior. ZeroClaw exposes a built-in `local_small` runtime preset for code paths that install runtime presets directly. If you edit config by hand, use this equivalent block:
+Small local models usually need a runtime profile, not a provider-specific mode. Keep the Ollama provider focused on connection details, then use `[runtime_profiles.<alias>]` to tighten the prompt/tool loop behavior. ZeroClaw exposes a built-in `local_small` runtime preset for code paths that install runtime presets directly. If you edit config by hand, use this block. It matches the preset except for `max_context_tokens`, which is larger here:
 
 ```toml
 [providers.models.ollama.local]
@@ -165,13 +165,15 @@ max_delegation_depth     = 1
 delegation_timeout_secs  = 60
 agentic_timeout_secs     = 120
 max_history_messages     = 20
-max_context_tokens       = 8000
+max_context_tokens       = 24000
 parallel_tools           = false
 max_system_prompt_chars  = 8000
 max_tool_result_chars    = 4000
 keep_tool_context_turns  = 1
 memory_recall_limit      = 3
 ```
+
+The preset sets `max_context_tokens = 8000`. With native tool calling, the system prompt and the default tool definitions alone take about 12,000 to 16,000 tokens, so that budget leaves no room for earlier messages. Keep the value below the context window of your model. If the model's window is too small, allow the agent fewer tools instead.
 
 This profile composes existing primitives:
 
@@ -196,7 +198,7 @@ For non-streaming calls, retryable failures include:
 
 1. **Timeout**: provider did not respond within the configured timeout
 2. **Connection error**: network or DNS failure
-3. **Rate limit (429)**: places the provider profile on a temporary in-memory cooldown and advances when another entry exists
+3. **Rate limit (429)**: places the provider profile on a temporary in-memory cooldown and advances if a different, available provider profile can still be reached, or if the error states when the quota resets; otherwise retries in place without a cooldown
 4. **Service unavailable (503)**: temporary service issue
 
 Retries are NOT triggered by:

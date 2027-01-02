@@ -70,7 +70,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
   };
   const [saving, setSaving] = useState(false);
   const voices = useBrowserVoices();
-  const [localStatus, setLocalStatus] = useState('checking');
+  const [localStatus, setLocalStatus] = useState<'checking' | Awaited<ReturnType<typeof localRecognitionStatus>>>('checking');
   const [error, setError] = useState('');
   const [installing, setInstalling] = useState(false);
   const sample = useRef<SpeechSynthesisUtterance | null>(null);
@@ -170,7 +170,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
             ]}
           />
         </div>
-        {currentDevice && <p role="status">{t('voice.local_status')} {t('voice.status_' + localStatus)}</p>}
+        {currentDevice && <p role="status">{t('voice.local_status')} {t(`voice.status_${localStatus}`)}</p>}
         {currentDevice && <p>{recognitionConstructor() && window.isSecureContext ? t('voice.browser_available') : t('voice.unsupported')}</p>}
         {prefs.recognition === 'browser' && <p className="text-status-warning">{t('voice.remote_warning')}</p>}
         {currentDevice && (localStatus === 'downloadable' || localStatus === 'downloading') && <Button size="sm" disabled={installing || localStatus === 'downloading'} onClick={() => void install()}>{t('voice.install')}</Button>}

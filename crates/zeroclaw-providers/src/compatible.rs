@@ -20,7 +20,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
-use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
+use zeroclaw_api::tool_carrier::{
+    CarrierParts, classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
+};
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
 const TOOL_RESULT_IMAGE_OMITTED_NOTICE: &str = "[tool-result image omitted by provider policy]";
@@ -72,7 +74,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// When false, tools are injected into the system prompt as text.
     native_tool_calling: bool,
     /// HTTP request timeout in seconds for LLM API calls. Default: 120.
-    timeout_secs: u64,
+    pub(crate) timeout_secs: u64,
     /// Extra HTTP headers to include in all API requests.
     extra_headers: std::collections::HashMap<String, String>,
     /// Optional reasoning effort for GPT-5/Codex-compatible backends.
@@ -123,6 +125,13 @@ pub struct OpenAiCompatibleModelProvider {
     /// providers so missing credentials still fall through to catalog sources.
     /// When `true`, the `/models` endpoint is treated as publicly accessible.
     public_model_listing: bool,
+    /// When set, the native `/models` listing keeps only entries whose `type`
+    /// equals this value. Catalogs that mix chat, image and audio models (for
+    /// example AI/ML API) use it so a chat picker offers chat models only.
+    model_type_filter: Option<String>,
+    /// Wire field name for reasoning content on outgoing requests. `None` sends
+    /// the canonical `reasoning_content`.
+    reasoning_key: Option<String>,
     /// Raw PEM bytes of a custom CA certificate for TLS connections.
     /// Loaded from disk once at construction; not refreshed across config reloads.
     tls_ca_cert_pem: Option<Vec<u8>>,
@@ -428,6 +437,10 @@ pub(crate) struct ModelsResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    /// Model kind reported by catalogs that mix model types, such as
+    /// `"openai/chat-completions"`. Absent on most OpenAI-compatible servers.
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
     /// Pricing data from the provider's `/models` endpoint.
     /// Kilo Gateway: `{"pricing": {"prompt": "0", "completion": "0"}}`
     /// OpenRouter: `{"pricing": {"prompt": "0.000003", "completion": "0.000015"}}`
@@ -465,6 +478,14 @@ fn normalize_model_ids(body: ModelsResponse) -> Vec<String> {
         .collect();
     ids.sort();
     ids
+}
+
+/// Keep only entries whose `type` equals `model_type`; no filter keeps all.
+fn retain_model_type(body: &mut ModelsResponse, model_type: Option<&str>) {
+    if let Some(model_type) = model_type {
+        body.data
+            .retain(|entry| entry.model_type.as_deref() == Some(model_type));
+    }
 }
 
 pub(crate) fn parse_model_ids_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
@@ -573,6 +594,8 @@ pub struct OpenAiCompatibleBuilder {
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
     public_model_listing: bool,
+    model_type_filter: Option<String>,
+    reasoning_key: Option<String>,
     tls_ca_cert_path: Option<String>,
     extra_body: Option<serde_json::Value>,
     auth_model_provider: Option<String>,
@@ -816,6 +839,24 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Keep only native `/models` entries whose `type` equals `model_type`.
+    pub fn model_type_filter(mut self, model_type: &str) -> Self {
+        self.model_type_filter = Some(model_type.to_string());
+        self
+    }
+
+    /// Override the wire field name for reasoning content on outgoing
+    /// chat-completions requests. Blank and canonical (`"reasoning_content"`)
+    /// values normalize to `None`.
+    pub fn reasoning_key(mut self, key: Option<String>) -> Self {
+        self.reasoning_key = key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && *k != "reasoning_content")
+            .map(ToString::to_string);
+        self
+    }
+
     /// Path to a PEM-encoded custom CA certificate for TLS connections.
     /// The file is read once at [`Self::build`] time; failures are logged
     /// at WARN and TLS falls back to the system trust store.
@@ -929,6 +970,8 @@ impl OpenAiCompatibleBuilder {
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
             public_model_listing: self.public_model_listing,
+            model_type_filter: self.model_type_filter,
+            reasoning_key: self.reasoning_key,
             tls_ca_cert_pem,
             extra_body: self.extra_body,
             schema_cache: std::sync::Arc::new(zeroclaw_api::schema::SchemaCleanCache::new()),
@@ -977,6 +1020,8 @@ impl OpenAiCompatibleModelProvider {
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
             public_model_listing: false,
+            model_type_filter: None,
+            reasoning_key: None,
             tls_ca_cert_path: None,
             extra_body: None,
             auth_model_provider: None,
@@ -984,6 +1029,35 @@ impl OpenAiCompatibleModelProvider {
             auth_profile_override: None,
         }
     }
+
+    /// Attach `body` as JSON, renaming `messages[*].reasoning_content` to
+    /// this provider's wire key first. No override → short-circuits to
+    /// `RequestBuilder::json` (default path builds no `Value` tree).
+    fn attach_chat_body<T: Serialize>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: &T,
+    ) -> serde_json::Result<reqwest::RequestBuilder> {
+        let Some(key) = self.reasoning_key.as_deref() else {
+            return Ok(builder.json(body));
+        };
+        let mut value = serde_json::to_value(body)?;
+        if let Some(messages) = value
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for msg in messages {
+                let Some(obj) = msg.as_object_mut() else {
+                    continue;
+                };
+                if let Some(reasoning) = obj.remove("reasoning_content") {
+                    obj.insert(key.to_string(), reasoning);
+                }
+            }
+        }
+        Ok(builder.json(&value))
+    }
+
     /// Add the configured custom CA certificate to a reqwest builder.
     /// The PEM bytes were loaded at construction, so this performs no disk I/O.
     fn add_tls_cert_to_builder(&self, builder: ClientBuilder) -> ClientBuilder {
@@ -1435,6 +1509,33 @@ impl OpenAiCompatibleModelProvider {
             .or_else(|| value.get("reasoning").and_then(serde_json::Value::as_str))
     }
 
+    fn requires_reasoning_content_for_tool_history(&self) -> bool {
+        self.name.eq_ignore_ascii_case("Kimi Code")
+            || matches!(
+                self.alias.as_str(),
+                "kimi-code" | "kimi_coding" | "kimi_for_coding"
+            )
+            || self.base_url.contains("api.kimi.com/coding")
+            || self.base_url.contains("api.kimi.ai/coding")
+    }
+
+    /// Kimi Code rejects assistant tool-call history that omits
+    /// `reasoning_content` while thinking is enabled. Empty streamed
+    /// reasoning still has to travel as `""` on replay.
+    fn tool_history_reasoning_content(&self, replay: &AssistantThinkingReplay) -> Option<String> {
+        if let Some(reasoning) = replay.reasoning_content.clone() {
+            return Some(reasoning);
+        }
+        if self.replay_assistant_reasoning
+            && !self.thinking_passthrough
+            && self.requires_reasoning_content_for_tool_history()
+        {
+            Some(String::new())
+        } else {
+            None
+        }
+    }
+
     /// Replay payload for an outbound assistant history message.
     ///
     /// Flag off: today's behavior — the stored reasoning strings replay
@@ -1631,11 +1732,9 @@ impl OpenAiCompatibleModelProvider {
         // provider docs describe this usage-capture boundary.
 
         let url = self.chat_completions_url();
+        let builder = self.attach_chat_body(self.http_client().post(&url), &request)?;
         let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
-                credential.as_deref(),
-            )?)
+            .apply_opencode_session_header(self.apply_auth_header(builder, credential.as_deref())?)
             .send()
             .await
         {
@@ -2051,8 +2150,20 @@ struct UsageInfo {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    /// Provider-reported total. Some models (e.g. Gemini via an OpenAI-
+    /// compatible gateway) put hidden reasoning tokens only in this field.
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    total_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Wrong-shaped details (string / array / scalar) degrade to absent
+    /// metadata instead of failing the whole usage object — matching the
+    /// pre-carrier behavior where this field was ignored.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_completion_tokens_details"
+    )]
+    completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     prompt_cache_hit_tokens: Option<u64>,
     /// Anthropic-shaped cache counters, forwarded by translating gateways
@@ -2077,6 +2188,16 @@ struct PromptTokensDetails {
     /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
+    /// Cache-write tokens in Moonshot/Kimi's Chat Completions shape
+    /// (`prompt_tokens_details.cache_write_tokens`).
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct CompletionTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    reasoning_tokens: Option<u64>,
 }
 
 impl UsageInfo {
@@ -2095,9 +2216,11 @@ impl UsageInfo {
     }
 
     fn cache_creation_input_tokens(&self) -> Option<u64> {
-        self.prompt_tokens_details
-            .as_ref()
-            .and_then(|details| details.cache_creation_input_tokens)
+        self.prompt_tokens_details.as_ref().and_then(|details| {
+            details
+                .cache_creation_input_tokens
+                .or(details.cache_write_tokens)
+        })
     }
 
     fn into_provider_usage(self) -> zeroclaw_api::model_provider::TokenUsage {
@@ -2115,11 +2238,18 @@ impl UsageInfo {
         }
         let cached_input_tokens = self.cached_input_tokens();
         let cache_creation_input_tokens = self.cache_creation_input_tokens();
+        let reasoning_tokens = self
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|details| details.reasoning_tokens);
         zeroclaw_api::model_provider::TokenUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
+            reasoning_tokens,
+            provider_total_tokens: self.total_tokens,
+            provider_cost_usd: None,
         }
     }
 }
@@ -2130,6 +2260,18 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(normalize_token_count_value))
+}
+
+fn deserialize_optional_completion_tokens_details<'de, D>(
+    deserializer: D,
+) -> Result<Option<CompletionTokensDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .filter(serde_json::Value::is_object)
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn normalize_token_count_value(value: serde_json::Value) -> Option<u64> {
@@ -2951,7 +3093,7 @@ fn decode_sse_line<'a>(
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
-/// body-read timeout errors, including whether `timeout_secs` can raise it.
+/// body-read timeout errors.
 fn sse_bytes_to_chunks(
     response: reqwest::Response,
     count_tokens: bool,
@@ -3027,17 +3169,15 @@ fn sse_bytes_to_chunks(
     .boxed()
 }
 
-/// Convert SSE byte stream to structured streaming events.
+/// Convert SSE byte stream to structured streaming events. `idle_timeout` is
+/// the streaming client's read-idle bound; it names the bound that fired in
+/// body-read timeout errors.
 pub(crate) fn sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
+    idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-    sse_bytes_to_events_for_contract(
-        response,
-        count_tokens,
-        false,
-        super::StreamIdleBound::Fixed(super::STREAM_IDLE_TIMEOUT),
-    )
+    sse_bytes_to_events_for_contract(response, count_tokens, false, idle_timeout)
 }
 
 fn sse_bytes_to_events_for_contract(
@@ -3659,39 +3799,35 @@ impl OpenAiCompatibleModelProvider {
         MessageContent::Parts(parts)
     }
 
-    /// Resolve one tool-result carrier's model-facing content from its
-    /// declared attachments: `image_url` parts from the image entries when
-    /// the provider takes them, or the fixed omission notice under the
-    /// `omit` policy. The body is never scanned for markers.
+    /// Lift declared visual attachments only. Never scan the body for markers.
     fn tool_carrier_content(
         &self,
         body: &str,
         attachments: &[RenderedMarker],
         allow_image_parts: bool,
     ) -> MessageContent {
-        if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
-            if attachments.is_empty() {
-                return MessageContent::Text(body.to_string());
-            }
-            let mut text = body.to_string();
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-            return MessageContent::Text(text);
-        }
         if !allow_image_parts {
             return MessageContent::Text(body.to_string());
         }
-        let image_refs: Vec<&str> = attachments
+        let media_parts: Vec<MessagePart> = attachments
             .iter()
-            .filter(|marker| marker.kind == MarkerKind::Image)
-            .map(|marker| marker.target.as_str())
+            .filter_map(|marker| {
+                let url = ImageUrlPart {
+                    url: marker.target.clone(),
+                };
+                match marker.kind {
+                    MarkerKind::Image => Some(MessagePart::ImageUrl { image_url: url }),
+                    MarkerKind::Video if matches!(self.name.as_str(), "Qwen" | "Qwen Code") => {
+                        Some(MessagePart::VideoUrl { video_url: url })
+                    }
+                    _ => None,
+                }
+            })
             .collect();
-        if image_refs.is_empty() {
+        if media_parts.is_empty() {
             return MessageContent::Text(body.to_string());
         }
-        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        let mut parts = Vec::with_capacity(media_parts.len() + 1);
         let trimmed_body = body.trim();
         if !trimmed_body.is_empty() {
             parts.push(MessagePart::Text {
@@ -3699,32 +3835,35 @@ impl OpenAiCompatibleModelProvider {
                 cache_control: None,
             });
         }
-        for image_ref in image_refs {
-            parts.push(MessagePart::ImageUrl {
-                image_url: ImageUrlPart {
-                    url: image_ref.to_string(),
-                },
-            });
-        }
+        parts.extend(media_parts);
         MessageContent::Parts(parts)
     }
 
-    /// Drop a declared carrier's attachments under the `omit` policy, keeping
-    /// the body verbatim and appending the fixed notice. Legacy carriers
-    /// (no attachments key) pass through untouched: their bodies are text,
-    /// nothing promotes from them, and there is nothing to omit.
-    fn sanitize_tool_result_message(content: &str) -> String {
-        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
-            return content.to_string();
-        };
-        if parts.attachments.is_empty() {
-            return content.to_string();
+    /// Apply image omission before native normalization and at serialization
+    /// for prompt carriers and callers that serialize native messages directly.
+    fn omit_tool_images(parts: &mut CarrierParts) -> bool {
+        let before = parts.attachments.len();
+        parts
+            .attachments
+            .retain(|marker| marker.kind != MarkerKind::Image);
+        if parts.attachments.len() == before {
+            return false;
         }
         if !parts.text.is_empty() {
             parts.text.push_str("\n\n");
         }
         parts.text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-        rebuild_carrier("tool", content, &parts, &[])
+        true
+    }
+
+    fn sanitize_tool_result_message(content: &str) -> String {
+        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
+            return content.to_string();
+        };
+        if !Self::omit_tool_images(&mut parts) {
+            return content.to_string();
+        }
+        rebuild_carrier("tool", content, &parts, &parts.attachments)
     }
 
     fn message_content_for_role(
@@ -3734,7 +3873,7 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
     ) -> MessageContent {
         if role == "tool"
-            && let Some(parts) = classify(role, content)
+            && let Some(mut parts) = classify(role, content)
         {
             // `classify` never returns `None` for a tool message: raw text
             // and a non-string payload are legacy carriers whose text is
@@ -3744,6 +3883,9 @@ impl OpenAiCompatibleModelProvider {
             // its declared attachments (this is the path `chat_with_history`
             // takes, where the whole envelope string arrives here) and its
             // body is never scanned.
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut parts);
+            }
             let attachments = if parts.declared {
                 parts.attachments
             } else {
@@ -3751,6 +3893,25 @@ impl OpenAiCompatibleModelProvider {
             };
             return self.tool_carrier_content(&parts.text, &attachments, allow_user_image_parts);
         }
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && role == "user"
+            && let Some(mut carrier) = classify(role, content).filter(|carrier| carrier.declared)
+        {
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut carrier);
+            }
+            // Keep the external-tool envelope after lifting visual parts.
+            // Non-visual references still belong to the rendered carrier text.
+            let retained: Vec<_> = carrier
+                .attachments
+                .iter()
+                .filter(|marker| !matches!(marker.kind, MarkerKind::Image | MarkerKind::Video))
+                .cloned()
+                .collect();
+            let text = render_prompt_tool_carrier(&carrier.text, &retained);
+            return self.tool_carrier_content(&text, &carrier.attachments, allow_user_image_parts);
+        }
+
         Self::to_message_content(role, content, allow_user_image_parts)
     }
 
@@ -3836,7 +3997,7 @@ impl OpenAiCompatibleModelProvider {
                         content,
                         tool_call_id: None,
                         tool_calls: Some(tool_calls),
-                        reasoning_content: replay.reasoning_content,
+                        reasoning_content: self.tool_history_reasoning_content(&replay),
                         reasoning: replay.reasoning,
                         thinking_blocks: replay.thinking_blocks,
                         name: None,
@@ -3935,147 +4096,110 @@ impl OpenAiCompatibleModelProvider {
             })
             .collect();
 
-        // With the `relocate` policy, move `image_url` parts out of each
-        // `role:"tool"` message into a following `role:"user"` message.
-        // OpenAI-compatible endpoints accept image parts only in user messages,
-        // so relocation delivers the image to the model without the tool-result
-        // 400 and without discarding it the way `omit` does.
-        if self.tool_result_image_policy == ToolResultImagePolicy::Relocate {
-            Self::relocate_tool_result_images(native)
-        } else {
-            native
-        }
+        self.relocate_tool_result_media(native)
     }
 
-    /// Move `image_url` parts out of `role:"tool"` messages into a following
-    /// synthetic `role:"user"` message. OpenAI-compatible endpoints only accept
-    /// image parts in user messages and reject them (HTTP 400 "Upstream request
-    /// failed" on opencode zen / mimo-v2.5) inside a tool result. Upstream
-    /// normalization already strips images from stale tool results, so any
-    /// image-bearing tool message sits at the tail (the current turn); the
-    /// relocated user message therefore lands last, right before the model
-    /// replies — exactly the shape a bare user-message image request uses.
-    ///
-    /// Images accumulated from a parallel tool-call batch are flushed only once
-    /// the run of tool messages ends, so a relocated user message never splits a
-    /// tool result from its siblings.
-    fn relocate_tool_result_images(messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
-        // Fast path: only tool messages carrying structured parts can hold an
-        // image to relocate; leave the common all-text history untouched.
-        let needs_relocation = messages
-            .iter()
-            .any(|m| m.role == "tool" && matches!(m.content, Some(MessageContent::Parts(_))));
-        if !needs_relocation {
+    /// Native Qwen video always belongs in a user message. The image policy
+    /// only decides whether images travel with it. Omitted images have already
+    /// been removed from the carrier.
+    fn relocate_tool_result_media(&self, messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
+        let should_move = |part: &MessagePart| match part {
+            MessagePart::VideoUrl { .. } => true,
+            MessagePart::ImageUrl { .. } => {
+                self.tool_result_image_policy == ToolResultImagePolicy::Relocate
+            }
+            MessagePart::Text { .. } => false,
+        };
+        if !messages.iter().any(|message| {
+            message.role == "tool"
+                && matches!(&message.content, Some(MessageContent::Parts(parts)) if parts.iter().any(should_move))
+        }) {
             return messages;
         }
 
         let mut out = Vec::with_capacity(messages.len() + 1);
-        // Each entry is one producing tool call's images kept as a separate
-        // group, paired with the ordinal stamped into that call's tool text, so
-        // a parallel tool batch (calls A and B both returning images) stays
-        // attributable — image bytes alone, or a bare number with no match in
-        // the tool text, would let the model attribute an observation to the
-        // wrong tool target. The counter runs across the whole request so the
-        // ordinal is unique; the producing `tool_call_id` is deliberately not
-        // carried into user-visible text (see `image_group_parts`).
-        let mut pending_groups: Vec<(usize, Vec<MessagePart>)> = Vec::new();
-        let mut image_ordinal = 0usize;
+        // Each group carries the same ordinal as its producing tool result.
+        // Two parallel calls can return identical text, so the body alone
+        // cannot identify the source of the media.
+        let mut pending_groups = Vec::new();
+        let mut ordinal = 0;
         for mut message in messages {
-            let is_image_tool =
-                message.role == "tool" && matches!(message.content, Some(MessageContent::Parts(_)));
-            if is_image_tool {
-                if let Some(MessageContent::Parts(parts)) = message.content.take() {
-                    let mut texts: Vec<String> = Vec::new();
-                    let mut images: Vec<MessagePart> = Vec::new();
-                    for part in parts {
-                        match part {
-                            MessagePart::ImageUrl { .. } | MessagePart::VideoUrl { .. } => {
-                                images.push(part)
-                            }
-                            MessagePart::Text { text, .. } => texts.push(text),
-                        }
-                    }
-                    let mut text = texts.join("\n");
-                    if images.is_empty() {
-                        // Tool messages must keep non-empty content on strict
-                        // backends; fall back to a marker for an empty result.
-                        if text.is_empty() {
-                            text = "[image]".to_string();
-                        }
-                    } else {
-                        // Stamp this result with the ordinal its relocated image
-                        // group will carry, so the model can tie the image back
-                        // to this exact call even when a sibling result has
-                        // identical text. Framed as external tool output because
-                        // relocation lands the image in a `role:"user"` message.
-                        image_ordinal += 1;
+            if message.role == "tool" {
+                if let Some(MessageContent::Parts(parts)) = &mut message.content {
+                    let moved: Vec<_> = parts.extract_if(.., |part| should_move(part)).collect();
+                    if !moved.is_empty() {
+                        ordinal += 1;
+                        let kind = Self::visual_group_label(&moved);
                         let marker = format!(
-                            "[external tool output - image from tool result {image_ordinal} relocated to a following user message]"
+                            "[external tool output - {kind} from tool result {ordinal} relocated to a following user message]"
                         );
-                        text = if text.is_empty() {
-                            marker
-                        } else {
-                            format!("{text}\n{marker}")
-                        };
-                        pending_groups.push((image_ordinal, images));
+                        // The carrier has at most one body text part. Keep an
+                        // array only when an inline image still needs it.
+                        match parts.as_mut_slice() {
+                            [] => message.content = Some(MessageContent::Text(marker)),
+                            [MessagePart::Text { text, .. }] => {
+                                text.push('\n');
+                                text.push_str(&marker);
+                                message.content = Some(MessageContent::Text(std::mem::take(text)));
+                            }
+                            _ => parts.push(MessagePart::Text {
+                                text: marker,
+                                cache_control: None,
+                            }),
+                        }
+                        pending_groups.push((ordinal, moved));
                     }
-                    message.content = Some(MessageContent::Text(text));
                 }
-                out.push(message);
-                continue;
-            }
-
-            // Flush images from the preceding tool run before any non-tool
-            // message. A text-only tool message keeps accumulation going so a
-            // parallel batch groups after the whole run. Merge into a following
-            // user turn rather than adding a second user message — strict chat
-            // templates reject two consecutive `role:"user"` messages.
-            if message.role != "tool" && !pending_groups.is_empty() {
+            } else if !pending_groups.is_empty() {
+                // Keep parallel tool results together. Merge into an adjacent
+                // user message for templates that disallow consecutive users.
                 let groups = std::mem::take(&mut pending_groups);
                 if message.role == "user" {
-                    Self::merge_image_groups_into_user(&mut message, groups);
+                    Self::merge_media_groups_into_user(&mut message, groups);
                 } else {
-                    out.push(Self::user_image_message(groups));
+                    out.push(Self::user_media_message(groups));
                 }
             }
             out.push(message);
         }
         if !pending_groups.is_empty() {
-            out.push(Self::user_image_message(pending_groups));
+            out.push(Self::user_media_message(pending_groups));
         }
         out
     }
 
-    /// Flatten relocated image groups into content parts, prefixing each group
-    /// with a text label carrying the same ordinal stamped into the producing
-    /// tool message's text, so the model can tie each image back to its exact
-    /// result even when a sibling result has identical text. The image is framed
-    /// as external tool output, not a user instruction, because relocation lands
-    /// it in a `role:"user"` message. The provider-returned (or reconstructed)
-    /// `tool_call_id` is intentionally not echoed here — it is untrusted,
-    /// unconstrained text and an instruction-shaped id would become model-visible
-    /// free text; the real id stays on the `role:"tool"` message for tool-call
-    /// pairing.
-    fn image_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
+    fn visual_group_label(parts: &[MessagePart]) -> &'static str {
+        if parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::VideoUrl { .. }))
+        {
+            "visual media"
+        } else {
+            "image"
+        }
+    }
+
+    /// Frame each group as external tool output. Use an ordinal because a
+    /// provider-returned tool_call_id can contain arbitrary text and must
+    /// stay on the tool message for pairing.
+    fn media_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
         let mut parts: Vec<MessagePart> = Vec::new();
-        for (ordinal, images) in groups {
-            if images.is_empty() {
+        for (ordinal, media) in groups {
+            if media.is_empty() {
                 continue;
             }
+            let kind = Self::visual_group_label(&media);
             parts.push(MessagePart::Text {
-                text: format!("[external tool output - image from tool result {ordinal}]"),
+                text: format!("[external tool output - {kind} from tool result {ordinal}]"),
                 cache_control: None,
             });
-            parts.extend(images);
+            parts.extend(media);
         }
         parts
     }
 
-    /// Append relocated image groups to an existing user message, upgrading its
-    /// content to a parts array. Keeps the user's own text first, the labeled
-    /// image groups after — the ordering a bare user-message image request
-    /// already uses.
-    fn merge_image_groups_into_user(
+    /// Keep the user's own content before the labeled tool output.
+    fn merge_media_groups_into_user(
         message: &mut NativeMessage,
         groups: Vec<(usize, Vec<MessagePart>)>,
     ) {
@@ -4089,14 +4213,14 @@ impl OpenAiCompatibleModelProvider {
             }
             _ => Vec::new(),
         };
-        parts.extend(Self::image_group_parts(groups));
+        parts.extend(Self::media_group_parts(groups));
         message.content = Some(MessageContent::Parts(parts));
     }
 
-    fn user_image_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
+    fn user_media_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
-            content: Some(MessageContent::Parts(Self::image_group_parts(groups))),
+            content: Some(MessageContent::Parts(Self::media_group_parts(groups))),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
@@ -4440,8 +4564,9 @@ impl OpenAiCompatibleModelProvider {
                 Some(_) => self.bounded_http_client()?,
                 None => self.http_client(),
             };
+            let builder = self.attach_chat_body(client.post(&url), &payload)?;
             let http_request = self.apply_opencode_session_header(
-                self.apply_auth_header(client.post(&url).json(&payload), credential.as_deref())?,
+                self.apply_auth_header(builder, credential.as_deref())?,
             );
             let response =
                 crate::bounded::send(http_request, budget, previous_error.take()).await?;
@@ -4631,7 +4756,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4648,6 +4773,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_model_ids(body));
         }
         // No credential — try models.dev first, then OpenRouter as a
@@ -4734,7 +4860,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4751,6 +4877,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_models_with_pricing(body));
         }
         // No credential — try models.dev first (no pricing from that source),
@@ -4856,11 +4983,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
 
+        let builder = self.attach_chat_body(self.http_client().post(&url), &request)?;
         let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
-                credential.as_deref(),
-            )?)
+            .apply_opencode_session_header(self.apply_auth_header(builder, credential.as_deref())?)
             .send()
             .await
         {
@@ -4961,11 +5086,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
         let response = loop {
+            let builder = self.attach_chat_body(self.http_client().post(&url), &payload)?;
             let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
-                    credential.as_deref(),
-                )?)
+                .apply_opencode_session_header(
+                    self.apply_auth_header(builder, credential.as_deref())?,
+                )
                 .send()
                 .await
             {
@@ -5250,7 +5375,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let targets_mistral_tool_call_contract = provider.targets_mistral_tool_call_contract();
 
             let response = loop {
-                let mut req_builder = client.post(&url).json(&payload);
+                let mut req_builder = match provider.attach_chat_body(client.post(&url), &payload) {
+                    Ok(builder) => builder,
+                    Err(error) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(error.to_string())))
+                            .await;
+                        return;
+                    }
+                };
                 req_builder = match apply_auth_to_request(
                     req_builder,
                     &auth_header,
@@ -5472,7 +5605,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
 
             // Build request with auth
-            let mut req_builder = client.post(&url).json(&request);
+            let mut req_builder = match provider.attach_chat_body(client.post(&url), &request) {
+                Ok(builder) => builder,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(error.to_string())))
+                        .await;
+                    return;
+                }
+            };
 
             // Apply auth header, or refuse locally if the credential cannot be
             // turned into one.
@@ -5638,7 +5779,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
             };
 
-            let mut req_builder = client.post(&url).json(&request);
+            let mut req_builder = match provider.attach_chat_body(client.post(&url), &request) {
+                Ok(builder) => builder,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(error.to_string())))
+                        .await;
+                    return;
+                }
+            };
             req_builder = match apply_auth_to_request(
                 req_builder,
                 &auth_header,
@@ -10551,6 +10700,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reasoning_key_normalizes_blank_and_canonical_to_none() {
+        let canonical = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("http://127.0.0.1:9")
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_key(Some("reasoning_content".to_string()))
+            .build();
+        assert_eq!(canonical.reasoning_key, None);
+
+        let blank = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("http://127.0.0.1:9")
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_key(Some("   ".to_string()))
+            .build();
+        assert_eq!(blank.reasoning_key, None);
+
+        let custom = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("http://127.0.0.1:9")
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_key(Some("  reasoning  ".to_string()))
+            .build();
+        assert_eq!(custom.reasoning_key.as_deref(), Some("reasoning"));
+    }
+
     #[tokio::test]
     async fn compatible_retry_normalizes_uppercase_reasoning_effort_on_the_wire() {
         // Wire-payload regression: an operator-supplied "NONE" reaches a
@@ -10700,7 +10876,11 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(sse_response(body), false);
+        let mut stream = sse_bytes_to_events(
+            sse_response(body),
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut events = Vec::new();
         while let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
@@ -10753,7 +10933,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
         );
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
@@ -10777,7 +10957,11 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
         )
         .await;
-        let mut stream = sse_bytes_to_events(response, false);
+        let mut stream = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        );
         let mut saw_final = false;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -10834,7 +11018,13 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .expect("test response should build"),
         );
-        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        let events: Vec<_> = sse_bytes_to_events(
+            response,
+            false,
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+        )
+        .collect()
+        .await;
         assert!(
             !events
                 .iter()
@@ -15612,6 +15802,36 @@ mod tests {
     }
 
     #[test]
+    fn usage_info_parses_moonshot_cache_write_tokens() {
+        // Moonshot/Kimi Chat Completions reports cache writes as
+        // `prompt_tokens_details.cache_write_tokens`, billed separately.
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "total_tokens": 1240,
+                "prompt_tokens_details": {
+                    "cached_tokens": 900,
+                    "cache_write_tokens": 256
+                }
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cached_input_tokens, Some(900));
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+
+        let chunk: StreamChunkResponse = serde_json::from_str(
+            r#"{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 40,
+                "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 256}}}"#,
+        )
+        .unwrap();
+        let usage = chunk.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+    }
+
+    #[test]
     fn stream_chunk_parses_cached_tokens() {
         let json = r#"{
             "choices": [],
@@ -15651,6 +15871,50 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(13313));
         assert_eq!(usage.output_tokens, Some(175));
         assert_eq!(usage.cached_input_tokens, Some(384));
+        assert_eq!(usage.provider_total_tokens, Some(13488));
+        assert_eq!(usage.reasoning_tokens, Some(100));
+    }
+
+    #[test]
+    fn usage_info_keeps_provider_total_when_reasoning_is_only_in_total() {
+        // Gemini-via-compat shape: thinking tokens appear only in total_tokens.
+        let json = r#"{
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 27
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(2));
+        assert_eq!(usage.provider_total_tokens, Some(27));
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn usage_info_ignores_malformed_completion_tokens_details() {
+        for details in [r#""n/a""#, "[]", "[123]", "7"] {
+            let json = format!(
+                r#"{{
+                    "choices": [{{"message": {{"content": "OK"}}}}],
+                    "usage": {{
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2,
+                        "total_tokens": 27,
+                        "completion_tokens_details": {details}
+                    }}
+                }}"#
+            );
+            let resp: ApiChatResponse = serde_json::from_str(&json).unwrap();
+            let usage = resp.usage.unwrap().into_provider_usage();
+            assert_eq!(usage.input_tokens, Some(10));
+            assert_eq!(usage.output_tokens, Some(2));
+            assert_eq!(usage.provider_total_tokens, Some(27));
+            assert_eq!(usage.reasoning_tokens, None);
+        }
     }
 
     #[test]
@@ -17142,6 +17406,80 @@ mod tests {
     }
 
     #[test]
+    fn convert_messages_for_native_injects_empty_reasoning_for_kimi_code_tool_history() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].reasoning_content.as_deref(), Some(""));
+        let json = serde_json::to_value(&native[0]).unwrap();
+        assert_eq!(json.get("reasoning_content"), Some(&serde_json::json!("")));
+    }
+
+    #[test]
+    fn convert_messages_for_native_keeps_kimi_code_reasoning_when_present() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }],
+            "reasoning_content": "already-present"
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].reasoning_content.as_deref(),
+            Some("already-present")
+        );
+    }
+
+    #[test]
+    fn convert_messages_for_native_kimi_code_honors_replay_flag_off() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .without_assistant_reasoning_replay()
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert!(native[0].reasoning_content.is_none());
+    }
+
+    #[test]
     fn convert_messages_for_native_round_trips_reasoning_content_without_tool_calls() {
         let history_json = serde_json::json!({
             "content": "Direct answer.",
@@ -17348,11 +17686,11 @@ mod tests {
     fn stream_idle_timeout_keeps_300s_floor_when_timeout_secs_is_lower() {
         assert_eq!(
             crate::stream_idle_timeout(120),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
         assert_eq!(
             crate::stream_idle_timeout(300),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300))
+            crate::StreamIdleBound(std::time::Duration::from_secs(300))
         );
     }
 
@@ -17360,11 +17698,11 @@ mod tests {
     fn stream_idle_timeout_raises_bound_when_timeout_secs_exceeds_floor() {
         assert_eq!(
             crate::stream_idle_timeout(301),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(301))
+            crate::StreamIdleBound(std::time::Duration::from_secs(301))
         );
         assert_eq!(
             crate::stream_idle_timeout(3600),
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(3600))
+            crate::StreamIdleBound(std::time::Duration::from_secs(3600))
         );
     }
 
@@ -17397,7 +17735,7 @@ mod tests {
         assert!(!err.is_connect(), "the connection itself succeeded: {err}");
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert!(
             message.contains("no data from provider for 300s"),
@@ -17430,7 +17768,7 @@ mod tests {
         );
         let message = crate::stream_idle_error_message(
             &err,
-            crate::StreamIdleBound::Configurable(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         assert_eq!(
             message,
@@ -17478,7 +17816,7 @@ mod tests {
         let mut stream = sse_bytes_to_chunks(
             response,
             false,
-            crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(300)),
+            crate::StreamIdleBound(std::time::Duration::from_secs(300)),
         );
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -17505,8 +17843,8 @@ mod tests {
             "idle message must name the idle timeout: {message}"
         );
         assert!(
-            !message.contains("timeout_secs"),
-            "a fixed idle bound has no knob advice: {message}"
+            message.contains("raise timeout_secs above 300s"),
+            "idle message must name the knob that raises the bound: {message}"
         );
     }
 
@@ -19227,7 +19565,7 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+        let bound = crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT);
 
         // 1. Verify sse_bytes_to_chunks
         let resp = client
@@ -19277,7 +19615,7 @@ mod tests {
                 let chunks: Vec<_> = sse_bytes_to_chunks(
                     response(),
                     false,
-                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
                 )
                 .try_collect()
                 .await
@@ -19288,10 +19626,14 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
-                    .try_collect()
-                    .await
-                    .unwrap();
+                let events: Vec<_> = sse_bytes_to_events(
+                    response(),
+                    false,
+                    crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
                 assert!(
                     matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
                         if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
@@ -19388,3 +19730,7 @@ mod attempt_budget_tests {
 #[cfg(test)]
 #[path = "compatible_qwen_video_tests.rs"]
 mod qwen_video_tests;
+
+#[cfg(test)]
+#[path = "compatible_mcp_video_tests.rs"]
+mod mcp_video_tests;

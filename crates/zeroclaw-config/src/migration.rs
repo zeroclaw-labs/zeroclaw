@@ -5,6 +5,7 @@ use crate::api_error::{ConfigApiCode, ConfigApiError};
 use crate::schema::Config;
 use crate::schema::v1::V1Config;
 use crate::schema::v2::V2Config;
+use crate::toml_read::{ReadError, from_toml_value};
 
 /// The schema version this binary writes and expects on disk.
 ///
@@ -960,6 +961,12 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "postgres", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "postgres", ANY_KEY], "database_url", "db_url"),
     (&["storage", "postgres", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mysql", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -1202,6 +1209,7 @@ const V3_ONLY_DESTINATIONS: &[&[&str]] = &[
 const V3_AGENT_FIELDS: &[&str] = &[
     "a2a",
     "acp_enable_mcp",
+    "avatar",
     "channels",
     "classifier_provider",
     "cron_jobs",
@@ -1487,12 +1495,10 @@ fn round_trip_as_v2_entry(
     wrapped.insert(name.clone(), toml::Value::Table(slot));
     let wrapped = toml::Value::Table(wrapped);
     let round_tripped = match kind {
-        V2EntryKind::ModelProvider => wrapped
-            .try_into::<crate::providers::ModelProviders>()
+        V2EntryKind::ModelProvider => from_toml_value::<crate::providers::ModelProviders>(wrapped)
             .ok()
             .and_then(|parsed| toml::Value::try_from(parsed).ok()),
-        V2EntryKind::Channel => wrapped
-            .try_into::<crate::schema::ChannelsConfig>()
+        V2EntryKind::Channel => from_toml_value::<crate::schema::ChannelsConfig>(wrapped)
             .ok()
             .and_then(|parsed| toml::Value::try_from(parsed).ok()),
     };
@@ -1836,22 +1842,39 @@ fn encrypt_in_place(value: &mut toml::Value, store: &crate::secrets::SecretStore
     Ok(())
 }
 
-/// Versioned TOML → validated V3 `Config`, strict: any defect errors.
+/// Versioned TOML → V3 `Config`, strict: any parse or schema defect errors.
 /// Used by repair tooling (`zeroclaw config migrate`, `model_routing_config`)
 /// that needs the precise failure. Daemon load uses the resilient path.
 pub fn migrate_to_current(input: &str) -> Result<Config> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let (final_value, _notices) = migrate_value(input)?;
-    serde_path_to_error::deserialize(final_value)
+    from_toml_value(final_value)
         .map_err(|e| {
             let field = ConfigApiError::new(
                 ConfigApiCode::ValueTypeMismatch,
                 "value does not match the current schema",
             )
-            .with_path(e.path().to_string());
-            anyhow::Error::new(e.into_inner()).context(field)
+            .with_path(e.path());
+            anyhow::Error::new(e.into_toml_error()).context(field)
         })
         .context("migrated config failed to deserialize as current schema")
+}
+
+/// Versioned TOML → validated V3 `Config`, strict: any defect errors.
+///
+/// Persistence boundaries use this helper so validation resolves paths and
+/// environment overrides exactly as a load from `target_path` would.
+pub fn validate_migrated_at_path(input: &str, target_path: &Path) -> Result<Config> {
+    let mut config = migrate_to_current(input)?;
+    config.config_path = target_path.to_path_buf();
+    let overrides = crate::env_overrides::apply_env_overrides(&mut config)
+        .context("failed to apply env overrides to migrated config")?;
+    config.env_overridden_paths = overrides.paths;
+    config.pre_override_snapshots = overrides.snapshots;
+    config
+        .validate()
+        .context("migrated config failed validation")?;
+    Ok(config)
 }
 
 /// Daemon load path: versioned TOML → usable `Config`, never failing.
@@ -1860,10 +1883,13 @@ pub fn migrate_to_current_resilient(input: &str) -> Config {
     migrate_to_current_salvaged(input).config
 }
 
-/// Top-level keys whose silent loss could *weaken* security posture: dropping
+/// Section paths whose silent loss could *weaken* security posture: dropping
 /// a malformed one to its `Default` may grant a broader posture than intended.
 /// Salvage still drops them (so the daemon boots) but logs ERROR and reports
 /// them in [`ResilientLoad::dropped_security`] for exposure gating.
+/// `tools.send_via` is here because its defaults are looser than a tightened
+/// limit, such as `max_attachments = 0`. Dropping a parent, such as the whole
+/// `[tools]` table, counts as dropping a nested path the document had set.
 pub const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "security",
     "risk_profiles",
@@ -1871,6 +1897,7 @@ pub const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "users",
     "oidc",
     "permission_profiles",
+    "tools.send_via",
 ];
 
 pub const WHOLE_CONFIG_SENTINEL: &str = "<entire-config>";
@@ -1940,7 +1967,7 @@ fn migrate_value(input: &str) -> Result<(toml::Value, Vec<MigrationNotice>)> {
 /// Strict first; on failure prune broken channel aliases, channel types, then
 /// top-level sections (each → `Default`), so only the broken blocks are lost.
 fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
-    if let Ok(config) = value.clone().try_into::<Config>() {
+    if let Ok(config) = from_toml_value::<Config>(value.clone()) {
         return ResilientLoad {
             config,
             dropped: Vec::new(),
@@ -1950,15 +1977,17 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
         };
     }
 
+    let nested_security = present_nested_security_paths(&value);
     let mut salvaged = value;
     let mut dropped: Vec<Vec<String>> = Vec::new();
     prune_bad_channel_aliases(&mut salvaged, &mut dropped);
     prune_bad_channel_types(&mut salvaged, &mut dropped);
     prune_bad_provider_aliases(&mut salvaged, &mut dropped);
+    prune_bad_tools_subsections(&mut salvaged, &mut dropped);
     prune_bad_top_level_sections(&mut salvaged, &mut dropped);
 
     let mut whole_config_lost = false;
-    let config = salvaged.try_into::<Config>().unwrap_or_else(|err| {
+    let config = from_toml_value::<Config>(salvaged).unwrap_or_else(|err| {
         // Nothing in the root table is individually salvageable (e.g. a
         // non-table root). Boot on defaults so repair surfaces are reachable.
         whole_config_lost = true;
@@ -1982,7 +2011,13 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     }
     for key in &dropped {
         let path = key.join(".");
-        if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) {
+        let loses_nested = nested_security.iter().any(|nested| {
+            let mut parts = nested.split('.');
+            key.iter()
+                .all(|segment| parts.next() == Some(segment.as_str()))
+                && parts.next().is_some()
+        });
+        if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) || loses_nested {
             dropped_security.push(path);
         } else {
             dropped_plain.push(path);
@@ -2027,6 +2062,21 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     }
 }
 
+/// Nested [`SECURITY_CRITICAL_KEYS`] paths, such as `tools.send_via`, that the
+/// document sets before salvage. Dropping their parent section loses them too.
+fn present_nested_security_paths(value: &toml::Value) -> Vec<&'static str> {
+    SECURITY_CRITICAL_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.contains('.'))
+        .filter(|key| {
+            key.split('.')
+                .try_fold(value, |node, part| node.get(part))
+                .is_some()
+        })
+        .collect()
+}
+
 /// Drop top-level `[section]`s that block deserialization (each → `Default`).
 /// Two probes: drop a single key if its removal validates the whole config;
 /// else drop every key that fails to deserialize in isolation (catches
@@ -2036,7 +2086,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<S
     if value.as_table().is_none() {
         return;
     }
-    if value.clone().try_into::<Config>().is_ok() {
+    if from_toml_value::<Config>(value.clone()).is_ok() {
         return;
     }
 
@@ -2053,7 +2103,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<S
         let Some(removed) = root.remove(key) else {
             continue;
         };
-        if value.clone().try_into::<Config>().is_ok() {
+        if from_toml_value::<Config>(value.clone()).is_ok() {
             dropped.push(vec![key.clone()]);
             return;
         }
@@ -2075,11 +2125,43 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<S
     }
 }
 
+/// Drop per-tool `[tools.<name>]` tables that fail to deserialize (each →
+/// `Default`), so one malformed tool limit does not take the whole `[tools]`
+/// table, and with it the `optional` selection, down to its default.
+fn prune_bad_tools_subsections(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
+    let Some(tools) = value
+        .as_table_mut()
+        .and_then(|root| root.get_mut("tools"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+
+    let invalid: Vec<String> = tools
+        .iter()
+        .filter(|(name, section)| section.is_table() && tools_subsection_is_invalid(name, section))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in invalid {
+        tools.remove(&name);
+        dropped.push(vec!["tools".to_string(), name]);
+    }
+}
+
+/// True when `[tools.<name>]`, wrapped alone, fails to deserialize.
+fn tools_subsection_is_invalid(name: &str, section: &toml::Value) -> bool {
+    let mut tools = toml::value::Table::new();
+    tools.insert(name.to_string(), section.clone());
+    let mut root = toml::value::Table::new();
+    root.insert("tools".to_string(), toml::Value::Table(tools));
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
+}
+
 /// True when top-level `[<key>]`, wrapped alone, fails to deserialize.
 fn top_level_section_is_invalid(key: &str, section: &toml::Value) -> bool {
     let mut root = toml::value::Table::new();
     root.insert(key.to_string(), section.clone());
-    toml::Value::Table(root).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
 }
 
 fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
@@ -2174,7 +2256,7 @@ fn provider_alias_is_invalid(kind: &str, family: &str, alias_value: &toml::Value
     kind_table.insert(kind.to_string(), toml::Value::Table(family_table));
     let mut root = toml::value::Table::new();
     root.insert("providers".to_string(), toml::Value::Table(kind_table));
-    toml::Value::Table(root).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_err()
 }
 
 /// Drop each `[channels.<type>]` block still blocking the load after alias
@@ -2226,7 +2308,7 @@ fn channels_section_is_valid(value: &toml::Value) -> bool {
     };
     let mut root = toml::value::Table::new();
     root.insert("channels".to_string(), channels);
-    toml::Value::Table(root).try_into::<Config>().is_ok()
+    from_toml_value::<Config>(toml::Value::Table(root)).is_ok()
 }
 
 /// True when `[channels.<type>.<alias>]`, wrapped alone, fails to deserialize.
@@ -2237,7 +2319,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
     type_table.insert(chan_type.to_string(), toml::Value::Table(inner));
     let mut channels = toml::value::Table::new();
     channels.insert("channels".to_string(), toml::Value::Table(type_table));
-    toml::Value::Table(channels).try_into::<Config>().is_err()
+    from_toml_value::<Config>(toml::Value::Table(channels)).is_err()
 }
 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
@@ -2248,6 +2330,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         Some(migrated) => migrated,
         None => return Ok(None),
     };
+    validate_migrated_at_path(&migrated, path)?;
     // The `.backup` slot below is replaced by every migration, including a
     // later retirement-only one of a current file. Keep the pre-upgrade
     // original as well, once per version, where nothing replaces it.
@@ -2664,11 +2747,11 @@ fn sync_directory(path: &Path) -> Result<()> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
-        if let Err(e) = dir.sync_all() {
-            if e.raw_os_error() != Some(5) {
-                return Err(e)
-                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
-            }
+        if let Err(e) = dir.sync_all()
+            && e.raw_os_error() != Some(5)
+        {
+            return Err(e)
+                .with_context(|| format!("failed to fsync directory: {}", path.display()));
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -2761,16 +2844,16 @@ const MIGRATION_STEPS: &[MigrationStep] = &[
     Ok,
     // V1 → V2
     |value| {
-        let v1: V1Config = value
-            .try_into()
+        let v1: V1Config = from_toml_value(value)
+            .map_err(ReadError::into_toml_error)
             .context("failed to deserialize input as V1 schema")?;
         let v2 = v1.migrate();
         toml::Value::try_from(v2).context("failed to serialize V2 intermediate")
     },
     // V2 → V3
     |value| {
-        let v2: V2Config = value
-            .try_into()
+        let v2: V2Config = from_toml_value(value)
+            .map_err(ReadError::into_toml_error)
             .context("failed to deserialize as V2 schema")?;
         v2.migrate().context("failed to migrate V2 → V3")
     },
@@ -3763,6 +3846,49 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tool_limits_are_salvaged_without_losing_the_selection() {
+        for limits in [
+            "max_attachments = \"x\"\n",
+            "max_attachment_bytes = \"10MiB\"\n",
+            "max_total_attachment_bytes = -1\n",
+            "max_attachment_byte = 1048576\n",
+            "max_attachments = 0\nmax_attachment_byte = 1048576\n",
+        ] {
+            let raw =
+                format!("schema_version = 3\n[tools]\noptional = []\n[tools.send_via]\n{limits}");
+            assert!(migrate_to_current(&raw).is_err(), "{raw}");
+            let salvaged = migrate_to_current_salvaged(&raw);
+            assert!(salvaged.config.tools.optional.is_empty(), "{raw}");
+            assert!(salvaged.dropped.is_empty(), "{raw}");
+            assert_eq!(salvaged.dropped_security, ["tools.send_via"], "{raw}");
+            assert_eq!(
+                salvaged.config.tools.send_via.max_attachments,
+                crate::schema::SendViaToolConfig::default().max_attachments
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_the_tools_table_with_send_via_set_is_degraded_security() {
+        for tools in [
+            "[tools]\noptional = \"bad\"\n[tools.send_via]\nmax_attachments = 0\n",
+            "[tools]\noptional = []\nsend_via = 5\n",
+            "[tools]\nsend_via = \"off\"\n",
+        ] {
+            let raw = format!("schema_version = 3\n{tools}");
+            assert!(migrate_to_current(&raw).is_err(), "{raw}");
+            let salvaged = migrate_to_current_salvaged(&raw);
+            assert!(salvaged.dropped.is_empty(), "{raw}");
+            assert_eq!(salvaged.dropped_security, ["tools"], "{raw}");
+        }
+
+        let raw = "schema_version = 3\n[tools]\noptional = \"bad\"\n";
+        let salvaged = migrate_to_current_salvaged(raw);
+        assert_eq!(salvaged.dropped, ["tools"]);
+        assert!(salvaged.dropped_security.is_empty());
+    }
+
+    #[test]
     fn current_schema_normalization_preserves_comments_backup_and_noop() {
         let dir = setup_temp_config_dir();
         let path = dir.path().join("config.toml");
@@ -3810,6 +3936,23 @@ mod tests {
             "schema_version = {CURRENT_SCHEMA_VERSION}\nmetric = nan\n[tools]\noptional = []\n"
         );
         assert!(migrate_file(&raw).unwrap().is_none());
+    }
+
+    struct EnvVarGuard(&'static str);
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: tests serialize environment access with env_test_lock().
+            unsafe { std::env::set_var(name, value) };
+            Self(name)
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: tests serialize environment access with env_test_lock().
+            unsafe { std::env::remove_var(self.0) };
+        }
     }
 
     #[test]
@@ -5898,6 +6041,70 @@ enabled = "not-a-bool"
     }
 
     #[test]
+    fn strict_migration_rejects_deserializable_but_invalid_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\
+             [gateway]\n\
+             websocket_ping_interval_secs = {}\n",
+            crate::schema::GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1
+        );
+
+        let err = validate_migrated_at_path(&raw, &config_path)
+            .expect_err("strict migration must run the current config validation contract");
+
+        assert!(
+            err.to_string()
+                .contains("migrated config failed validation"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("gateway.websocket_ping_interval_secs"),
+            "validation chain must name the invalid field: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validated_migration_uses_target_path_for_skill_bundle_validation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let skill_dir = dir.path().join("shared/skills/proof");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let raw = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\
+             [skill_bundles.proof]\n\
+             directory = {:?}\n",
+            skill_dir.display().to_string()
+        );
+
+        validate_migrated_at_path(&raw, &config_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn validated_migration_uses_env_only_channel_credential_without_persisting_it() {
+        let _lock = crate::env_overrides::env_test_lock().await;
+        let _token = EnvVarGuard::set("ZEROCLAW_channels__telegram__main__bot_token", "test-token");
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let raw = r#"
+schema_version = 2
+
+[channels.telegram.main]
+enabled = true
+"#;
+        std::fs::write(&config_path, raw).unwrap();
+
+        validate_migrated_at_path(raw, &config_path).unwrap();
+        migrate_file_in_place(&config_path)
+            .expect("env-backed migration must validate")
+            .expect("schema v2 migration must run");
+
+        let migrated = std::fs::read_to_string(config_path).unwrap();
+        assert!(!migrated.contains("test-token"));
+    }
+
+    #[test]
     fn future_schema_version_falls_back_to_defaults() {
         // A schema newer than this binary can't be migrated, but the daemon
         // must still start rather than refuse to boot.
@@ -6166,7 +6373,65 @@ enabled = "not-a-bool"
     }
 
     #[test]
+    fn migrate_file_in_place_rejects_invalid_result_without_touching_disk() {
+        let dir = setup_temp_config_dir();
+        let path = dir.path().join("config.toml");
+        let original = format!(
+            "[gateway]\nwebsocket_ping_interval_secs = {}\n",
+            crate::schema::GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1
+        );
+        std::fs::write(&path, &original).unwrap();
+        let entries = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = entries();
+
+        let err = migrate_file_in_place(&path)
+            .expect_err("an invalid migrated config must not reach the write boundary");
+
+        assert!(
+            format!("{err:#}").contains("gateway.websocket_ping_interval_secs"),
+            "validation chain must name the invalid field: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "validation failure must leave the source bytes unchanged"
+        );
+        assert_eq!(
+            entries(),
+            before,
+            "validation failure must not create a backup (including a versioned one) or temp file"
+        );
+    }
+
+    #[test]
     fn migrate_file_in_place_noop_when_current_and_selector_is_explicit() {
+        let dir = setup_temp_config_dir();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("schema_version = {CURRENT_SCHEMA_VERSION}\n[tools]\noptional = []\n"),
+        )
+        .unwrap();
+
+        let report = migrate_file_in_place(&path).expect("idempotent on current schema");
+        assert!(
+            report.is_none(),
+            "no migration should run when the file is already at CURRENT_SCHEMA_VERSION"
+        );
+        let backup = path.with_file_name("config.toml.backup");
+        assert!(
+            !backup.exists(),
+            "no `.backup` should be created on the no-op path"
+        );
+    }
+
+    #[test]
+    fn migrate_file_in_place_noop_when_already_current() {
         let dir = setup_temp_config_dir();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -8278,6 +8543,14 @@ mention_only = false
     /// Serde aliases in this crate that are not keys of the file, with why.
     const ALIASES_THAT_ARE_NOT_FILE_KEYS: &[(&str, &str)] = &[
         (
+            "allowed_roots",
+            "a compat spelling of `sandbox_policy.allow_read`, not a file key",
+        ),
+        (
+            "forbidden_paths",
+            "a compat spelling of `sandbox_policy.deny_read`, not a file key",
+        ),
+        (
             "http_allowed",
             "a legacy field inside encrypted ScopedHttpCredential JSON, not a TOML file key",
         ),
@@ -8289,6 +8562,7 @@ mention_only = false
         ("noop", "a value of `ObservabilityBackend`"),
         ("opentelemetry", "a value of `ObservabilityBackend`"),
         ("otlp", "a value of `ObservabilityBackend`"),
+        ("mysql", "a value of `MemoryBackendKind`"),
         ("sandbox-exec", "a value of `SandboxBackend`"),
         ("task_id", "a field of `CostRecord`, which is not config"),
     ];

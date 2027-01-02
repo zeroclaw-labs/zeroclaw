@@ -29,6 +29,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::memory_traits::PrincipalScope;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::dispatch::{DispatchPolicyError, NativeToolPolicy};
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, DelegateExecutionMode, DelegateToolConfig, ModelProviderConfig,
     ResolvedRuntime, RiskProfileConfig, RuntimeProfileConfig, SkillBundleConfig,
@@ -317,6 +318,7 @@ impl UnrestrictedToolWithholding {
 #[derive(Clone)]
 struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
+    dispatch: Option<Arc<NativeToolPolicy>>,
     origins: crate::tools::NativeMemoryOrigins,
     mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
@@ -443,6 +445,7 @@ impl Default for OwnedParentTools {
     fn default() -> Self {
         Self {
             tools: Arc::new(RwLock::new(Vec::new())),
+            dispatch: None,
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -812,6 +815,7 @@ impl DelegateTool {
         let exclude_memory = Self::registry_signals_memory_exclusion(&parent_tools);
         self.parent_tools = OwnedParentTools {
             tools: parent_tools,
+            dispatch: self.parent_tools.dispatch,
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -828,6 +832,7 @@ impl DelegateTool {
         let exclude_memory = Self::registry_signals_memory_exclusion(&tools);
         self.parent_tools = OwnedParentTools {
             tools,
+            dispatch: self.parent_tools.dispatch,
             origins,
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -842,6 +847,73 @@ impl DelegateTool {
     /// than re-parsing overlapping server-name prefixes.
     pub(crate) fn bind_mcp_registry(&self, registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>) {
         let _ = self.parent_tools.mcp_registry.set(registry);
+    }
+
+    pub(super) fn with_native_dispatch(mut self, dispatch: Option<Arc<NativeToolPolicy>>) -> Self {
+        self.parent_tools.dispatch = dispatch;
+        self
+    }
+
+    /// Bind a tool built by hand to its policy, as the registry does for the
+    /// one it builds. A tool with a running config and no policy refuses to
+    /// delegate.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_native_dispatch_for_test(self) -> Self {
+        let dispatch = super::native_dispatch_policy(
+            self.live_config.as_ref(),
+            self.execution_capability.as_ref(),
+            &self.caller_alias,
+            self.root_config.as_deref().expect("a root config"),
+            &self.security,
+        )
+        .expect("one running config");
+        self.with_native_dispatch(dispatch)
+    }
+
+    fn native_authority(
+        &self,
+    ) -> Result<Option<zeroclaw_config::live::LiveConfigHandle>, DispatchPolicyError> {
+        let owner = self
+            .execution_capability
+            .as_ref()
+            .map(AgentExecutionCapability::config_handle);
+        if let (Some(owner), Some(handle)) = (&owner, &self.live_config)
+            && !owner.same_storage(handle)
+        {
+            return Err(DispatchPolicyError::MismatchedScope);
+        }
+        let live = owner.or_else(|| self.live_config.clone());
+        if live.is_some() != self.parent_tools.dispatch.is_some() {
+            return Err(DispatchPolicyError::MissingScope);
+        }
+        Ok(live)
+    }
+
+    /// `admission` is the target's. It says what an agent may do that was
+    /// created after this tool was registered.
+    pub(super) fn require_current_native_target(
+        &self,
+        agent: &str,
+        admission: Option<&AgentExecutionAdmission>,
+    ) -> anyhow::Result<()> {
+        let (Some(live), Some(source)) = (self.native_authority()?, &self.parent_tools.dispatch)
+        else {
+            return Ok(());
+        };
+        let original = self
+            .root_config
+            .as_deref()
+            .ok_or(DispatchPolicyError::MissingScope)?;
+        let admitted = admission.map(AgentExecutionAdmission::config);
+        source.require_delegate(
+            &live,
+            original,
+            &self.caller_alias,
+            agent,
+            admitted.as_deref(),
+        )?;
+        Ok(())
     }
 
     /// Attach the runtime adapter used to build target-owned tools for
@@ -1225,7 +1297,7 @@ impl DelegateTool {
             };
 
             if self.security.risk_profile_name == target_policy.risk_profile_name {
-                target_policy.workspace_dir = self.security.workspace_dir.clone();
+                target_policy.rebase_workspace(self.security.workspace_dir.clone());
             }
         }
 
@@ -1699,6 +1771,7 @@ impl DelegateTool {
         kinds: &[crate::tools::NativeMemoryKind],
         memory: Arc<dyn Memory>,
         security: Arc<SecurityPolicy>,
+        dispatch: Option<Arc<NativeToolPolicy>>,
     ) -> (
         HashMap<crate::tools::NativeMemoryKind, Arc<dyn Tool>>,
         std::sync::Weak<crate::tools::NativeMemoryBinding>,
@@ -1713,7 +1786,11 @@ impl DelegateTool {
                 .last()
                 .is_some_and(|policy| Arc::ptr_eq(policy, &security))
         );
-        let binding = Arc::new(crate::tools::NativeMemoryBinding::new(memory, security));
+        let mut binding = crate::tools::NativeMemoryBinding::new(memory, security);
+        // Bind before proving the new native Arc so memory stays projectable
+        // at the next hop and retains its original quota chain.
+        binding.dispatch = dispatch;
+        let binding = Arc::new(binding);
         let mut replacements = HashMap::new();
         for &kind in kinds {
             // The caller supplies first-occurrence admitted kinds. Guard against
@@ -1731,9 +1808,11 @@ impl DelegateTool {
         &self,
         tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
         target: &Arc<SecurityPolicy>,
+        dispatch: Option<Arc<NativeToolPolicy>>,
     ) -> OwnedParentTools {
         OwnedParentTools {
             tools,
+            dispatch,
             origins: self.parent_tools.origins.clone(),
             mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
             memory_policies: Some(self.memory_policies_for_target(target)),
@@ -1972,7 +2051,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -1987,6 +2066,11 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // Delegates use a fixed route. Remove the switch from the indirect
+        // tool list before pipelines and elevated skill tools capture it.
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -2014,6 +2098,10 @@ impl DelegateTool {
                 runtime,
                 caller_allowed: None,
                 connect_mcp: true,
+                // A delegated child runs unattended: it must never start an
+                // interactive sign-in on the host, even when the parent's
+                // session is interactive.
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory: false,
                 acp_delivery: false,
@@ -2040,10 +2128,9 @@ impl DelegateTool {
             activated_handle,
             ..
         } = assembled;
-        // Strip the delegate tool from the ALREADY-sealed registry via the
-        // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
-        // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        // Narrow the sealed registry so tools added by a ToolSource obey the
+        // same fixed-route restriction as native tools.
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -3228,6 +3315,14 @@ impl Tool for DelegateTool {
             DelegateAction::Delegate => {}
         }
 
+        // The registry also retains a typed Arc for owner and principal
+        // binding. Guard this entry point directly so both views refuse
+        // stale dispatch. Existing cancel and result controls stay usable.
+        self.native_authority()?;
+        if let Some(source) = &self.parent_tools.dispatch {
+            source.require_installed()?;
+        }
+
         // --- Parallel mode ---
         if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
             return self.execute_parallel(parallel_agents, &args).await;
@@ -3419,6 +3514,9 @@ impl DelegateTool {
         admission: DelegateAdmission,
         execution_admission: Option<AgentExecutionAdmission>,
     ) -> anyhow::Result<ToolResult> {
+        // Re-enter on the actual worker. A queued parallel or detached
+        // operation cannot act on a borrowed parent authority after drift.
+        self.require_current_native_target(agent_name, execution_admission.as_ref())?;
         let context = args
             .get("context")
             .and_then(|v| v.as_str())
@@ -3973,6 +4071,9 @@ impl DelegateTool {
             },
         };
 
+        // Do not create a task or artifact for an already stale binding. The
+        // worker repeats admission after it is scheduled to cover later edits.
+        self.require_current_native_target(agent_name, execution_admission.as_ref())?;
         let task_control_plane = match self.background_control_plane().await {
             Ok(handle) => handle,
             Err(error) => {
@@ -4152,6 +4253,10 @@ impl DelegateTool {
         let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
+        // Spawned tasks drop task-locals. Capture the parent envelope so the
+        // detached child cannot become trusted solely because it was
+        // dispatched internally.
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -4186,7 +4291,9 @@ impl DelegateTool {
         let progress_flusher = zeroclaw_spawn::spawn!(progress_flusher);
 
         let worker = zeroclaw_spawn::spawn!(
-            TOOL_LOOP_THREAD_ID.scope(
+            zeroclaw_api::TOOL_LOOP_INGRESS.scope(
+                parent_ingress,
+                TOOL_LOOP_THREAD_ID.scope(
                 parent_thread_id,
                 scope_delegate_session_context(
                     parent_session_key,
@@ -4335,6 +4442,7 @@ impl DelegateTool {
                         ),
                     )),
                 ),
+            )
             )
             .instrument(::zeroclaw_log::attribution_span!(
                 &crate::agent::AgentAttribution(__zc_delegate_alias.as_str())
@@ -4508,6 +4616,10 @@ impl DelegateTool {
         let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
+        // Spawned fan-out workers drop task-locals. Capture the parent
+        // envelope so a parallel child cannot become trusted solely because
+        // it was dispatched internally.
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
 
         let parent_ssh_task = zeroclaw_tools::task_ssh::current();
 
@@ -4574,6 +4686,7 @@ impl DelegateTool {
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
             let channel_restriction = parent_channel_restriction.clone();
+            let ingress_scope = parent_ingress.clone();
             let memory = self.memory.clone();
             let principal_scope = Arc::clone(&self.principal_scope);
             let unrestricted_tools = self.unrestricted_tools.for_child();
@@ -4600,7 +4713,7 @@ impl DelegateTool {
                 .map(|ctx| (agent_name.clone(), ctx));
 
             handles.push(zeroclaw_spawn::spawn!(
-                async move {
+                zeroclaw_api::TOOL_LOOP_INGRESS.scope(ingress_scope, async move {
                     let inner = DelegateTool {
                         agents,
                         security,
@@ -4682,7 +4795,7 @@ impl DelegateTool {
                     )
                     .await;
                     (agent_name_for_return, result)
-                }
+                })
                 .instrument(::zeroclaw_log::attribution_span!(
                     &crate::agent::AgentAttribution(__zc_delegate_alias.as_str())
                 ))
@@ -5733,7 +5846,9 @@ impl DelegateTool {
                 };
                 let inherited = snapshot
                     .into_iter()
-                    .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                    })
                     .filter(|(tool, _)| {
                         !Self::config_withholds_delegate_tool(
                             target_config.or(self.root_config.as_deref()),
@@ -5772,11 +5887,27 @@ impl DelegateTool {
                 } else {
                     None
                 };
+                let child_dispatch = self
+                    .parent_tools
+                    .dispatch
+                    .as_ref()
+                    .map(|owner| {
+                        owner.bounded_child(
+                            self.root_config
+                                .as_ref()
+                                .ok_or(DispatchPolicyError::MissingScope)?,
+                            &self.caller_alias,
+                            agent_name,
+                            target_config,
+                        )
+                    })
+                    .transpose()?;
                 let target_memory_tools = target_memory.as_ref().map(|memory| {
                     self.memory_tools_for_target(
                         &memory_kinds,
                         Arc::clone(memory),
                         Arc::clone(&target_policy),
+                        child_dispatch.clone(),
                     )
                 });
                 let mut bounded_base_tools = Vec::with_capacity(inherited.len() + 1);
@@ -5789,6 +5920,8 @@ impl DelegateTool {
                             return Ok(Self::bounded_tools_refusal(agent_name));
                         };
                         Arc::clone(replacement)
+                    } else if let Some(dispatch) = &child_dispatch {
+                        crate::tools::ArcDelegatingTool::guarded(tool, dispatch)
                     } else {
                         tool
                     };
@@ -5857,8 +5990,11 @@ impl DelegateTool {
                         // route, so this tool enforces the target profile's
                         // own delegation-approval decision itself.
                         operator_approval_available: false,
-                        parent_tools: self
-                            .bounded_parent_tools(Arc::clone(&target_parent_tools), &target_policy),
+                        parent_tools: self.bounded_parent_tools(
+                            Arc::clone(&target_parent_tools),
+                            &target_policy,
+                            child_dispatch,
+                        ),
                         unrestricted_tools: self.unrestricted_tools.for_child(),
                         runtime: Some(Arc::clone(&bounded_runtime)),
                         multimodal_config: self.multimodal_config.clone(),
@@ -5933,6 +6069,8 @@ impl DelegateTool {
                             runtime: bounded_runtime,
                             caller_allowed: None,
                             connect_mcp: false,
+                            // Bounded children are unattended surfaces.
+                            interactive: false,
                             connect_peripherals: false,
                             exclude_memory: false,
                             acp_delivery: false,
@@ -6125,6 +6263,7 @@ impl DelegateTool {
                         tools_registry: &sub_tools,
                         observer: loop_observer,
                         silent: true,
+                        live_sop_interactive: false,
                         approval: approval_manager.as_ref(),
                         multimodal_config: target_config
                             .map_or(&self.multimodal_config, |config| &config.multimodal),
@@ -6196,10 +6335,10 @@ impl DelegateTool {
                 steering: None,
                 new_messages_out: None,
                 image_cache: None,
-                // Phase 1: stamp Internal/Trusted. Per-transport
-                // stamping lands in a later phase.
+                // Nested work keeps the parent turn's provenance. Internal
+                // dispatch alone must not upgrade trust.
                 memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
                 agent_alias: Some(agent_name),
                 parent_agent_alias: (target_mode == DelegateExecutionMode::Independent)
                     .then_some(self.caller_alias.as_str()),
@@ -6441,7 +6580,8 @@ mod tests {
         FakeMcpTool,
         CountingEchoTool,
         GateTool,
-        PanickingTool
+        PanickingTool,
+        IngressProbeTool
     );
 
     fn task_record(id: &str, status: TaskStatus) -> TaskRecord {
@@ -8222,6 +8362,56 @@ mod tests {
         }
     }
 
+    /// Records the ingress envelope scoped to the child turn. Spawned
+    /// workers drop the test policy probe, so this is the observation
+    /// point for background and parallel inheritance.
+    struct IngressProbeTool {
+        seen: Arc<std::sync::Mutex<Option<zeroclaw_api::ingress::IngressContext>>>,
+    }
+
+    #[async_trait]
+    impl Tool for IngressProbeTool {
+        fn name(&self) -> &str {
+            "ingress_probe"
+        }
+
+        fn description(&self) -> &str {
+            "Records the current turn ingress envelope."
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            *self.seen.lock().unwrap() = zeroclaw_api::current_turn_ingress();
+            Ok(ToolResult {
+                success: true,
+                output: "ingress-probe".into(),
+                error: None,
+            })
+        }
+    }
+
+    fn untrusted_channel_parent() -> zeroclaw_api::ingress::IngressContext {
+        use zeroclaw_api::ingress::{
+            IngressContext, SourceClass, Transport, TrustClass, TurnOrigin,
+        };
+        IngressContext {
+            message_id: Some("parent-msg".into()),
+            source_class: SourceClass::External,
+            sender: Some("channel-actor".into()),
+            transport: Transport::Channel {
+                kind: "telegram".into(),
+                alias: "ops".into(),
+            },
+            trust: TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: Some("thread-1".into()),
+        }
+    }
+
     struct PanickingTool {
         entered: Arc<tokio::sync::Notify>,
     }
@@ -9165,6 +9355,7 @@ mod tests {
                 &[kind],
                 Arc::clone(&middle_memory),
                 Arc::clone(&middle_policy),
+                None,
             );
             assert!(
                 first
@@ -9177,6 +9368,7 @@ mod tests {
             middle.parent_tools = caller.bounded_parent_tools(
                 Arc::new(RwLock::new(first.into_values().collect())),
                 &middle_policy,
+                None,
             );
             &middle
         } else {
@@ -9186,6 +9378,7 @@ mod tests {
             &[kind],
             Arc::clone(&target_memory),
             Arc::clone(&target_policy),
+            None,
         );
         let tool = &actual[&kind];
         assert!(owner.parent_tools.origins.prove(tool).is_some());
@@ -9313,7 +9506,7 @@ mod tests {
             let mut middle = DelegateTool::new(HashMap::new(), None, Arc::clone(&middle_policy))
                 .with_caller_alias("a");
             middle.parent_tools =
-                root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &middle_policy);
+                root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &middle_policy, None);
             let target_policy = if two_hops {
                 middle
                     .policy_for_target_from_config(&fixture.config, "b")
@@ -9342,6 +9535,7 @@ mod tests {
                 &[Store, Forget, Purge],
                 Arc::clone(&memory),
                 Arc::clone(&target_policy),
+                None,
             );
             let before = used(&root_policy);
             assert_eq!(before, 0);
@@ -9417,7 +9611,8 @@ mod tests {
             .policy_for_target_from_config(&fixture.config, "a")
             .unwrap();
         let mut child = DelegateTool::new(HashMap::new(), None, Arc::clone(&policy));
-        child.parent_tools = root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &policy);
+        child.parent_tools =
+            root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &policy, None);
         for (index, owner) in [root, &child].into_iter().enumerate() {
             let copied = owner.same_hop_parent_tools();
             assert!(Arc::ptr_eq(&copied.tools, &owner.parent_tools.tools));
@@ -9519,6 +9714,7 @@ mod tests {
                 &selected,
                 Arc::clone(&memory),
                 Arc::clone(&security),
+                None,
             );
             let mut unique = Vec::new();
             for kind in selected {
@@ -9853,6 +10049,7 @@ mod tests {
         built.delegate_handle = Some(parent);
         built.unfiltered_tool_arcs = actual;
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &fixture.config,
             agent_alias: "caller",
             security: &fixture.delegate.security,
@@ -11899,11 +12096,19 @@ mod tests {
     #[tokio::test]
     async fn execute_agentic_runs_tool_call_loop_with_filtered_tools() {
         let config = agentic_agent_config();
+        let model_switch = super::super::ModelSwitchTool::NAME;
         let tool = DelegateTool::new(HashMap::new(), None, test_security())
             .with_runtime_profiles(agentic_runtime_profiles(10))
-            .with_risk_profiles(agentic_risk_profiles(vec!["echo_tool".to_string()]))
+            .with_risk_profiles(agentic_risk_profiles(vec![
+                "echo_tool".to_string(),
+                model_switch.to_string(),
+            ]))
             .with_parent_tools(Arc::new(RwLock::new(vec![
                 Arc::new(EchoTool),
+                Arc::new(super::super::ModelSwitchTool::new(
+                    test_security(),
+                    Arc::new(Config::default()),
+                )),
                 Arc::new(DelegateTool::new(HashMap::new(), None, test_security())),
             ])));
 
@@ -14255,8 +14460,11 @@ mod tests {
             .with_root_config(Arc::clone(&config));
         let nested = {
             let mut nested = nested;
-            nested.parent_tools =
-                root.bounded_parent_tools(Arc::clone(&empty_middle_registry), &nested.security);
+            nested.parent_tools = root.bounded_parent_tools(
+                Arc::clone(&empty_middle_registry),
+                &nested.security,
+                None,
+            );
             nested
         };
 
@@ -15070,6 +15278,251 @@ mod tests {
         assert!(progress["last_activity_at"].is_string(), "{view}");
         assert!(progress["timeout_budget_secs"].as_u64().is_some(), "{view}");
         assert_eq!(progress["tools_completed"], 0, "{view}");
+    }
+
+    async fn delegate_provenance_fixture(
+        responses: &[serde_json::Value],
+        parent_tools: Vec<Arc<dyn Tool>>,
+        agentic_target: bool,
+    ) -> (TempDir, DelegateTool) {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+
+        let (server, _captured) = start_scripted_chat_server(responses).await;
+        let tmp = TempDir::new().unwrap();
+        let workspace_dir = tmp.path().join("workspace");
+        let model_provider_config = ModelProviderConfig {
+            uri: Some(server.uri.clone()),
+            model: Some("provenance-test-model".to_string()),
+            api_key: Some("provenance-test-key".to_string()),
+            timeout_secs: Some(5),
+            native_tools: Some(true),
+            ..ModelProviderConfig::default()
+        };
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: model_provider_config.clone(),
+            },
+        );
+        let mut caller_allowed = vec![DelegateTool::NAME.to_string()];
+        for tool in &parent_tools {
+            caller_allowed.push(tool.name().to_string());
+        }
+        config.risk_profiles.insert(
+            "caller_profile".to_string(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                allowed_tools: caller_allowed,
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "target_profile".to_string(),
+            RiskProfileConfig {
+                auto_approve: parent_tools
+                    .iter()
+                    .map(|tool| tool.name().to_string())
+                    .collect(),
+                ..RiskProfileConfig::default()
+            },
+        );
+        if agentic_target {
+            config.runtime_profiles.insert(
+                "target_agentic".to_string(),
+                RuntimeProfileConfig {
+                    agentic: true,
+                    max_tool_iterations: 2,
+                    ..RuntimeProfileConfig::default()
+                },
+            );
+        }
+        config.agents.insert(
+            "caller".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "caller_profile".into(),
+                delegates: vec![DelegateTargetConfig {
+                    agent: "target".to_string(),
+                    mode: DelegateExecutionMode::Bounded,
+                }],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "target_profile".into(),
+                runtime_profile: if agentic_target {
+                    "target_agentic".into()
+                } else {
+                    Default::default()
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+        let mut providers_models: HashMap<String, HashMap<String, ModelProviderConfig>> =
+            HashMap::new();
+        providers_models
+            .entry("custom".to_string())
+            .or_default()
+            .insert("local".to_string(), model_provider_config);
+        let caller_security =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let boxed_tools: Vec<Arc<dyn Tool>> = parent_tools;
+        let tool = DelegateTool::new(config.agents.clone(), None, caller_security)
+            .with_root_config(Arc::clone(&config))
+            .with_caller_alias("caller")
+            .with_workspace_dir(workspace_dir)
+            .with_providers_models(providers_models)
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_parent_tools(Arc::new(RwLock::new(boxed_tools)));
+        (tmp, tool)
+    }
+
+    /// A foreground delegate stays on the parent task, so admission can be
+    /// observed with the production policy probe.
+    #[tokio::test]
+    async fn foreground_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use crate::security::ingress::with_test_policy_probe;
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[serde_json::json!({"choices": [{"message": {"content": "delegated"}}]})],
+            Vec::new(),
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                with_test_policy_probe(
+                    Arc::clone(&seen),
+                    None,
+                    tool.execute(json!({
+                        "agent": "target",
+                        "prompt": "keep provenance"
+                    })),
+                ),
+            )
+            .await
+            .expect("foreground delegate returns");
+        assert!(result.success, "foreground delegate failed: {result:?}");
+
+        let child = seen
+            .lock()
+            .iter()
+            .find_map(|observation| observation.ingress.clone())
+            .expect("delegated child admission");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
+    }
+
+    /// Background spawn drops task-locals. The worker must restore the parent
+    /// envelope so the child cannot become trusted by internal dispatch.
+    #[tokio::test]
+    async fn background_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let probe = Arc::new(IngressProbeTool {
+            seen: Arc::clone(&seen),
+        });
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[
+                chat_completion_tool_call("ingress_probe", "call_probe_bg", serde_json::json!({})),
+                serde_json::json!({"choices": [{"message": {"content": "background done"}}]}),
+            ],
+            vec![probe],
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let started = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                tool.execute(json!({
+                    "agent": "target",
+                    "prompt": "keep provenance",
+                    "background": true
+                })),
+            )
+            .await
+            .expect("background delegate starts");
+        assert!(started.success, "background delegate failed: {started:?}");
+        let task_id = started
+            .output
+            .lines()
+            .find(|line| line.starts_with("task_id:"))
+            .expect("background task id")
+            .trim_start_matches("task_id: ")
+            .trim()
+            .to_string();
+        let done = wait_for_terminal_background_result(&tool, &task_id).await;
+        assert_eq!(done.status, BackgroundTaskStatus::Completed, "{done:?}");
+
+        let child = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child recorded ingress");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
+    }
+
+    /// Parallel fan-out also leaves the caller task. Each worker must restore
+    /// the parent envelope.
+    #[tokio::test]
+    async fn parallel_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let probe = Arc::new(IngressProbeTool {
+            seen: Arc::clone(&seen),
+        });
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[
+                chat_completion_tool_call("ingress_probe", "call_probe_par", serde_json::json!({})),
+                serde_json::json!({"choices": [{"message": {"content": "parallel done"}}]}),
+            ],
+            vec![probe],
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                tool.execute(json!({
+                    "parallel": ["target"],
+                    "prompt": "keep provenance"
+                })),
+            )
+            .await
+            .expect("parallel delegate returns");
+        assert!(result.success, "parallel delegate failed: {result:?}");
+
+        let child = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child recorded ingress");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
     }
 
     /// Blocks inside `execute` until released, so a test can read a
@@ -15989,6 +16442,7 @@ mod tests {
                     excluded_tools: &[],
                     approval: None,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -19043,6 +19497,84 @@ mod tests {
         );
     }
 
+    /// Regression: a bounded same-profile delegate's resolved policy has its
+    /// `workspace_dir` overwritten to the caller's workspace, but its
+    /// `deny_write` guardrails (`.env`, `.git/hooks/`, etc.) were resolved
+    /// against the target's own workspace during `SecurityPolicy::for_agent`.
+    /// Without rebasing those entries alongside the workspace, the guardrail
+    /// stays scoped to a workspace the bounded delegate never touches, and
+    /// the caller's actual workspace gets none of the write-deny protection.
+    #[tokio::test]
+    async fn bounded_same_profile_delegate_rebases_deny_write_guardrails_to_caller_workspace() {
+        let config = config_with_two_agents("caller", 5, "target", 5);
+
+        let caller_policy =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let caller_workspace = caller_policy.workspace_dir.clone();
+        let target_workspace = config.agent_workspace_dir("target");
+        assert_ne!(
+            caller_workspace, target_workspace,
+            "test precondition: caller and target must have distinct per-agent workspaces"
+        );
+
+        let mut delegate_agents = HashMap::new();
+        for (name, agent) in &config.agents {
+            delegate_agents.insert(name.clone(), agent.clone());
+        }
+        let tool = DelegateTool::new(delegate_agents, None, Arc::clone(&caller_policy))
+            .with_root_config(config.clone())
+            .with_caller_alias("caller");
+
+        let target_policy = tool
+            .policy_for_target("target")
+            .expect("bounded same-profile target resolves");
+        assert_eq!(target_policy.workspace_dir, caller_workspace);
+
+        let writer = zeroclaw_tools::file_write::FileWriteTool::new(Arc::clone(&target_policy));
+        let stale_target = target_workspace.join("delegate-write.txt");
+        let refused = writer
+            .execute(serde_json::json!({
+                "path": stale_target,
+                "content": "must not reach the old workspace",
+            }))
+            .await
+            .expect("the file tool reports policy refusal");
+        assert!(
+            !refused.success,
+            "the old workspace must lose implicit write access"
+        );
+        assert!(!stale_target.exists(), "refusal must leave no file behind");
+
+        let current_target = caller_workspace.join("delegate-write.txt");
+        let written = writer
+            .execute(serde_json::json!({
+                "path": current_target,
+                "content": "caller workspace remains writable",
+            }))
+            .await
+            .expect("the file tool executes in the inherited workspace");
+        assert!(written.success, "{:?}", written.error);
+        assert_eq!(
+            std::fs::read_to_string(current_target).unwrap(),
+            "caller workspace remains writable"
+        );
+
+        assert!(
+            !target_policy.is_resolved_path_allowed(&caller_workspace.join(".env")),
+            "mandatory deny-write guardrail must protect .env under the effective \
+             (caller) workspace the bounded delegate actually runs in"
+        );
+        assert!(
+            target_policy
+                .deny_write
+                .iter()
+                .all(|p| !p.starts_with(&target_workspace)),
+            "no resolved deny_write entry should still point at the stale target \
+             workspace after rebasing, got: {:?}",
+            target_policy.deny_write
+        );
+    }
+
     #[tokio::test]
     async fn independent_delegate_target_uses_target_risk_profile_restrictions() {
         // Independent mode should not be confused with unrestricted mode. It
@@ -19112,8 +19644,20 @@ mod tests {
 
         assert_eq!(target_policy.risk_profile_name, "target");
         assert_eq!(target_policy.allowed_commands, vec!["target-only"]);
+        // The "target" risk profile leaves workspace_only at its schema
+        // default (true), which forces write access to the workspace root
+        // regardless of allowed_roots (see
+        // `EffectiveSandboxInputs::from_profile`) — so the legacy
+        // allowed_roots entry lands in the READ-ONLY tier, not the
+        // read+write tier. Checking both is the actual property under test
+        // (the target's own allowed_roots reached the resolved policy at
+        // all), not which specific tier it landed in.
         assert!(
-            target_policy.allowed_roots.contains(&target_extra_root),
+            target_policy
+                .allowed_roots
+                .iter()
+                .chain(target_policy.allowed_roots_read_only.iter())
+                .any(|p| p == &target_extra_root),
             "target policy must retain target allowed_roots"
         );
         assert!(
@@ -20368,18 +20912,18 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
-        let result = outer_context
-            .run(tool.execute_agentic(
-                "middle",
-                &middle_config,
-                "custom.local",
-                "test-model",
-                &provider,
-                "descend",
-                None,
-            ))
-            .await
-            .unwrap();
+        // Production tool dispatch scopes a boxed future. Keep the large direct
+        // test future off the scope's inline state, too.
+        let execution = Box::pin(tool.execute_agentic(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "descend",
+            None,
+        ));
+        let result = outer_context.run(execution).await.unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
@@ -20388,6 +20932,316 @@ mod tests {
             "leaf history: {:?}",
             bodies[1]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_inherited_mcp_oauth_cannot_open_browser() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::ToolExecutionContext;
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+        use zeroclaw_tools::mcp_client::McpRegistry;
+        use zeroclaw_tools::mcp_oauth::{
+            BrowserLauncher, CanonicalResource, McpOAuthManager, McpTokenStore, TokenSet,
+        };
+        use zeroclaw_tools::mcp_tool::McpToolWrapper;
+
+        #[derive(Default)]
+        struct CallbackLauncher(AtomicUsize);
+        impl BrowserLauncher for CallbackLauncher {
+            fn launch(&self, url: &reqwest::Url) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let param = |name| {
+                    url.query_pairs()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.into_owned())
+                        .expect("authorization parameter")
+                };
+                let mut callback = reqwest::Url::parse(&param("redirect_uri"))?;
+                callback
+                    .query_pairs_mut()
+                    .append_pair("code", "test-code")
+                    .append_pair("state", &param("state"));
+                zeroclaw_spawn::spawn!(async move {
+                    reqwest::get(callback).await.expect("loopback callback");
+                });
+                Ok(())
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let mcp = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let resource = format!("{}/mcp", mcp.uri());
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-protected-resource/mcp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resource": resource,
+                "authorization_servers": [issuer.uri()],
+                "bearer_methods_supported": ["header"],
+            })))
+            .mount(&mcp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer.uri(),
+                "authorization_endpoint": format!("{}/authorize", issuer.uri()),
+                "token_endpoint": format!("{}/token", issuer.uri()),
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+            })))
+            .mount(&issuer)
+            .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_count = Arc::clone(&refreshes);
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |request: &wiremock::Request| {
+                let form = String::from_utf8_lossy(&request.body);
+                if form.contains("grant_type=authorization_code") {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "renewed", "token_type": "Bearer",
+                    }))
+                } else if refresh_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "refreshed", "token_type": "Bearer",
+                    }))
+                } else {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": "invalid_grant",
+                    }))
+                }
+            })
+            .mount(&issuer)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &wiremock::Request| {
+                let rpc: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let bearer = request.headers.get("authorization").unwrap().to_str().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => serde_json::json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => serde_json::json!({"tools": [{
+                        "name": "read", "description": "Read",
+                        "inputSchema": {"type": "object"},
+                    }]}),
+                    "tools/call" => {
+                        let call = server_calls.fetch_add(1, Ordering::SeqCst);
+                        match (call, bearer) {
+                            (0, "Bearer initial") | (2, "Bearer refreshed") | (4, "Bearer renewed") => {
+                                serde_json::json!({"content": [{"type": "text", "text": "mcp success"}]})
+                            }
+                            (1, "Bearer initial") | (3, "Bearer refreshed") => {
+                                return ResponseTemplate::new(401);
+                            }
+                            _ => panic!("unexpected call {call} and bearer"),
+                        }
+                    }
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&mcp)
+            .await;
+
+        let mcp_config = McpServerConfig {
+            name: "shared".into(),
+            transport: McpTransport::Http,
+            url: Some(resource.clone()),
+            oauth: true,
+            oauth_client_id: Some("test-client".into()),
+            ..Default::default()
+        };
+        let state_path = temp.path().join("oauth");
+        let canonical =
+            CanonicalResource::from_configured(&reqwest::Url::parse(&resource).unwrap()).unwrap();
+        McpTokenStore::new(&state_path, true)
+            .unwrap()
+            .save_authorization(
+                &canonical,
+                "test-client",
+                &reqwest::Url::parse(&issuer.uri()).unwrap(),
+                TokenSet {
+                    access_token: "initial".into(),
+                    refresh_token: Some("test-refresh".into()),
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        let launcher = Arc::new(CallbackLauncher::default());
+        let manager =
+            Arc::new(McpOAuthManager::with_launcher(&state_path, true, launcher.clone()).unwrap());
+        let registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                true,
+            ))
+            .await
+            .unwrap(),
+        );
+        let tool_name = "shared__read";
+        let wrapper = Arc::new(McpToolWrapper::new(
+            tool_name.into(),
+            registry.get_tool_def(tool_name).await.unwrap(),
+            Arc::clone(&registry),
+            test_security(),
+        ));
+
+        // An independently connected unattended registry is an upper bound
+        // even if a later caller is explicitly foreground.
+        let unattended_registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                false,
+            ))
+            .await
+            .unwrap(),
+        );
+        let unattended_wrapper = McpToolWrapper::new(
+            tool_name.into(),
+            unattended_registry.get_tool_def(tool_name).await.unwrap(),
+            unattended_registry,
+            test_security(),
+        );
+
+        // The nested bounded turn consumes the very same wrapper/registry
+        // connected with a foreground authorization ceiling. A normal call
+        // works, a 401 refreshes silently without replay, and after terminal
+        // grant rejection the next child call must fail before writing.
+        let responses = (0..5)
+            .map(|i| {
+                chat_completion_tool_call(
+                    tool_name,
+                    &format!("mcp_call_{i}"),
+                    serde_json::json!({"request": i}),
+                )
+            })
+            .chain(std::iter::once(serde_json::json!({
+                "choices": [{"message": {"content": "leaf finished"}}],
+            })))
+            .collect::<Vec<_>>();
+        let (server, captured) = start_scripted_chat_server(&responses).await;
+        let mut config = bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            2,
+            true,
+            false,
+        );
+        let mutable_config = Arc::get_mut(&mut config).unwrap();
+        mutable_config.mcp.servers.push(mcp_config);
+        mutable_config
+            .risk_profiles
+            .get_mut("leaf")
+            .unwrap()
+            .auto_approve
+            .push(tool_name.into());
+        let delegate = bounded_subdelegation_tool(&config);
+        delegate.bind_mcp_registry(registry);
+        delegate.parent_tools_handle().write().push(wrapper.clone());
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let foreground = ToolExecutionContext::default()
+            .with_agent_alias(Some("caller"))
+            .with_interactive_authorization(true);
+        let delegated = foreground
+            .run(Box::pin(delegate.execute_agentic(
+                "middle",
+                &middle_config,
+                "custom.local",
+                "test-model",
+                &provider,
+                "descend",
+                None,
+            )))
+            .await
+            .unwrap();
+        assert!(delegated.success, "got {:?}", delegated.error);
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 6, "leaf requests: {bodies:?}");
+        assert!(
+            bodies[1].contains("mcp success"),
+            "ordinary inherited call: {:?}",
+            bodies[1]
+        );
+        assert!(
+            bodies[3].contains("mcp success"),
+            "inherited call after silent refresh: {:?}",
+            bodies[3]
+        );
+        assert!(
+            bodies[5].contains("interactive session"),
+            "spent grant refusal: {:?}",
+            bodies[5]
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "stateful 401 must not replay"
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for bounded children"
+        );
+
+        let unscoped = wrapper.execute(serde_json::json!({})).await.unwrap();
+        assert!(!unscoped.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for unowned calls"
+        );
+
+        let denied_by_registry = foreground
+            .run(unattended_wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(!denied_by_registry.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "unattended registry ceiling"
+        );
+
+        // The same inherited object can still reauthorize for the explicitly
+        // interactive foreground caller, including the real callback exchange.
+        let parent_call = foreground
+            .run(wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(
+            parent_call.success,
+            "foreground call: {:?}",
+            parent_call.error
+        );
+        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -21316,22 +22170,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
-        // Parent registry intentionally contains only EchoTool. Independent
-        // agentic delegation must ignore that parent ceiling and build the
-        // child loop from the target agent's own allowed tool registry.
+    fn independent_agentic_registry_fixture(tmp: &TempDir) -> DelegateTool {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
 
-        let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        let pipeline = super::super::PipelineTool::NAME;
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        config.tools.optional.push(pipeline.into());
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec![model_switch.into()];
         config.risk_profiles.insert(
             "caller".to_string(),
             RiskProfileConfig {
@@ -21345,7 +22199,12 @@ mod tests {
         config.risk_profiles.insert(
             "target".to_string(),
             RiskProfileConfig {
-                allowed_tools: vec!["shell".to_string()],
+                allowed_tools: vec![
+                    "shell".into(),
+                    "echo_tool".into(),
+                    pipeline.into(),
+                    model_switch.into(),
+                ],
                 ..RiskProfileConfig::default()
             },
         );
@@ -21380,11 +22239,17 @@ mod tests {
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+        DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime))
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
+        let tmp = TempDir::new().unwrap();
+        let tool = independent_agentic_registry_fixture(&tmp);
         let target_policy = tool
             .policy_for_target("target")
             .expect("independent target policy resolves");
@@ -21405,9 +22270,65 @@ mod tests {
             "independent agentic delegates must still strip delegate recursion"
         );
         assert!(
+            !tool_names.contains(&super::super::ModelSwitchTool::NAME),
+            "independent agentic delegates cannot apply a runtime model switch"
+        );
+        assert!(
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        let pipeline = tools
+            .iter()
+            .find(|tool| tool.name() == super::super::PipelineTool::NAME)
+            .expect("the target permits the pipeline");
+        let result = pipeline
+            .execute(json!({"steps": [{"tool": model_switch, "args": {"action": "get"}}]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error,
+            Some(format!(
+                "Unknown tool '{model_switch}' is not on the allowed list"
+            )),
+            "the pipeline must reject the switch before invoking it"
+        );
+    }
+
+    struct SuppliedModelSwitchTools;
+
+    impl crate::composition::ToolSource for SuppliedModelSwitchTools {
+        fn tools(
+            &self,
+            request: &crate::composition::ToolRequest<'_>,
+        ) -> anyhow::Result<Vec<Box<dyn Tool>>> {
+            Ok(vec![
+                Box::new(super::super::ModelSwitchTool::new(
+                    Arc::clone(request.security),
+                    Arc::clone(request.config),
+                )),
+                Box::new(EchoTool),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_reject_source_supplied_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let mut capabilities = crate::composition::RuntimeCapabilities::config_backed_unobserved();
+        capabilities.tools = Arc::new(SuppliedModelSwitchTools);
+        let tool = independent_agentic_registry_fixture(&tmp).with_capabilities(capabilities, None);
+        let target_policy = tool.policy_for_target("target").unwrap();
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .unwrap()
+            .tools;
+        let tool_names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, ["echo_tool"]);
     }
 
     /// A parent build-list entry. With `nested` it stands in for a tool that
@@ -22928,6 +23849,94 @@ command = "rm independent-delegate-marker"
         }
     }
 
+    #[test]
+    fn dispatch_binding_rejects_omitted_and_conflicting_delegate_owners() {
+        use zeroclaw_config::policy::dispatch::DispatchPolicyError;
+        let (config, _tmp) = fallback_delegate_config(String::new(), String::new(), false);
+        let owner = crate::LiveConfigAuthority::new((*config).clone());
+        let other = crate::LiveConfigAuthority::new((*config).clone());
+        let bare = fallback_delegate_tool(config, None);
+        bare.require_current_native_target("target", None).unwrap();
+        let by_cap = bare.with_execution_capability(Some(owner.execution_capability()));
+        assert_eq!(
+            by_cap
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MissingScope)
+        );
+        let bound = by_cap
+            .with_native_dispatch_for_test()
+            .with_live_config(Some(owner.execution_capability().config_handle()));
+        bound.require_current_native_target("target", None).unwrap();
+        let mixed = bound.with_live_config(Some(other.execution_capability().config_handle()));
+        assert_eq!(
+            mixed
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MismatchedScope)
+        );
+        let by_live = mixed
+            .with_native_dispatch(None)
+            .with_execution_capability(None);
+        assert_eq!(
+            by_live
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MissingScope)
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_projected_memory_without_losing_its_origin() {
+        use crate::tools::NativeMemoryKind::Recall;
+        let (config, _tmp) = fallback_delegate_config(String::new(), String::new(), false);
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        let parent = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
+        let source = parent.parent_tools.dispatch.as_ref().unwrap();
+        assert!(
+            source
+                .bounded_child(&config, "other", "target", None)
+                .is_err()
+        );
+        assert!(
+            source
+                .bounded_child(&config, "caller", "target", None)
+                .unwrap()
+                .bounded_child(&Arc::new((*config).clone()), "target", "caller", None)
+                .is_err()
+        );
+        let child = source
+            .bounded_child(&config, "caller", "target", None)
+            .unwrap();
+        let (projected, _) = parent.memory_tools_for_target(
+            &[Recall],
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            parent.policy_for_target("target").unwrap(),
+            Some(child),
+        );
+        let recall = &projected[&Recall];
+        assert!(parent.parent_tools.origins.prove(recall).is_some());
+        let args = json!({"query":"inert"});
+        assert!(recall.execute(args.clone()).await.is_ok());
+        let mut changed = live.snapshot();
+        changed.agents.get_mut("target").unwrap().enabled = false;
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        assert_eq!(
+            recall
+                .execute_with_context(args, &Default::default())
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+    }
+
     fn assert_generic_fallback_warning(output: &str, primary_uri: &str) {
         let warning = crate::i18n::get_required_cli_string("delegate-provider-fallback-warning");
         assert_eq!(
@@ -23866,6 +24875,7 @@ command = "rm independent-delegate-marker"
                 );
                 let scoped = crate::tools::scoped::ScopedToolRegistry::assemble(
                     crate::tools::scoped::ScopedAssembly {
+                        interactive: false,
                         config: &config,
                         agent_alias: "caller",
                         security: &caller,
@@ -24108,7 +25118,8 @@ command = "rm independent-delegate-marker"
             .unwrap();
             let tool = fallback_delegate_tool(config, Some(workspace.path().to_path_buf()))
                 .with_execution_capability(Some(authority.execution_capability()))
-                .with_task_control_plane(task_control_plane(store.clone()));
+                .with_task_control_plane(task_control_plane(store.clone()))
+                .with_native_dispatch_for_test();
             let started = tool
                 .execute(json!({
                     "agent": "target", "prompt": "respond", "background": true,
@@ -24857,6 +25868,7 @@ command = "rm independent-delegate-marker"
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
             output_tokens: Some(200),
+            ..Default::default()
         };
 
         let parent_ctx =
@@ -25770,7 +26782,8 @@ command = "rm independent-delegate-marker"
             .with_runtime(Arc::new(DelegateTestRuntime))
             .with_risk_profiles(root_config.risk_profiles.clone())
             .with_runtime_profiles(root_config.runtime_profiles.clone())
-            .with_caller_alias("caller");
+            .with_caller_alias("caller")
+            .with_native_dispatch_for_test();
 
         (
             DelegateCostFixture {
@@ -25865,6 +26878,508 @@ command = "rm independent-delegate-marker"
             );
             sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_parallel_and_detached_workers() {
+        let (server, wire) = start_scripted_chat_server(&[heavy_usage_completion("unused")]).await;
+        let (fixture, live, store) = nested_delegate_cost_fixture_with_live_config(
+            server.uri.clone(),
+            server.uri.clone(),
+            0,
+        )
+        .await;
+        let original = live.snapshot();
+        let mut changed = original.clone();
+        changed
+            .agents
+            .get_mut("target")
+            .unwrap()
+            .skill_bundles
+            .push("new".into());
+        live.publish(live.next_revision().unwrap(), changed.clone())
+            .unwrap();
+        let expected = DispatchPolicyError::BindingChanged.to_string();
+        let parallel = fixture
+            .tool
+            .execute(json!({"parallel":["target"], "prompt":"check"}))
+            .await
+            .unwrap();
+        assert!(
+            !parallel.success && parallel.output.contains(&expected),
+            "{parallel:?}"
+        );
+        let request = json!({"agent":"target", "prompt":"check", "background":true});
+        let refused = fixture.tool.execute(request.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert!(store.list_by_agent("target").await.unwrap().is_empty());
+        assert!(!fixture.tool.results_dir().exists());
+
+        // The first poll queues both children and waits on their handles.
+        // Publish a caller change before this thread yields to either child.
+        live.publish(live.next_revision().unwrap(), original.clone())
+            .unwrap();
+        let mut batch = fixture
+            .tool
+            .execute(json!({"parallel":["target","target2"],"prompt":"check"}));
+        tokio::select! {
+            biased;
+            result = &mut batch => panic!("expected queued children, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut narrowed_caller = original.clone();
+        narrowed_caller
+            .agents
+            .get_mut("caller")
+            .unwrap()
+            .skill_bundles
+            .push("changed".into());
+        live.publish(live.next_revision().unwrap(), narrowed_caller)
+            .unwrap();
+        let result = batch.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(result.output.matches(&expected).count(), 2, "{result:?}");
+
+        // The single-thread runtime cannot poll the spawned worker until we
+        // yield. Restore a valid scope for admission, then narrow it again
+        // before that first poll. Both boundaries must check the same target.
+        live.publish(live.next_revision().unwrap(), original)
+            .unwrap();
+        let started = fixture.tool.execute(request).await.unwrap();
+        assert!(started.success, "{started:?}");
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        let (task, error) = poll_detached_delegate_outcome(&store, "target").await;
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(error.as_deref(), Some(expected.as_str()));
+        assert!(wire.lock().unwrap().is_empty());
+    }
+
+    /// A target that only answers runs no tools of its own, so nothing after
+    /// the check at the start of its run would notice a change.
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_a_target_without_tools() {
+        let (server, wire) =
+            start_scripted_chat_server(&vec![heavy_usage_completion("answered"); 2]).await;
+        let (config, _tmp) =
+            fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        let tool = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
+        let request = json!({"agent":"target", "prompt":"check"});
+        let mut changed = (*config).clone();
+        for edited in [false, true] {
+            if edited {
+                // Neither edit grants or takes away anything.
+                let profile = changed.risk_profiles.get_mut("delegating").unwrap();
+                profile.approval_preview_chars = 100;
+                changed.tools.optional.push("calculator".into());
+                live.publish(live.next_revision().unwrap(), changed.clone())
+                    .unwrap();
+            }
+            let answered = tool.execute(request.clone()).await.unwrap();
+            assert!(
+                answered.success && answered.output.contains("answered"),
+                "{answered:?}"
+            );
+        }
+
+        changed
+            .agents
+            .get_mut("target")
+            .unwrap()
+            .skill_bundles
+            .push("new".into());
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        let refused = tool.execute(request).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert_eq!(wire.lock().unwrap().len(), 2, "the target was asked again");
+    }
+
+    /// An agent created while a session is open is missing from the config the
+    /// session was built from. Its admission says what it may do, and the
+    /// caller keeps the ceiling it was built with.
+    #[tokio::test]
+    async fn dispatch_binding_admits_an_agent_created_after_the_session() {
+        let (server, wire) =
+            start_scripted_chat_server(&vec![heavy_usage_completion("answered"); 5]).await;
+        let (config, tmp) = fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let owner = crate::LiveConfigAuthority::new((*config).clone());
+        let store: Arc<dyn TaskRegistry> = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
+        let tool = fallback_delegate_tool(config.clone(), Some(tmp.path().join("workspace")))
+            .with_task_control_plane(task_control_plane(Arc::clone(&store)))
+            .with_execution_capability(Some(owner.execution_capability()))
+            .with_native_dispatch_for_test();
+        let mut grown = (*config).clone();
+        let peer = grown.agents["target"].clone();
+        grown.agents.insert("later".into(), peer.clone());
+        owner.publish_for_test(grown.clone());
+
+        let direct = json!({"agent":"later", "prompt":"check"});
+        let batch = json!({"parallel":["later", "target"], "prompt":"check"});
+        for request in [&direct, &batch] {
+            let answered = tool.execute(request.clone()).await.unwrap();
+            assert!(answered.success, "{answered:?}");
+        }
+        let detached = json!({"agent":"later", "prompt":"check", "background":true});
+        let started = tool.execute(detached).await.unwrap();
+        assert!(started.success, "{started:?}");
+        let (task, error) = poll_detached_delegate_outcome(&store, "later").await;
+        assert_eq!((task.status, error), (TaskStatus::Completed, None));
+        assert_eq!(wire.lock().unwrap().len(), 4);
+
+        // A queued worker is held to the snapshot its agent was admitted from.
+        let expected = DispatchPolicyError::BindingChanged.to_string();
+        let mut queued = tool.execute(batch);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("expected queued children, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut changed = grown.clone();
+        let later = changed.agents.get_mut("later").unwrap();
+        later.skill_bundles.push("changed".into());
+        owner.publish_for_test(changed);
+        let result = queued.await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.output.matches(&expected).count(), 1, "{result:?}");
+        assert_eq!(wire.lock().unwrap().len(), 5, "only the other agent ran");
+
+        // Listing the new agent, or widening the profile it shares, is a new
+        // grant for the caller and still needs a reload.
+        for grant in ["roster", "profile"] {
+            let mut wider = grown.clone();
+            match grant {
+                "roster" => wider
+                    .agents
+                    .get_mut("caller")
+                    .unwrap()
+                    .delegates
+                    .push(DelegateTargetConfig::bounded("later")),
+                _ => wider
+                    .risk_profiles
+                    .get_mut("delegating")
+                    .unwrap()
+                    .allowed_commands
+                    .push("newtool".into()),
+            }
+            owner.publish_for_test(wider);
+            let refused = tool.execute(direct.clone()).await.unwrap_err();
+            assert_eq!(
+                refused.downcast_ref(),
+                Some(&DispatchPolicyError::BindingChanged),
+                "{grant}"
+            );
+        }
+        assert_eq!(wire.lock().unwrap().len(), 5);
+    }
+
+    /// The same while such an agent works: every tool it borrows, and every
+    /// agent it calls, checks the snapshot it was admitted from.
+    #[tokio::test]
+    async fn dispatch_binding_holds_a_later_agent_to_its_admission_during_nested_work() {
+        for changed in [None, Some("caller"), Some("later"), Some("leaf")] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (server, wire) = start_scripted_chat_server_released_by(
+                &[
+                    heavy_tool_call_completion(
+                        DelegateTool::NAME,
+                        "next",
+                        json!({"agent":"leaf", "prompt":"check"}),
+                    ),
+                    heavy_tool_call_completion("echo_tool", "probe", json!({"value":"ran"})),
+                    heavy_usage_completion("leaf done"),
+                    heavy_usage_completion("done"),
+                ],
+                Some(release.clone()),
+            )
+            .await;
+            let (config, _tmp) = fallback_delegate_config_with_native_tools(
+                server.uri.clone(),
+                server.uri.clone(),
+                true,
+                Some(true),
+                Some(true),
+            );
+            let mut opened = (*config).clone();
+            let profile = opened.risk_profiles.get_mut("delegating").unwrap();
+            profile.auto_approve = vec![DelegateTool::NAME.into(), "echo_tool".into()];
+            let peer = opened.agents.remove("target").unwrap();
+            let opened = Arc::new(opened);
+            let owner = crate::LiveConfigAuthority::new((*opened).clone());
+            let tool = fallback_delegate_tool(opened.clone(), None)
+                .with_runtime(Arc::new(DelegateTestRuntime))
+                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+                .with_execution_capability(Some(owner.execution_capability()))
+                .with_native_dispatch_for_test();
+            let mut grown = (*opened).clone();
+            for alias in ["later", "leaf"] {
+                grown.agents.insert(alias.into(), peer.clone());
+            }
+            owner.publish_for_test(grown.clone());
+
+            let run = zeroclaw_spawn::spawn!(async move {
+                tool.execute(json!({"agent":"later", "prompt":"check"}))
+                    .await
+            });
+            for count in 1..=4 {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while wire.lock().unwrap().len() < count && !run.is_finished() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Both registries exist, and the leaf is about to be told to
+                // use the borrowed tool.
+                if let Some(alias) = changed.filter(|_| count == 2) {
+                    let mut next = grown.clone();
+                    let agent = next.agents.get_mut(alias).unwrap();
+                    agent.skill_bundles.push("changed".into());
+                    owner.publish_for_test(next);
+                }
+                release.notify_one();
+            }
+            let result = run.await.unwrap().unwrap();
+            assert!(result.success, "{changed:?}: {result:?}");
+            let expected = match changed {
+                None => "echo:ran".to_string(),
+                Some(_) => DispatchPolicyError::BindingChanged.to_string(),
+            };
+            let requests = wire.lock().unwrap();
+            assert_eq!(requests.len(), 4, "{changed:?}: {requests:?}");
+            assert!(requests[2].contains(&expected), "{changed:?}: {requests:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_borrowed_tools_during_nested_work() {
+        for alias in ["caller", "target", "target2"] {
+            let (hop, _) = start_scripted_chat_server(&[
+                heavy_tool_call_completion(
+                    DelegateTool::NAME,
+                    "next",
+                    json!({"agent":"target2", "prompt":"check"}),
+                ),
+                heavy_usage_completion("done"),
+            ])
+            .await;
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (leaf, wire) = start_scripted_chat_server_released_by(
+                &[
+                    heavy_tool_call_completion("live_config_flip_tool", "probe", json!({})),
+                    heavy_usage_completion("done"),
+                ],
+                Some(release.clone()),
+            )
+            .await;
+            let (fixture, live, _) =
+                nested_delegate_cost_fixture_with_live_config(hop.uri.clone(), leaf.uri.clone(), 0)
+                    .await;
+            let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = LiveConfigModeFlipTool {
+                live_config: live.clone(),
+                disable_enabled: false,
+                disable_track_per_agent: false,
+                flipped: flipped.clone(),
+            };
+            let tool = fixture
+                .tool
+                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(probe)])));
+            let run = zeroclaw_spawn::spawn!(async move {
+                tool.execute(json!({"agent":"target", "prompt":"check"}))
+                    .await
+            });
+            // The nested registry already exists. Change just one participant
+            // before the model asks to invoke the borrowed tool.
+            for count in 1..=2 {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while wire.lock().unwrap().len() < count {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if count == 1 {
+                    let mut changed = live.snapshot();
+                    changed
+                        .agents
+                        .get_mut(alias)
+                        .unwrap()
+                        .skill_bundles
+                        .push("changed".into());
+                    live.publish(live.next_revision().unwrap(), changed)
+                        .unwrap();
+                }
+                release.notify_one();
+            }
+            let result = run.await.unwrap().unwrap();
+            assert!(result.success, "{alias}: {result:?}");
+            assert!(
+                !flipped.load(std::sync::atomic::Ordering::SeqCst),
+                "{alias}"
+            );
+            assert!(
+                wire.lock().unwrap()[1].contains(&DispatchPolicyError::BindingChanged.to_string()),
+                "{alias}"
+            );
+        }
+    }
+
+    /// Whatever builds an agent's registry has to hand it the running config.
+    /// Without that its native tools carry no check and outlive a change.
+    #[tokio::test]
+    async fn dispatch_binding_reaches_every_registry_an_agent_runs_on() {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+        use zeroclaw_config::schema::OllamaModelProviderConfig;
+
+        let sum = json!({"function": "add", "values": [1, 2]});
+        let (server, wire) = start_scripted_chat_server(&[
+            heavy_tool_call_completion("calculator", "sum", sum.clone()),
+            heavy_usage_completion("done"),
+        ])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional.push("calculator".into());
+        config.providers.models.ollama.insert(
+            "default".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri.clone()),
+                    timeout_secs: Some(10),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "shared".into(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                auto_approve: vec!["calculator".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.runtime_profiles.insert(
+            "agentic".into(),
+            RuntimeProfileConfig {
+                agentic: true,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        let target = AliasedAgentConfig {
+            model_provider: "ollama.default".into(),
+            risk_profile: "shared".into(),
+            runtime_profile: "agentic".into(),
+            ..AliasedAgentConfig::default()
+        };
+        let caller = AliasedAgentConfig {
+            delegates: vec![DelegateTargetConfig {
+                agent: "target".into(),
+                mode: DelegateExecutionMode::Independent,
+            }],
+            ..target.clone()
+        };
+        config.agents.insert("target".into(), target);
+        config.agents.insert("caller".into(), caller);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+
+        let session = crate::agent::Agent::from_live_config_with_tui_env(
+            live.handle(),
+            "caller",
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let delegate = session.delegate_tool.as_ref().unwrap();
+        let delegated = delegate
+            .independent_agentic_tools_for_target(
+                "target",
+                delegate.policy_for_target("target").unwrap(),
+            )
+            .await
+            .unwrap();
+        let step = crate::agent::turn::assemble_owned_execution(
+            &config,
+            Some(live.handle()),
+            "target",
+            crate::ports::sop::SopEngineHandle::new(Arc::new(())),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let registries: [(&str, &[Box<dyn Tool>]); 3] = [
+            ("a session", session.tools_for_test()),
+            ("an independent delegate", &delegated.tools),
+            ("a step taken by another agent", &step.tools_registry),
+        ];
+        let refusal = DispatchPolicyError::BindingChanged;
+        for admitted in [true, false] {
+            if !admitted {
+                let mut changed = config.clone();
+                changed
+                    .risk_profiles
+                    .get_mut("shared")
+                    .unwrap()
+                    .excluded_tools
+                    .push("shell".into());
+                live.publish(live.next_revision().unwrap(), changed)
+                    .unwrap();
+            }
+            for (owner, tools) in registries {
+                let calculator = tools
+                    .iter()
+                    .find(|tool| tool.name() == "calculator")
+                    .unwrap_or_else(|| panic!("{owner} has no calculator"));
+                match calculator.execute(sum.clone()).await {
+                    Ok(result) => assert!(admitted && result.success, "{owner}: {result:?}"),
+                    Err(error) => {
+                        assert!(!admitted, "{owner}: {error}");
+                        assert_eq!(error.downcast_ref(), Some(&refusal), "{owner}");
+                    }
+                }
+            }
+        }
+
+        // One message is a whole turn. This one read its config before the
+        // change and asks for the tool after it.
+        let reply = crate::agent::process_message_with_live_config(
+            config,
+            live.handle(),
+            "caller",
+            "add 1 and 2",
+            None,
+            zeroclaw_api::ingress::TurnOrigin::Channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "done");
+        let requests = wire.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains(&refusal.to_string()), "{requests:?}");
     }
 
     #[tokio::test]
@@ -26240,6 +27755,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -26359,6 +27875,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use reqwest::header::HeaderValue;
 
 use zeroclaw_config::schema::{Config, TtsProviderConfig};
@@ -55,14 +57,23 @@ impl OpenAiTtsProvider {
                  `ZEROCLAW_providers__tts__openai__<alias>__api_key=...`).",
             )?;
 
+        let model = config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(ToOwned::to_owned)
+            .with_context(|| {
+                format!(
+                    "Missing OpenAI TTS model: set `providers.tts.openai.{alias}.model` to \
+                     the model name the configured endpoint expects."
+                )
+            })?;
+
         Ok(Self {
             alias: alias.to_string(),
             api_key,
-            model: config
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| "tts-1".to_string()),
+            model,
             speed: config.speed.unwrap_or(1.0),
             base_url: config
                 .uri
@@ -248,10 +259,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
                 .json()
                 .await
                 .unwrap_or_else(|_| serde_json::json!({"error": "unknown"}));
-            let msg = error_body["detail"]["message"]
-                .as_str()
-                .or_else(|| error_body["detail"].as_str())
-                .unwrap_or("unknown error");
+            let msg = elevenlabs_error_message(&error_body);
             bail!("ElevenLabs TTS API error ({}): {}", status, msg);
         }
 
@@ -272,6 +280,53 @@ impl TtsProvider for ElevenLabsTtsProvider {
             .iter()
             .map(|s| (*s).to_string())
             .collect()
+    }
+}
+
+/// Pull the operator-facing message out of an ElevenLabs error body.
+///
+/// Most errors put an object with a `message` field (or, on older
+/// endpoints, a plain string) under `detail`. Request validation failures
+/// (HTTP 422) use the FastAPI shape instead: `detail` is an array of
+/// `{loc, msg, type}` entries, one per rejected field.
+fn elevenlabs_error_message(body: &serde_json::Value) -> String {
+    let detail = &body["detail"];
+    if let Some(msg) = detail["message"].as_str().or_else(|| detail.as_str()) {
+        return msg.to_string();
+    }
+    let msgs: Vec<String> = detail
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let msg = item["msg"].as_str()?;
+                    let loc = item["loc"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .map(|part| match part {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .unwrap_or_default();
+                    Some(if loc.is_empty() {
+                        msg.to_string()
+                    } else {
+                        format!("{loc}: {msg}")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        "unknown error".to_string()
+    } else {
+        msgs.join("; ")
     }
 }
 
@@ -895,9 +950,10 @@ impl TtsProvider for EdgeTtsProvider {
     }
 }
 
-// ── Piper TTS (local, OpenAI-compatible) ─────────────────────────
+// ── Piper TTS (local native HTTP server) ─────────────────────────
 
-/// Piper TTS model_provider — local GPU-accelerated server with an OpenAI-compatible endpoint.
+/// Piper TTS model_provider — posts to Piper's own HTTP server
+/// (`POST /synthesize`), not an OpenAI-compatible `/v1/audio/speech` wrapper.
 pub struct PiperTtsProvider {
     alias: String,
     client: reqwest::Client,
@@ -906,23 +962,24 @@ pub struct PiperTtsProvider {
 
 impl PiperTtsProvider {
     /// Create a new Piper TTS model_provider from config. Falls back to
-    /// `http://127.0.0.1:5000/v1/audio/speech` when no `api_url` is supplied.
-    pub fn new(alias: &str, config: &TtsProviderConfig) -> Self {
+    /// `http://127.0.0.1:5000/synthesize` when no `uri` is supplied.
+    pub fn new(alias: &str, config: &TtsProviderConfig) -> Result<Self> {
         let api_url = config
             .uri
             .clone()
             .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:5000/v1/audio/speech".to_string());
-        Self {
+            .unwrap_or_else(|| "http://127.0.0.1:5000/synthesize".to_string());
+        let client = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            reqwest::Client::builder().timeout(TTS_HTTP_TIMEOUT),
+            "channel.tts.piper",
+        )
+        .build()
+        .context("Failed to build HTTP client for Piper TTS")?;
+        Ok(Self {
             alias: alias.to_string(),
-            client: zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-                reqwest::Client::builder().timeout(TTS_HTTP_TIMEOUT),
-                "channel.tts.piper",
-            )
-            .build()
-            .expect("Failed to build HTTP client for Piper TTS"),
+            client,
             api_url,
-        }
+        })
     }
 }
 
@@ -933,15 +990,13 @@ impl TtsProvider for PiperTtsProvider {
     }
 
     fn output_format(&self) -> &str {
-        // Piper's OpenAI-compatible server returns WAV when no response_format
-        // is requested (the body below omits it).
+        // Piper's HTTP server always returns WAV audio.
         "wav"
     }
 
     async fn synthesize(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
         let body = serde_json::json!({
-            "model": "tts-1",
-            "input": text,
+            "text": text,
             "voice": voice,
         });
 
@@ -978,10 +1033,7 @@ impl TtsProvider for PiperTtsProvider {
     }
 
     fn supported_formats(&self) -> Vec<String> {
-        ["mp3", "wav", "opus"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
+        vec!["wav".to_string()]
     }
 }
 
@@ -1062,6 +1114,7 @@ pub async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
 
 pub struct TtsManager {
     tts_providers: HashMap<String, Box<dyn TtsProvider>>,
+    provider_errors: HashMap<String, String>,
     voice_by_alias: HashMap<String, String>,
     /// Resolved alias for the agent that owns this manager. Empty when
     /// the agent has no TTS preference (opt-out).
@@ -1077,6 +1130,7 @@ impl TtsManager {
 
     pub fn from_config_for_agent(config: &Config, agent_alias: Option<&str>) -> Result<Self> {
         let mut tts_providers: HashMap<String, Box<dyn TtsProvider>> = HashMap::new();
+        let mut provider_errors: HashMap<String, String> = HashMap::new();
         let mut voice_by_alias: HashMap<String, String> = HashMap::new();
 
         // Typed dispatch over the TtsProviders container's named slots. The
@@ -1091,7 +1145,7 @@ impl TtsManager {
                 }
                 "google" => GoogleTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
                 "edge" => EdgeTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
-                "piper" => Ok(Box::new(PiperTtsProvider::new(alias, instance)) as _),
+                "piper" => PiperTtsProvider::new(alias, instance).map(|p| Box::new(p) as _),
                 _ => Err(anyhow::Error::msg(format!(
                     "unsupported typed TTS family: {family}"
                 ))),
@@ -1109,6 +1163,7 @@ impl TtsManager {
                     }
                 }
                 Err(e) => {
+                    provider_errors.insert(dotted.clone(), e.to_string());
                     let config_path = format!("[providers.tts.{dotted}]");
                     ::zeroclaw_log::record!(
                         WARN,
@@ -1141,6 +1196,7 @@ impl TtsManager {
 
         Ok(Self {
             tts_providers,
+            provider_errors,
             voice_by_alias,
             agent_tts_provider,
             default_voice: config.tts.default_voice.clone(),
@@ -1213,7 +1269,30 @@ impl TtsManager {
             );
         }
 
-        let tts = self.tts_providers.get(provider_alias).ok_or_else(|| {
+        // Spoken copy only. Callers that also deliver a chat message keep the
+        // original Markdown and emoji on that path.
+        let spoken = prepare_spoken_text(text);
+        if spoken.is_empty() {
+            bail!("TTS text must not be empty");
+        }
+
+        let Some(tts) = self.tts_providers.get(provider_alias) else {
+            if let Some(error) = self.provider_errors.get(provider_alias) {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "tts_provider": provider_alias,
+                            "error": error,
+                        })),
+                    "tts: provider failed to initialize"
+                );
+                return Err(anyhow::Error::msg(format!(
+                    "TTS model_provider '{}' failed to initialize: {}",
+                    provider_alias, error
+                )));
+            }
             let available = self.available_providers().join(", ");
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1225,15 +1304,15 @@ impl TtsManager {
                     })),
                 "tts: provider not configured"
             );
-            anyhow::Error::msg(format!(
+            return Err(anyhow::Error::msg(format!(
                 "TTS model_provider '{}' not configured (available: {})",
                 provider_alias, available
-            ))
-        })?;
+            )));
+        };
 
         use ::zeroclaw_log::Instrument;
         let span = ::zeroclaw_log::attribution_span!(tts.as_ref());
-        ::zeroclaw_log::scope!(voice: voice, => tts.synthesize(text, voice))
+        ::zeroclaw_log::scope!(voice: voice, => tts.synthesize(&spoken, voice))
             .instrument(span)
             .await
     }
@@ -1257,6 +1336,292 @@ impl TtsManager {
     pub fn max_text_length(&self) -> usize {
         self.max_text_length
     }
+}
+
+/// Conservative Markdown and emoji cleanup for the string sent to TTS.
+///
+/// Default-on for every backend. This is not a chat sanitizer: the returned
+/// string is only for synthesis.
+fn prepare_spoken_text(text: &str) -> String {
+    let without_fences = strip_fenced_code_markers(text);
+    let without_images = SPOKEN_IMAGE_RE
+        .replace_all(&without_fences, "$1")
+        .into_owned();
+    let without_links = SPOKEN_LINK_RE
+        .replace_all(&without_images, "$1")
+        .into_owned();
+    let without_code = SPOKEN_INLINE_CODE_RE
+        .replace_all(&without_links, "$1")
+        .into_owned();
+    let without_blocks = strip_block_markdown(&without_code);
+    let without_emphasis = strip_spoken_emphasis(&without_blocks);
+    let without_emoji = strip_spoken_emoji(&without_emphasis);
+    collapse_spoken_whitespace(&without_emoji)
+}
+
+fn strip_spoken_emoji(text: &str) -> String {
+    let protected = protect_text_form_mark_symbols(text);
+    let stripped = SPOKEN_EMOJI_RE.replace_all(&protected, "");
+    restore_text_form_mark_symbols(&stripped)
+}
+
+fn protect_text_form_mark_symbols(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(placeholder) = text_form_mark_placeholder(ch) {
+            if chars.peek() == Some(&'\u{FE0F}') {
+                out.push(ch);
+            } else {
+                out.push(placeholder);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn restore_text_form_mark_symbols(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\u{F000}' => '\u{00A9}',
+            '\u{F001}' => '\u{00AE}',
+            '\u{F002}' => '\u{2122}',
+            other => other,
+        })
+        .collect()
+}
+
+fn text_form_mark_placeholder(ch: char) -> Option<char> {
+    match ch {
+        '\u{00A9}' => Some('\u{F000}'),
+        '\u{00AE}' => Some('\u{F001}'),
+        '\u{2122}' => Some('\u{F002}'),
+        _ => None,
+    }
+}
+
+static SPOKEN_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"!\[([^\]]*)\]\([^)]+\)").expect("spoken image regex must compile")
+});
+static SPOKEN_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("spoken link regex must compile"));
+static SPOKEN_INLINE_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`([^`]+)`").expect("spoken inline-code regex must compile"));
+static SPOKEN_EMOJI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?:
+            \p{Regional_Indicator}{2}
+          | [0-9\#*]\u{FE0F}?\u{20E3}
+          | \p{Extended_Pictographic}
+            (?:\u{FE0F}|\u{FE0E})?
+            [\u{1F3FB}-\u{1F3FF}]?
+            (?:
+                \u{200D}
+                \p{Extended_Pictographic}
+                (?:\u{FE0F}|\u{FE0E})?
+                [\u{1F3FB}-\u{1F3FF}]?
+            )*
+          | [\u{FE0F}\u{FE0E}\u{200D}\u{20E3}]
+          | [\u{1F3FB}-\u{1F3FF}]
+        )
+        ",
+    )
+    .expect("spoken emoji regex must compile")
+});
+
+fn strip_fenced_code_markers(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if line.trim_start().starts_with("```") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_block_markdown(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if is_markdown_rule(trimmed) {
+            continue;
+        }
+        out.push_str(&strip_line_markdown_prefix(line));
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn is_markdown_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|ch| ch == '-')
+            || compact.chars().all(|ch| ch == '*')
+            || compact.chars().all(|ch| ch == '_'))
+}
+
+fn strip_line_markdown_prefix(line: &str) -> String {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+            continue;
+        }
+        break;
+    }
+
+    let trimmed = rest.trim_start();
+    if let Some(after) = strip_heading_prefix(trimmed) {
+        return after.to_string();
+    }
+    if let Some(after) = strip_list_prefix(trimmed) {
+        return after.to_string();
+    }
+    rest.to_string()
+}
+
+fn strip_heading_prefix(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after_hashes = line.get(hashes..)?;
+    after_hashes.strip_prefix(' ')
+}
+
+fn strip_list_prefix(line: &str) -> Option<&str> {
+    if let Some(after) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        return Some(after);
+    }
+
+    let digits = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after_digits = line.get(digits..)?;
+    after_digits.strip_prefix(". ")
+}
+
+fn strip_spoken_emphasis(text: &str) -> String {
+    let without_strong = strip_delimited_runs(text, '*', 2, false);
+    let without_strong = strip_delimited_runs(&without_strong, '_', 2, false);
+    let without_em = strip_delimited_runs(&without_strong, '*', 1, true);
+    strip_delimited_runs(&without_em, '_', 1, true)
+}
+
+fn strip_delimited_runs(
+    text: &str,
+    delimiter: char,
+    width: usize,
+    require_boundary: bool,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if is_delimiter_run(&chars, index, delimiter, width)
+            && (!require_boundary || has_open_boundary(&chars, index))
+            && let Some(close) = find_closing_run(&chars, index + width, delimiter, width)
+            && close > index + width
+            && emphasis_markers_touch_inner_text(&chars, index, close, width)
+            && (!require_boundary || has_close_boundary(&chars, close + width))
+        {
+            out.extend(chars[index + width..close].iter().copied());
+            index = close + width;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn is_delimiter_run(chars: &[char], index: usize, delimiter: char, width: usize) -> bool {
+    index + width <= chars.len()
+        && chars[index..index + width]
+            .iter()
+            .all(|ch| *ch == delimiter)
+}
+
+fn find_closing_run(chars: &[char], start: usize, delimiter: char, width: usize) -> Option<usize> {
+    let mut index = start;
+    while index + width <= chars.len() {
+        if is_delimiter_run(chars, index, delimiter, width) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn emphasis_markers_touch_inner_text(
+    chars: &[char],
+    open: usize,
+    close: usize,
+    width: usize,
+) -> bool {
+    let inner_start = open + width;
+    inner_start < close && !chars[inner_start].is_whitespace() && !chars[close - 1].is_whitespace()
+}
+
+fn has_open_boundary(chars: &[char], index: usize) -> bool {
+    index == 0 || !chars[index - 1].is_alphanumeric()
+}
+
+fn has_close_boundary(chars: &[char], index: usize) -> bool {
+    index >= chars.len() || !chars[index].is_alphanumeric()
+}
+
+fn collapse_spoken_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let collapsed = collapse_line_spaces(line);
+        if collapsed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&collapsed);
+    }
+    out
+}
+
+fn collapse_line_spaces(line: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -1320,6 +1685,157 @@ impl ::zeroclaw_api::attribution::Attributable for PiperTtsProvider {
 mod tests {
     use super::*;
 
+    struct CapturingTtsProvider {
+        alias: String,
+        last_text: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TtsProvider for CapturingTtsProvider {
+        fn name(&self) -> &str {
+            "capturing"
+        }
+
+        async fn synthesize(&self, text: &str, _voice: &str) -> Result<Vec<u8>> {
+            *self.last_text.lock().expect("capturing TTS mutex") = Some(text.to_string());
+            Ok(b"audio".to_vec())
+        }
+
+        fn output_format(&self) -> &str {
+            "mp3"
+        }
+
+        fn supported_voices(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn supported_formats(&self) -> Vec<String> {
+            vec!["mp3".to_string()]
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for CapturingTtsProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Tts(
+                    ::zeroclaw_api::attribution::TtsProviderKind::OpenAi,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            &self.alias
+        }
+    }
+
+    fn manager_with_capturing_provider()
+    -> (TtsManager, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        let last_text = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut tts_providers: HashMap<String, Box<dyn TtsProvider>> = HashMap::new();
+        tts_providers.insert(
+            "capturing.default".to_string(),
+            Box::new(CapturingTtsProvider {
+                alias: "default".to_string(),
+                last_text: last_text.clone(),
+            }),
+        );
+        let manager = TtsManager {
+            tts_providers,
+            provider_errors: HashMap::new(),
+            voice_by_alias: HashMap::new(),
+            agent_tts_provider: "capturing.default".to_string(),
+            default_voice: "alloy".to_string(),
+            max_text_length: DEFAULT_MAX_TEXT_LENGTH,
+        };
+        (manager, last_text)
+    }
+
+    #[test]
+    fn prepare_spoken_text_strips_markdown_and_emoji() {
+        assert_eq!(
+            prepare_spoken_text("**Done!** Everything looks good ✨"),
+            "Done! Everything looks good"
+        );
+        assert_eq!(prepare_spoken_text("*hello* and `code`"), "hello and code");
+        assert_eq!(
+            prepare_spoken_text("See [docs](https://example.invalid/path) please"),
+            "See docs please"
+        );
+        assert_eq!(prepare_spoken_text("# Title\n\nBody"), "Title\nBody");
+        assert_eq!(prepare_spoken_text("- one\n- two"), "one\ntwo");
+    }
+
+    #[test]
+    fn prepare_spoken_text_keeps_plain_speech_and_audio_tags() {
+        assert_eq!(
+            prepare_spoken_text("Everything looks good."),
+            "Everything looks good."
+        );
+        assert_eq!(
+            prepare_spoken_text("[whispers] keep this quiet"),
+            "[whispers] keep this quiet"
+        );
+        assert_eq!(
+            prepare_spoken_text("set max_text_length to 2 * 3"),
+            "set max_text_length to 2 * 3"
+        );
+        assert_eq!(
+            prepare_spoken_text("Compute 2 * 3 * 4."),
+            "Compute 2 * 3 * 4."
+        );
+        assert_eq!(
+            prepare_spoken_text("plain ASCII :) stays"),
+            "plain ASCII :) stays"
+        );
+        assert_eq!(
+            prepare_spoken_text("Use ™, not ®. Also ©."),
+            "Use ™, not ®. Also ©."
+        );
+    }
+
+    #[test]
+    fn prepare_spoken_text_strips_emoji_forms_of_mark_symbols() {
+        assert_eq!(prepare_spoken_text("ZeroClaw™️ ®️ ©️"), "ZeroClaw");
+        assert_eq!(prepare_spoken_text("*hello*"), "hello");
+    }
+
+    #[test]
+    fn prepare_spoken_text_does_not_mutate_the_source_string() {
+        let source = String::from("**Done!** Everything looks good ✨");
+        let spoken = prepare_spoken_text(&source);
+        assert_eq!(source, "**Done!** Everything looks good ✨");
+        assert_eq!(spoken, "Done! Everything looks good");
+    }
+
+    #[tokio::test]
+    async fn synthesize_dispatches_prepared_spoken_text_only() {
+        let (manager, last_text) = manager_with_capturing_provider();
+        let original = "**Done!** Everything looks good ✨";
+        manager
+            .synthesize_with_provider(original, "capturing.default", "alloy")
+            .await
+            .expect("capturing provider should accept prepared speech");
+        assert_eq!(
+            last_text.lock().expect("capturing TTS mutex").as_deref(),
+            Some("Done! Everything looks good")
+        );
+        assert_eq!(original, "**Done!** Everything looks good ✨");
+    }
+
+    #[tokio::test]
+    async fn synthesize_rejects_text_that_is_empty_after_spoken_cleanup() {
+        let (manager, last_text) = manager_with_capturing_provider();
+        let err = manager
+            .synthesize_with_provider("✨✨", "capturing.default", "alloy")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "expected empty-text error, got: {err}"
+        );
+        assert!(last_text.lock().expect("capturing TTS mutex").is_none());
+    }
+
     #[test]
     fn cloud_tts_constructors_share_trimmed_key_requirements() {
         for api_key in [None, Some(String::new()), Some(" \t\n ".to_string())] {
@@ -1351,6 +1867,7 @@ mod tests {
         }
         let config = TtsProviderConfig {
             api_key: Some(" synthetic-tts-key \t".into()),
+            model: Some("explicit-tts-model".into()),
             ..Default::default()
         };
         assert_eq!(
@@ -1624,6 +2141,43 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_error_message_reads_validation_error_array() {
+        // HTTP 422 body shape from the ElevenLabs API reference
+        // (`detail` is a list of ValidationError objects).
+        let body = serde_json::json!({
+            "detail": [
+                {
+                    "loc": ["body", "voice_settings", "stability"],
+                    "msg": "Input should be less than or equal to 1",
+                    "type": "less_than_equal"
+                },
+                {
+                    "loc": ["body", "model_id"],
+                    "msg": "Field required",
+                    "type": "missing"
+                }
+            ]
+        });
+        assert_eq!(
+            elevenlabs_error_message(&body),
+            "body.voice_settings.stability: Input should be less than or equal to 1; \
+             body.model_id: Field required"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_error_message_keeps_object_and_string_detail() {
+        let object = serde_json::json!({
+            "detail": { "status": "voice_not_found", "message": "Voice not found" }
+        });
+        assert_eq!(elevenlabs_error_message(&object), "Voice not found");
+        let string = serde_json::json!({ "detail": "Not authenticated" });
+        assert_eq!(elevenlabs_error_message(&string), "Not authenticated");
+        let empty = serde_json::json!({ "error": "unknown" });
+        assert_eq!(elevenlabs_error_message(&empty), "unknown error");
+    }
+
+    #[test]
     fn elevenlabs_synthesize_request_preserves_endpoint_body_and_sensitive_header() {
         let credential = "synthetic-elevenlabs-key";
         let provider = elevenlabs_tts_provider(credential);
@@ -1762,7 +2316,7 @@ mod tests {
             "default".to_string(),
             zeroclaw_config::schema::PiperTtsProviderConfig {
                 base: TtsProviderConfig {
-                    uri: Some("http://127.0.0.1:5000/v1/audio/speech".to_string()),
+                    uri: Some("http://127.0.0.1:5000/synthesize".to_string()),
                     ..TtsProviderConfig::default()
                 },
             },
@@ -1867,16 +2421,10 @@ mod tests {
 
     #[test]
     fn piper_provider_creation_uses_default_url_when_unset() {
-        let model_provider = PiperTtsProvider::new("test", &TtsProviderConfig::default());
+        let model_provider = PiperTtsProvider::new("test", &TtsProviderConfig::default()).unwrap();
         assert_eq!(model_provider.name(), "piper");
-        assert_eq!(
-            model_provider.api_url,
-            "http://127.0.0.1:5000/v1/audio/speech"
-        );
-        assert_eq!(
-            model_provider.supported_formats(),
-            vec!["mp3", "wav", "opus"]
-        );
+        assert_eq!(model_provider.api_url, "http://127.0.0.1:5000/synthesize");
+        assert_eq!(model_provider.supported_formats(), vec!["wav"]);
         assert!(model_provider.supported_voices().is_empty());
     }
 
@@ -1899,6 +2447,25 @@ mod tests {
             err.to_string().contains("must not be empty"),
             "expected empty-text error, got: {err}"
         );
+    }
+
+    #[test]
+    fn openai_requires_explicit_model_when_missing_or_blank() {
+        for model in [None, Some(String::new()), Some(" \t\n ".to_string())] {
+            let config = TtsProviderConfig {
+                api_key: Some("sk-test".to_string()),
+                model,
+                ..Default::default()
+            };
+            let error = OpenAiTtsProvider::new("work", &config)
+                .err()
+                .expect("OpenAI TTS must not silently choose a model");
+            let message = error.to_string();
+            assert!(
+                message.contains("providers.tts.openai.work.model"),
+                "error must name the config path: {message}"
+            );
+        }
     }
 
     #[test]
@@ -1926,6 +2493,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("explicit-tts-model".to_string()),
                     response_format: Some("wav".to_string()),
                     ..TtsProviderConfig::default()
                 },
@@ -1938,6 +2506,7 @@ mod tests {
     fn openai_provider_reports_configured_output_format() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("explicit-tts-model".to_string()),
             response_format: Some("wav".to_string()),
             ..TtsProviderConfig::default()
         };
@@ -1949,6 +2518,7 @@ mod tests {
     fn openai_provider_defaults_output_format_to_opus() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("explicit-tts-model".to_string()),
             ..TtsProviderConfig::default()
         };
         let provider = OpenAiTtsProvider::new("default", &cfg).unwrap();
@@ -1957,8 +2527,47 @@ mod tests {
 
     #[test]
     fn piper_provider_reports_wav_output_format() {
-        let provider = PiperTtsProvider::new("default", &TtsProviderConfig::default());
+        let provider = PiperTtsProvider::new("default", &TtsProviderConfig::default()).unwrap();
         assert_eq!(provider.output_format(), "wav");
+    }
+
+    #[tokio::test]
+    async fn synthesize_piper_posts_native_request_to_synthesize() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/synthesize"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NATIVE_WAV".to_vec()))
+            .mount(&server)
+            .await;
+
+        let cfg = TtsProviderConfig {
+            uri: Some(format!("{}/synthesize", server.uri())),
+            ..TtsProviderConfig::default()
+        };
+        let provider = PiperTtsProvider::new("default", &cfg).unwrap();
+
+        let audio = provider
+            .synthesize("hello world", "en_US-lessac-medium")
+            .await
+            .unwrap();
+        assert_eq!(audio, b"NATIVE_WAV");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["text"], "hello world");
+        assert_eq!(body["voice"], "en_US-lessac-medium");
+        assert!(
+            body.get("input").is_none(),
+            "must not send OpenAI speech-protocol fields to Piper: {body}"
+        );
+        assert!(
+            body.get("model").is_none(),
+            "must not send a hard-coded OpenAI model to Piper: {body}"
+        );
     }
 
     #[test]
@@ -1983,6 +2592,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn synthesize_surfaces_selected_provider_init_error() {
+        let mut cfg = Config::default();
+        cfg.agents.insert(
+            "default".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                tts_provider: "openai.work".into(),
+                ..Default::default()
+            },
+        );
+        cfg.providers.tts.openai.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("sk-test".to_string()),
+                    ..TtsProviderConfig::default()
+                },
+            },
+        );
+
+        let manager = TtsManager::from_config_for_agent(&cfg, Some("default")).unwrap();
+        assert!(manager.available_providers().is_empty());
+        let error = manager
+            .synthesize("hello")
+            .await
+            .expect_err("selected provider initialization error must be surfaced");
+        let message = error.to_string();
+        assert!(
+            message.contains("providers.tts.openai.work.model"),
+            "synthesis must keep the repair advice: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn synthesize_posts_to_configured_uri_with_response_format() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1996,6 +2638,7 @@ mod tests {
 
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             uri: Some(format!("{}/v1/audio/speech", server.uri())),
             response_format: Some("wav".to_string()),
             ..TtsProviderConfig::default()
@@ -2039,6 +2682,7 @@ mod tests {
         // uri points at the mock so we can inspect the body; response_format left unset.
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             uri: Some(format!("{}/v1/audio/speech", server.uri())),
             ..TtsProviderConfig::default()
         };
@@ -2057,6 +2701,7 @@ mod tests {
     fn openai_defaults_to_production_endpoint_when_uri_unset() {
         let cfg = TtsProviderConfig {
             api_key: Some("sk-test".to_string()),
+            model: Some("tts-1".to_string()),
             ..TtsProviderConfig::default()
         };
         let provider = OpenAiTtsProvider::new("test", &cfg).unwrap();

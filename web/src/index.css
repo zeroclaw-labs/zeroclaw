@@ -363,6 +363,11 @@ code, kbd, pre {
   backdrop-filter: blur(16px);
 }
 
+.no-backdrop {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* Electric button (primary action) */
 .btn-electric {
   background: var(--pc-accent);

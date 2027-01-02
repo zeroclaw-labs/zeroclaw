@@ -7,7 +7,7 @@ import { getStatus } from './api';
 
 export type Locale = 'ar' | 'bn' | 'cs' | 'da' | 'de' | 'el' | 'en' | 'es' | 'fi' | 'fr' | 'he' | 'hi' | 'hu' | 'id' | 'it' | 'ja' | 'ko' | 'nb' | 'nl' | 'pl' | 'pt' | 'ro' | 'ru' | 'sv' | 'th' | 'tl' | 'tr' | 'uk' | 'ur' | 'vi' | 'zh';
 
-const translations: Record<Locale, Record<string, string>> = {
+const translations = {
   zh: {
     "voice.remote_device_resources": "要选择并试听语音，请在所选浏览器中打开此设置。可用语音及本地听写支持由该浏览器提供。其他偏好可在此修改。",
     "voice.device_load_error": "无法加载此设备的偏好设置。配对可能已被撤销。",
@@ -201,6 +201,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.command': '命令',
     'cron.command_required': '命令',
     'cron.schedule_required': '计划',
+    'cron.field_minute': '分钟',
+    'cron.field_hour': '小时',
+    'cron.field_day': '日期',
+    'cron.field_month': '月份',
+    'cron.field_weekday': '星期',
+    'cron.field_placeholder': '* / */15 / 1-5',
+    'cron.field_hint': '单个字段',
+    'cron.field_invalid': '请输入有效的字段值。',
+    'cron.schedule_assembled': '组合表达式',
+    'cron.schedule_readback': '含义',
+    'cron.schedule_invalid': '表达式无效',
+    'cron.schedule_preserved_note': '此计划超出分步编辑器的支持范围。保存其他字段会保留原计划。',
+    'cron.schedule_type_cron': '现有 Cron 表达式',
+    'cron.schedule_type_at': '单次计划',
+    'cron.schedule_type_every': '重复间隔（毫秒）',
     'cron.timezone': '时区',
     'cron.runtime_local_timezone': '运行时本地',
     'cron.next_run': '下次执行',
@@ -394,6 +409,8 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'agent.avatar_upload': 'Or upload a square thumbnail to this workspace now (PNG, JPEG or WebP). Save to use it.',
+    'agent.avatar_failed': 'Could not upload the avatar. Choose a PNG, JPEG or WebP image up to 8 MiB.',
     'xmpp.allowed_users': 'Allowed users',
     'xmpp.create_policy': 'Create authorization policy for this channel',
     'xmpp.allowed_users_help': 'Authorization uses peer groups for this channel. Add bare account JIDs to external_peers; ignore rules override grants. An empty list denies everyone. Bind the channel to an enabled agent separately.',
@@ -613,6 +630,16 @@ const translations: Record<Locale, Record<string, string>> = {
     'config.breadcrumb': "Config",
     'config.create_new': "Create new →",
     'config.delete_alias_title': "Delete this alias",
+    'config.rename_alias_title': "Rename this alias",
+    'config.rename_warnings_prefix': "Renamed, but some owned state didn't follow:",
+    'config.delete_checking': "Checking references…",
+    'config.delete_blocked': "Can't delete — referenced by:",
+    'config.delete_scrubs': "Deleting removes references in:",
+    'config.delete_no_refs': "No references — safe to delete.",
+    'config.delete_owned_state': "Also exports and removes this agent's memory, cron jobs, and session history.",
+    'config.delete_deleting': "Deleting…",
+    'config.delete_confirm': "Delete",
+    'config.delete_live_acp': "live ACP session(s) — end them first.",
     'config.empty_body': "Pick a section or entry from the navigator to view and edit it here.",
     'config.empty_title': "Select a setting",
     'config.load_items_error': "Couldn't load configured items: ",
@@ -674,7 +701,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.no_configured_agents': "no configured agents",
     'cron.pause_resume_unsupported_error': "This daemon build can’t pause/resume jobs from the web yet — the cron API accepted the request but ignored the enabled change. Update the gateway (add `enabled` to CronPatchBody) and reload to enable it.",
     'cron.run_history': "Run history",
-    'cron.schedule_placeholder': "e.g. 0 0 * * * (cron expression)",
     'cron.select_channel': "select a channel...",
     'cron.show_recent_runs': "Show this job's recent runs",
     'cron.timezone_placeholder': "e.g. America/New_York",
@@ -940,7 +966,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'reload_banner.pending_only': "Config changed — reload daemon to apply",
     'reload_banner.quickstart_saved': "Changes saved. Continue setup.",
     'reload_banner.remote_note_prefix': "Reloading isn’t available from this remote session. Apply it with",
-    'reload_banner.remote_note_suffix': " on the host, or from a loopback (localhost) session.",
+    'reload_banner.remote_note_suffix': " on the host (or restart the daemon the way you run it there), or reload from a dashboard opened at localhost.",
     'reload_banner.secret_label': "(secret)",
     'reload_btn.back': "Daemon back ✓",
     'reload_btn.body_inflight': "In-flight HTTP requests will fail. The dashboard auto-reconnects when the daemon is back.",
@@ -1327,6 +1353,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'sops.step_agent_label': 'Agent override',
     'sops.step_agent_inherit': 'Inherit SOP agent',
     'sops.step_tools_label': 'Suggested tools',
+    'sops.trigger_edit_hint': 'Click to edit trigger',
     'sops.trigger_condition_hint':
       'Leave blank to fire on every event. Otherwise: `$.path.to.field >= 85` against a JSON payload, or `> 0` against a numeric payload. Operators: >= <= != == > <.',
     'sops.trigger_condition_placeholder': '$.value >= 85',
@@ -1559,6 +1586,58 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.model_switching': 'Switching...',
     'agent.model_loading': 'Loading...',
     'agent.select_model': 'Select model',
+    'agent.route_usage': 'Usage',
+    'agent.route_usage_title_codex': 'Chat usage and Codex subscription limits',
+    'agent.route_usage_title_metered': 'Usage and estimated spend',
+    'agent.route_usage_primary': 'Primary route: {route}',
+    'agent.route_usage_prompt_routed': 'Prompt-routed',
+    'agent.route_usage_served_by': 'Last reply was served by {route}',
+    'agent.route_usage_metered_heading': 'Estimated spend',
+    'agent.route_usage_fallback_cost': 'Last turn, fallback route only: {amount} (est.)',
+    'agent.route_usage_refresh_both': 'Refresh local totals and Codex subscription usage',
+    'agent.route_usage_loading': 'Loading…',
+    'agent.route_usage_failed': 'Could not load recorded usage. This does not mean zero usage.',
+    'agent.route_usage_daily': 'Today, all activity',
+    'agent.route_usage_monthly': 'This month, all activity',
+    'agent.route_usage_models_more': '+{count} more ({amount})',
+    'agent.route_usage_spent_of': '{spent} of {limit}',
+    'agent.route_usage_spent_no_limit': '{spent}, no limit',
+    'agent.route_usage_resets': 'Resets {time}',
+    'agent.route_usage_tracking_off': 'Cost tracking is off.',
+    'agent.route_usage_conversation': 'This conversation · all routes',
+    'agent.route_usage_page_only': 'Only usage observed on this page is shown.',
+    'agent.route_usage_empty': 'No usage recorded for this conversation yet.',
+    'agent.route_usage_cached': 'Cached input tokens',
+    'agent.route_usage_input': 'Input tokens',
+    'agent.route_usage_output': 'Output tokens',
+    'agent.route_usage_cache_hit': 'Cache hit (reported input)',
+    'agent.route_usage_coverage': 'Cache reporting coverage',
+    'agent.route_usage_reasoning': 'Reasoning tokens',
+    'agent.route_usage_partial_reasoning': 'Reported by {count} of {total} requests',
+    'agent.route_usage_spend': 'Est. spend',
+    'agent.route_usage_unknown': 'Unknown',
+    'agent.route_usage_unpriced': '{tokens} tokens have no price, so spend may be low.',
+    'agent.route_usage_rejected': 'Damaged ledger records skipped: {count}. Totals may be low.',
+    'agent.route_usage_disclaimer': 'Estimated local spend — not provider billing balance.',
+    'agent.codex_usage_heading': 'Codex subscription usage',
+    'agent.codex_usage_idle': 'Refresh to check subscription usage.',
+    'agent.codex_usage_checking': 'Checking…',
+    'agent.codex_usage_busy': 'Quota can be refreshed when this turn finishes.',
+    'agent.codex_usage_five_hour': '5-hour window',
+    'agent.codex_usage_weekly': 'Weekly window',
+    'agent.codex_usage_used': '{percent}% used',
+    'agent.codex_usage_unknown': 'Unknown',
+    'agent.codex_usage_resets': 'Resets {time}',
+    'agent.codex_usage_checked': 'Last checked {time}',
+    'agent.codex_usage_route': 'Chat route: {route}',
+    'agent.codex_usage_p_switching': 'The model route is still being saved. Check again once it has switched.',
+    'agent.codex_usage_p_route_unavailable': 'This chat’s route could not be verified. Reconnect if the configuration changed. Prompt-dependent routes cannot be checked here.',
+    'agent.codex_usage_p_unsupported_route': "This chat's route is not a supported native Codex route.",
+    'agent.codex_usage_p_not_signed_in': 'The server has no usable Codex sign-in for this route.',
+    'agent.codex_usage_p_token_expired': "The server's Codex sign-in has expired. Refresh the server’s Codex sign-in, then check again.",
+    'agent.codex_usage_p_unavailable': 'Usage is unavailable right now. This is not zero usage.',
+    'agent.codex_usage_p_not_permitted': 'Not available for your account.',
+    'agent.codex_usage_p_request_failed': 'The check failed. This is not zero usage.',
     'agent.connection_closed': 'Connection closed unexpectedly',
     'agent.check_configuration': 'Please check your configuration',
     'agent.configuration_error': 'Configuration error',
@@ -1582,6 +1661,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.session_delete': 'Delete conversation',
     'agent.session_delete_confirm': 'Delete “{name}”?',
     'agent.session_delete_failed': "Couldn't delete this conversation.",
+    'agent.session_close_failed': "Couldn't close this conversation.",
     'agent.session_loading': 'Loading conversation…',
     'agent.session_open_elsewhere': 'Open in another tab',
     'agent.sessions_not_stored': 'This gateway does not store conversations.',
@@ -1697,6 +1777,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.command': 'Command',
     'cron.command_required': 'Command',
     'cron.schedule_required': 'Schedule',
+    'cron.field_minute': 'Minute',
+    'cron.field_hour': 'Hour',
+    'cron.field_day': 'Day',
+    'cron.field_month': 'Month',
+    'cron.field_weekday': 'Week day',
+    'cron.field_placeholder': '* / */15 / 1-5',
+    'cron.field_hint': 'One field',
+    'cron.field_invalid': 'Enter a valid field value.',
+    'cron.schedule_assembled': 'Assembled expression',
+    'cron.schedule_readback': 'Meaning',
+    'cron.schedule_invalid': 'Invalid expression',
+    'cron.schedule_preserved_note': 'This schedule is outside the guided editor. Saving other fields will keep it unchanged.',
+    'cron.schedule_type_cron': 'Existing cron expression',
+    'cron.schedule_type_at': 'One-time schedule',
+    'cron.schedule_type_every': 'Recurring interval (milliseconds)',
     'cron.timezone': 'Timezone',
     'cron.runtime_local_timezone': 'Runtime local',
     'cron.next_run': 'Next Run',
@@ -1821,6 +1916,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agents_list.available_description': 'Agents you can chat with.',
     'agents_list.available_empty': 'No agents are available to your account.',
     'agent.availability_load_failed': "Couldn't check whether your account can use this agent.",
+    'agent.session_busy': 'This conversation is open in another tab. Close it there, then retry here.',
     'agent.conversation_limit': 'All your conversations are open in other tabs or panes. Close one, then try again.',
     'agent.conversation_ended': 'This conversation has ended. Its messages stay here; send a message to start a new conversation.',
     'agent.conversation_ends_with_page': 'This conversation ends when you leave or reload this page, or sign out.',
@@ -4517,6 +4613,8 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   fi: {
+    'agent.avatar_upload': 'Voit myös lähettää työtilaan pienoiskuvan (PNG, JPEG tai WebP). Ota kuva käyttöön tallentamalla asetukset.',
+    'agent.avatar_failed': 'Profiilikuvan lataus epäonnistui. Valitse enintään 8 MiB:n PNG-, JPEG- tai WebP-kuva.',
     "voice.sample_text": "Hei. Tämä on näyte valitusta äänestä.",
     'sidebar.update_available': "Päivitys saatavilla",
     'upgrade.title': "Päivitä",
@@ -10982,6 +11080,9 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 };
 
+export type TranslationKey = keyof typeof translations.en;
+const catalog: Record<Locale, Record<string, string>> = translations;
+
 // ---------------------------------------------------------------------------
 // Current locale state
 // ---------------------------------------------------------------------------
@@ -11004,16 +11105,22 @@ export function setLocale(locale: Locale): void {
  * Translate a key using the current locale. Returns the key itself if no
  * translation is found.
  */
-export function t(key: string): string {
-  return translations[currentLocale]?.[key] ?? translations.en[key] ?? key;
+export function t(key: TranslationKey): string {
+  return tLocale(key, currentLocale);
+}
+
+/** Lookup a backend-defined optional key. Callers must supply a fallback. */
+export function optionalTranslation(key: string): string | undefined {
+  const value = catalog[currentLocale]?.[key] ?? catalog.en[key];
+  return value === key ? undefined : value;
 }
 
 /**
  * Get the translation for a specific locale. Falls back to English, then to the
  * raw key.
  */
-export function tLocale(key: string, locale: Locale): string {
-  return translations[locale]?.[key] ?? translations.en[key] ?? key;
+export function tLocale(key: TranslationKey, locale: Locale): string {
+  return catalog[locale]?.[key] ?? catalog.en[key] ?? key;
 }
 
 // ---------------------------------------------------------------------------
@@ -11062,7 +11169,7 @@ export const SUPPORTED_LOCALES: { code: Locale; name: string }[] = [
  * React hook that fetches the locale from /api/status on mount and keeps the
  * i18n module in sync. Returns the current locale and a `t` helper bound to it.
  */
-export function useLocale(): { locale: Locale; t: (key: string) => string } {
+export function useLocale(): { locale: Locale; t: (key: TranslationKey) => string } {
   const [locale, setLocaleState] = useState<Locale>(currentLocale);
 
   useEffect(() => {
@@ -11087,6 +11194,6 @@ export function useLocale(): { locale: Locale; t: (key: string) => string } {
 
   return {
     locale,
-    t: (key: string) => tLocale(key, locale),
+    t: (key: TranslationKey) => tLocale(key, locale),
   };
 }

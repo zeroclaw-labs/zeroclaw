@@ -9,12 +9,12 @@ import CommandPalette, { useCommandPalette } from '@/components/CommandPalette';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import { ErrorBoundary } from '@/App';
 import { useAuth } from '@/hooks/useAuth';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { homePathFor, navAccessFor, pathAccess } from '@/lib/navAccess';
 
 // First-path-segment → i18n title key, so the browser tab/history/bookmark
 // reflects the current page instead of a constant "ZeroClaw".
-const TITLE_KEYS: Record<string, string> = {
+const TITLE_KEYS: Record<string, TranslationKey> = {
   agents: 'nav.agents',
   config: 'nav.config',
   setup: 'nav.config',

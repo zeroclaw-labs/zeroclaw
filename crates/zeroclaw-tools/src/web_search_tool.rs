@@ -1,10 +1,14 @@
+mod aimlapi;
 mod autom;
 mod contextdev;
+mod duckduckgo_lite;
+mod exa;
 mod parallel;
 mod perplexity;
 mod searchapi;
 mod sofya;
 mod specstream;
+mod tinyfish;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
@@ -17,10 +21,11 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::Config;
 use zeroclaw_config::secrets::SecretStore;
 
@@ -253,7 +258,7 @@ impl SerplyConfigParseFailure {
 }
 
 /// Web search tool for searching the internet.
-/// Supports multiple model_providers: DuckDuckGo (free), Brave (requires API key),
+/// Supports multiple model_providers: DuckDuckGo HTML and Lite (free), Brave (requires API key),
 /// Tavily (requires API key), SearXNG (self-hosted, requires instance URL),
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
@@ -261,13 +266,15 @@ impl SerplyConfigParseFailure {
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
-/// (Google web results, requires API key), Perplexity, and DeepSeek (requires API key).
+/// (Google web results, requires API key), TinyFish (requires API key), Perplexity,
+/// DeepSeek (requires API key), Exa (requires API key), and the AI/ML API
+/// Toolbox (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity and DeepSeek keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Exa and AI/ML API keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
@@ -277,13 +284,19 @@ impl SerplyConfigParseFailure {
 /// `ZEROCLAW_web_search__specstream_api_key`,
 /// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
 /// `ZEROCLAW_web_search__searchapi_api_key`,
-/// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`):
+/// `ZEROCLAW_web_search__tinyfish_api_key`,
+/// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`,
+/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__aimlapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the tool uses the effective override instead of
 /// the on-disk field for the lifetime of the process.
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
+    #[cfg(test)]
+    duckduckgo_test_origin: Option<String>,
+    codex_budget: Option<Arc<SecurityPolicy>>,
+    codex_config: Option<CodexConfig>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
     boot_brave_api_key: Option<String>,
     /// Boot-time Tavily key snapshot.
@@ -345,10 +358,58 @@ pub struct WebSearchTool {
     /// is applied by the config loader, with the same states as
     /// `firecrawl_api_key_override`.
     searchapi_api_key_override: Option<Option<String>>,
+    /// Effective TinyFish credential when `ZEROCLAW_web_search__tinyfish_api_key`
+    /// is applied by the config loader, with the same states as
+    /// `firecrawl_api_key_override`.
+    tinyfish_api_key_override: Option<Option<String>>,
     /// Effective Perplexity credential when
     /// `ZEROCLAW_web_search__perplexity_api_key` is applied by the config
     /// loader, with the same states as `firecrawl_api_key_override`.
     perplexity_api_key_override: Option<Option<String>>,
+    /// Effective Exa credential when `ZEROCLAW_web_search__exa_api_key` is
+    /// applied by the config loader, with the same three states as
+    /// `firecrawl_api_key_override`.
+    exa_api_key_override: Option<Option<String>>,
+    /// Effective Exa search type when `ZEROCLAW_web_search__exa_search_type`
+    /// is applied by the config loader (`Some(None)` for a blank override,
+    /// which selects the default `"auto"`, as a blank Autom engine selects
+    /// Google), `None` when no override is active and
+    /// `[web_search] exa_search_type` is resolved from `config.toml` at use
+    /// time.
+    exa_search_type_override: Option<Option<String>>,
+    /// Effective AI/ML API credential when `ZEROCLAW_web_search__aimlapi_api_key`
+    /// is applied by the config loader. Same shape and contract as
+    /// `firecrawl_api_key_override`.
+    aimlapi_api_key_override: Option<Option<String>>,
+}
+
+enum CodexConfig {
+    Live {
+        handle: zeroclaw_config::live::LiveConfigHandle,
+        // Registration grants this particular tool permission to bill only this profile.
+        // The live config can revoke that permission; it cannot extend it to a new account.
+        registered_profile: Option<String>,
+    },
+    Fixed(CodexSearchSettings),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexSearchSettings {
+    model: Option<String>,
+    profile: Option<String>,
+    max_results: usize,
+    timeout: Duration,
+}
+
+impl From<&zeroclaw_config::schema::WebSearchConfig> for CodexSearchSettings {
+    fn from(config: &zeroclaw_config::schema::WebSearchConfig) -> Self {
+        Self {
+            model: config.codex_model.clone(),
+            profile: config.codex_auth_profile.clone(),
+            max_results: config.max_results.clamp(1, 10),
+            timeout: Duration::from_secs(config.timeout_secs.max(1)),
+        }
+    }
 }
 
 impl WebSearchTool {
@@ -383,7 +444,11 @@ impl WebSearchTool {
         .with_autom_engine_override(Self::autom_engine_override(config))
         .with_sofya_api_key_override(Self::sofya_api_key_override(config))
         .with_searchapi_api_key_override(Self::searchapi_api_key_override(config))
-        .with_perplexity_api_key_override(Self::perplexity_api_key_override(config));
+        .with_tinyfish_api_key_override(Self::tinyfish_api_key_override(config))
+        .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
+        .with_exa_api_key_override(Self::exa_api_key_override(config))
+        .with_exa_search_type_override(Self::exa_search_type_override(config))
+        .with_aimlapi_api_key_override(Self::aimlapi_api_key_override(config));
 
         tool.deepseek_api_key_override = config
             .prop_is_env_overridden("web_search.deepseek_api_key")
@@ -400,6 +465,10 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
+            codex_budget: None,
+            codex_config: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: None,
             boot_jina_api_key: jina_api_key,
@@ -418,8 +487,12 @@ impl WebSearchTool {
             autom_engine_override: None,
             sofya_api_key_override: None,
             searchapi_api_key_override: None,
+            tinyfish_api_key_override: None,
             perplexity_api_key_override: None,
+            exa_api_key_override: None,
+            exa_search_type_override: None,
             deepseek_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -496,6 +569,10 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            #[cfg(test)]
+            duckduckgo_test_origin: None,
+            codex_budget: None,
+            codex_config: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: tavily_api_key,
             boot_jina_api_key: jina_api_key,
@@ -514,8 +591,12 @@ impl WebSearchTool {
             autom_engine_override: None,
             sofya_api_key_override: None,
             searchapi_api_key_override: None,
+            tinyfish_api_key_override: None,
             perplexity_api_key_override: None,
+            exa_api_key_override: None,
+            exa_search_type_override: None,
             deepseek_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -583,6 +664,153 @@ impl WebSearchTool {
         self.perplexity_api_key_override =
             override_key.map(|key| key.filter(|value| !value.is_empty()));
         self
+    }
+
+    pub fn with_codex_config(
+        mut self,
+        config: &zeroclaw_config::schema::WebSearchConfig,
+        live: Option<zeroclaw_config::live::LiveConfigHandle>,
+    ) -> Self {
+        if resolve_web_search_provider(&self.model_provider).route == WebSearchProviderRoute::Codex
+        {
+            // Resolve relative config paths just once at registration, like loading the config.
+            // An absent path or unavailable cwd must never fall back to the default store.
+            if !self.config_path.as_os_str().is_empty() {
+                self.config_path = std::path::absolute(&self.config_path).unwrap_or_default();
+            }
+            self.codex_config = Some(match live {
+                Some(handle) => CodexConfig::Live {
+                    handle,
+                    registered_profile: config.codex_auth_profile.clone(),
+                },
+                None => CodexConfig::Fixed(config.into()),
+            });
+        }
+        self
+    }
+
+    // Run synchronous admission under the publication guard, never across network I/O.
+    fn with_codex_settings<T>(
+        &self,
+        apply: impl FnOnce(&CodexSearchSettings) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match &self.codex_config {
+            Some(CodexConfig::Live {
+                handle,
+                registered_profile,
+            }) => {
+                let current = handle.read();
+                let config = &current.web_search;
+                anyhow::ensure!(
+                    config.enabled
+                        && resolve_web_search_provider(&config.search_provider).route
+                            == WebSearchProviderRoute::Codex,
+                    "{}",
+                    get_required_tool_string("tool-web-search-tool-error-codex-revoked")
+                );
+                anyhow::ensure!(
+                    &config.codex_auth_profile == registered_profile,
+                    "{}",
+                    get_required_tool_string("tool-web-search-tool-error-codex-reload")
+                );
+                apply(&config.into())
+            }
+            Some(CodexConfig::Fixed(settings)) => apply(settings),
+            None => Err(anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-model",
+            ))),
+        }
+    }
+
+    fn admit_codex_dispatch(
+        &self,
+        prepared: &CodexSearchSettings,
+        reservation: zeroclaw_config::policy::ActionReservation,
+    ) -> anyhow::Result<()> {
+        self.with_codex_settings(|current| {
+            anyhow::ensure!(
+                current == prepared,
+                "{}",
+                get_required_tool_string("tool-web-search-tool-error-codex-changed")
+            );
+            reservation.commit();
+            Ok(())
+        })
+    }
+
+    /// All backends use the caller's action budget. Only subscription search commits
+    /// at dispatch rather than on a successful result; don't wrap that route twice.
+    pub fn rate_limited(mut self, security: Arc<SecurityPolicy>) -> Arc<dyn Tool> {
+        if resolve_web_search_provider(&self.model_provider).route == WebSearchProviderRoute::Codex
+        {
+            self.codex_budget = Some(security);
+            Arc::new(self)
+        } else {
+            Arc::new(crate::wrappers::RateLimitedTool::new(self, security))
+        }
+    }
+
+    async fn search_codex(&self, query: &str) -> anyhow::Result<ToolResult> {
+        use zeroclaw_providers::{
+            ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
+        };
+        let selection = self.with_codex_settings(|settings| Ok(settings.clone()))?;
+        let model = selection
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-codex-model",
+                ))
+            })?;
+        let profile = selection
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-codex-profile",
+                ))
+            })?;
+        let dir = self.config_path.parent().ok_or_else(|| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-store",
+            ))
+        })?;
+        let options = ModelProviderRuntimeOptions {
+            auth_profile_override: Some(profile.to_owned()),
+            zeroclaw_dir: Some(dir.to_owned()),
+            secrets_encrypt: self.secrets_encrypt,
+            ..Default::default()
+        };
+        let provider = OpenAiCodexModelProvider::new("web_search", &options, None)
+            .map_err(codex_search_failure)?;
+        let budget = self.codex_budget.as_ref().ok_or_else(|| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-budget",
+            ))
+        })?;
+        let Some(reservation) = budget.reserve_action() else {
+            return Ok(ToolResult::err(get_required_tool_string(
+                "tool-web-search-tool-error-codex-rate-limited",
+            )));
+        };
+        let result = provider
+            .search_web(
+                model,
+                query,
+                selection.max_results,
+                selection.timeout,
+                || self.admit_codex_dispatch(&selection, reservation),
+            )
+            .await
+            .map_err(codex_search_failure)?;
+        let output = serde_json::to_string(&result)?;
+        record_codex_sources(query, result.source_urls());
+        Ok(ToolResult::ok(output))
     }
 
     /// Resolve the Brave API key, preferring the boot-time value but falling
@@ -669,15 +897,25 @@ impl WebSearchTool {
         }
     }
 
-    async fn search_duckduckgo(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_duckduckgo(
+        &self,
+        route: WebSearchProviderRoute,
+        query: &str,
+    ) -> anyhow::Result<String> {
         // Throttling lives here rather than in `search_duckduckgo_at` so the
         // wiremock-backed request tests that target the inner method do not
         // each pay — and serialize on — a multi-second scrape gap.
         DUCKDUCKGO_THROTTLE
             .acquire(duckduckgo_gap(scrape_entropy()))
             .await;
-        self.search_duckduckgo_at("https://html.duckduckgo.com/html/", query)
-            .await
+        let endpoint = duckduckgo_endpoint(route);
+        #[cfg(test)]
+        if let Some(origin) = &self.duckduckgo_test_origin {
+            let page = reqwest::Url::parse(endpoint)?;
+            let local = format!("{origin}{}", page.path());
+            return self.search_duckduckgo_at(route, &local, query).await;
+        }
+        self.search_duckduckgo_at(route, endpoint, query).await
     }
 
     /// Inner DuckDuckGo request implementation, parameterized on the endpoint URL
@@ -685,9 +923,12 @@ impl WebSearchTool {
     /// always go through [`Self::search_duckduckgo`].
     async fn search_duckduckgo_at(
         &self,
+        route: WebSearchProviderRoute,
         endpoint_url: &str,
         query: &str,
     ) -> anyhow::Result<String> {
+        let provider = route.canonical_name();
+        let lite = route == WebSearchProviderRoute::DuckDuckGoLite;
         let encoded_query = urlencoding::encode(query);
         let search_url = format!("{}?q={}", endpoint_url, encoded_query);
 
@@ -696,9 +937,19 @@ impl WebSearchTool {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .user_agent(headers.user_agent);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search");
-        let client = builder.build()?;
+        let builder = if lite {
+            // Do not forward a query to a redirect target or bypass a bad proxy.
+            zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(
+                builder.redirect(reqwest::redirect::Policy::none()),
+                "tool.web_search",
+            )
+            .map_err(|error| anyhow::Error::msg(format!("{provider}: {error}")))?
+        } else {
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search")
+        };
+        let client = builder
+            .build()
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
 
         let response = client
             .get(&search_url)
@@ -707,20 +958,26 @@ impl WebSearchTool {
             .header("DNT", "1")
             .send()
             .await
-            .map_err(|error| transport_search_failure("duckduckgo", "request", &error))?;
+            .map_err(|error| transport_search_failure(provider, "request", &error))?;
         let status = response.status();
         let final_url_is_block =
             contains_ascii_case_insensitive(response.url().as_str(), "/wr.do?");
 
+        if lite && duckduckgo_lite::is_challenge(&response) {
+            anyhow::bail!(DUCKDUCKGO_BLOCK_MESSAGE.as_str());
+        }
         if !status.is_success() {
             if let Some(message) = duckduckgo_block_message(status, final_url_is_block, false) {
                 anyhow::bail!(message);
             }
-            return Err(http_search_failure("duckduckgo", status));
+            return Err(http_search_failure(provider, status));
         }
 
-        let body = read_success_body("duckduckgo", response).await?;
+        let body = read_success_body(provider, response).await?;
         let html = String::from_utf8_lossy(&body);
+        if lite {
+            return duckduckgo_lite::parse(&html, query, self.max_results);
+        }
         let html_contains_block = contains_ascii_case_insensitive(&html, "/wr.do?")
             || contains_ascii_case_insensitive(&html, "anomaly-modal");
         if let Some(message) =
@@ -760,7 +1017,7 @@ impl WebSearchTool {
         for i in 0..count {
             let caps = &link_matches[i];
             let url_str = decode_ddg_redirect_url(&caps[1]);
-            let title = strip_tags(&caps[2]);
+            let title = html_fragment_text(&caps[2]);
 
             let mut block = vec![
                 format!("{}. {}", i + 1, title.trim()),
@@ -769,7 +1026,7 @@ impl WebSearchTool {
 
             // Add snippet if available
             if i < snippet_matches.len() {
-                let snippet = strip_tags(&snippet_matches[i][1]);
+                let snippet = html_fragment_text(&snippet_matches[i][1]);
                 let snippet = snippet.trim();
                 if !snippet.is_empty() {
                     block.push(format!("   {}", cap_result_content(snippet)));
@@ -1806,9 +2063,13 @@ impl WebSearchTool {
         zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search").build()
     }
 
-    async fn search_keenable(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_keenable(
+        &self,
+        query: &str,
+        objective: Option<&str>,
+    ) -> anyhow::Result<String> {
         let client = self.keenable_client()?;
-        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query)
+        self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query, objective)
             .await
     }
 
@@ -1918,6 +2179,7 @@ impl WebSearchTool {
         client: &reqwest::Client,
         base_url: &str,
         query: &str,
+        objective: Option<&str>,
     ) -> anyhow::Result<String> {
         let api_key = self.resolve_keenable_api_key()?;
         let path = if api_key.is_some() {
@@ -1930,11 +2192,15 @@ impl WebSearchTool {
         // `snippet_max_length` is a hint (the API rounds up to a word
         // boundary). Sizing it to the per-result cap keeps the provider from
         // shipping text that `cap_result_content` would drop anyway.
-        let body = serde_json::json!({
+        let objective = objective.map(str::trim).filter(|value| !value.is_empty());
+        let mut body = serde_json::json!({
             "query": query,
             "max_results": self.max_results,
             "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
         });
+        if let Some(objective) = objective {
+            body["objective"] = serde_json::Value::String(objective.to_string());
+        }
 
         let mut request = client
             .post(&url)
@@ -2751,10 +3017,10 @@ fn duckduckgo_gap(entropy: u64) -> Duration {
 
 /// Non-cryptographic entropy for scrape jitter and header rotation.
 ///
-/// Deliberately not `rand`: this crate does not otherwise depend on it, and
-/// the requirement here is only "not a fixed, fingerprintable pattern", not
-/// unpredictability against an adversary. A seeded xorshift64 over one atomic
-/// meets that at zero dependency cost.
+/// Deliberately not `rand`: the crate only carries it for the CSPRNG secrets
+/// in `mcp_oauth`, and the requirement here is only "not a fixed,
+/// fingerprintable pattern", not unpredictability against an adversary. A
+/// seeded xorshift64 over one atomic meets that at zero extra cost.
 fn scrape_entropy() -> u64 {
     static STATE: AtomicU64 = AtomicU64::new(0);
 
@@ -2816,6 +3082,14 @@ impl ScrapeThrottle {
 /// to hold across every agent and tool instance in the process, not per tool.
 static DUCKDUCKGO_THROTTLE: LazyLock<ScrapeThrottle> = LazyLock::new(ScrapeThrottle::default);
 
+fn duckduckgo_endpoint(route: WebSearchProviderRoute) -> &'static str {
+    if route == WebSearchProviderRoute::DuckDuckGoLite {
+        duckduckgo_lite::URL
+    } else {
+        "https://html.duckduckgo.com/html/"
+    }
+}
+
 fn decode_ddg_redirect_url(raw_url: &str) -> String {
     if let Some((_, encoded)) = raw_url.split_once("uddg=") {
         let encoded = encoded.split('&').next().unwrap_or(encoded);
@@ -2845,6 +3119,56 @@ const DUCKDUCKGO_BLOCK_MESSAGE_KEY: &str = "tool-web-search-tool-error-duckduckg
 /// the message names the recoveries explicitly instead of describing the fault.
 static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
+
+fn record_codex_sources<'a>(query: &str, sources: impl Iterator<Item = &'a str>) {
+    if let Some(store) = zeroclaw_api::link_provenance::LinkProvenance::current() {
+        let links = sources
+            .filter_map(|s| reqwest::Url::parse(s).ok())
+            .collect();
+        crate::helpers::link_provenance::record_search_urls(&store, query, links);
+    }
+}
+
+fn codex_search_failure(err: anyhow::Error) -> anyhow::Error {
+    use zeroclaw_providers::openai_codex::{search::SearchError, usage::CodexUsageError};
+    // Only the tool's own dispatch callback has already selected a Fluent message.
+    // Never forward an opaque provider error, including its source chain.
+    let key = match err.downcast::<SearchError>() {
+        Ok(SearchError::Dispatch(refusal)) => return refusal,
+        Ok(SearchError::RateLimited) => {
+            return http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS);
+        }
+        Ok(SearchError::Http(status)) => {
+            return anyhow::Error::msg(get_required_tool_string_with_args(
+                "tool-web-search-tool-error-codex-http",
+                &[("status", &status.to_string())],
+            ));
+        }
+        Ok(SearchError::Expired) => "tool-web-search-tool-error-codex-expired",
+        Ok(SearchError::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
+        Ok(SearchError::External) => "tool-web-search-tool-error-codex-external",
+        Ok(SearchError::Credentials(reason)) => match reason {
+            CodexUsageError::ProfileNotFound { .. } => "tool-web-search-tool-error-codex-not-found",
+            CodexUsageError::AuthStoreUnreadable => "tool-web-search-tool-error-codex-unreadable",
+            CodexUsageError::AccountIdMismatch => "tool-web-search-tool-error-codex-mismatch",
+            _ => "tool-web-search-tool-error-codex-credentials",
+        },
+        Ok(SearchError::Query) => "tool-web-search-tool-error-codex-query",
+        Ok(SearchError::Model) => "tool-web-search-tool-error-codex-model",
+        Ok(SearchError::Profile) => "tool-web-search-tool-error-codex-profile",
+        Ok(SearchError::Endpoint) => "tool-web-search-tool-error-codex-endpoint",
+        Ok(SearchError::Client) => "tool-web-search-tool-error-codex-client",
+        Ok(SearchError::Request) => "tool-web-search-tool-error-codex-request",
+        Ok(SearchError::Transport) => "tool-web-search-tool-error-codex-transport",
+        Ok(SearchError::Interrupted) => "tool-web-search-tool-error-codex-interrupted",
+        Ok(SearchError::TooLarge) => "tool-web-search-tool-error-codex-too-large",
+        Ok(SearchError::InvalidResponse) => "tool-web-search-tool-error-codex-invalid-response",
+        Ok(SearchError::Incomplete) => "tool-web-search-tool-error-codex-incomplete",
+        Ok(SearchError::Uncited) => "tool-web-search-tool-error-codex-uncited",
+        Err(_) => "tool-web-search-tool-error-codex-failed",
+    };
+    anyhow::Error::msg(get_required_tool_string(key))
+}
 
 /// Fluent key for the HTTP 429 guidance.
 const RATE_LIMITED_HINT_KEY: &str = "tool-web-search-tool-error-rate-limited";
@@ -2898,11 +3222,19 @@ fn classify_http_status(status: reqwest::StatusCode) -> SearchStatus {
 /// its own hint, because retrying is the wrong move for a rate limit.
 fn http_search_failure(provider: &str, status: reqwest::StatusCode) -> anyhow::Error {
     let search_status = classify_http_status(status);
-    let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        RATE_LIMITED_HINT.as_str()
-    } else {
-        search_status_hint(search_status)
-    };
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let summary = get_required_tool_string_with_args(
+            "tool-web-search-tool-error-http-summary",
+            &[("provider", provider)],
+        );
+        return anyhow::Error::msg(format!(
+            "{summary} (search_status={}, http={}). {}",
+            search_status.as_str(),
+            status.as_u16(),
+            RATE_LIMITED_HINT.as_str(),
+        ));
+    }
+    let hint = search_status_hint(search_status);
     anyhow::Error::msg(format!(
         "{provider} search failed (search_status={}, http={status}). {hint}",
         search_status.as_str(),
@@ -3059,6 +3391,13 @@ fn strip_tags(content: &str) -> String {
     RE.replace_all(content, "").to_string()
 }
 
+/// Plain text of a scraped HTML fragment: tags are dropped first, then
+/// character references (`&amp;`, `&#x27;`, ...) are decoded, so an escaped
+/// `&lt;b&gt;` comes through as literal text instead of being stripped.
+fn html_fragment_text(fragment: &str) -> String {
+    nanohtml2text::html2text(&strip_tags(fragment))
+}
+
 #[async_trait]
 impl Tool for WebSearchTool {
     fn name(&self) -> &str {
@@ -3066,18 +3405,27 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics."
+        "Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let mut properties = json!({
+            "query": {
+                "type": "string",
+                "description": "The search query. Be specific for better results."
+            }
+        });
+        if resolve_web_search_provider(&self.model_provider).route
+            == WebSearchProviderRoute::Keenable
+        {
+            properties["objective"] = json!({
+                "type": "string",
+                "description": "Optional one to three sentences describing what you are trying to achieve. Keenable uses it to rank results toward that goal."
+            });
+        }
         json!({
             "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The search query. Be specific for better results."
-                }
-            },
+            "properties": properties,
             "required": ["query"]
         })
     }
@@ -3108,6 +3456,11 @@ impl WebSearchTool {
         if query.trim().is_empty() {
             anyhow::bail!("Search query cannot be empty");
         }
+        let objective = args
+            .get("objective")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
 
         let resolution = resolve_web_search_provider(&self.model_provider);
         // The query is tool input, which the operator's tool I/O logging
@@ -3136,7 +3489,21 @@ impl WebSearchTool {
         }
 
         let result = match resolution.route {
-            WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
+            WebSearchProviderRoute::DuckDuckGo | WebSearchProviderRoute::DuckDuckGoLite => {
+                self.search_duckduckgo(resolution.route, query).await?
+            }
+            WebSearchProviderRoute::Codex => {
+                return self.search_codex(query).await.inspect_err(|_| {
+                    // Record the failure once without exposing the query, profile, or upstream body.
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"search_provider": "codex"})),
+                        "web_search: Codex lookup failed"
+                    );
+                });
+            }
             WebSearchProviderRoute::Brave => self.search_brave(query).await?,
             WebSearchProviderRoute::Tavily => self.search_tavily(query).await?,
             WebSearchProviderRoute::SearXNG => self.search_searxng(query).await?,
@@ -3148,18 +3515,21 @@ impl WebSearchTool {
             WebSearchProviderRoute::ContextDev => {
                 self.search_contextdev(contextdev::URL, query).await?
             }
-            WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
+            WebSearchProviderRoute::Keenable => self.search_keenable(query, objective).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
+            WebSearchProviderRoute::Exa => self.search_exa(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
             WebSearchProviderRoute::SearchApi => self.search_searchapi(query).await?,
+            WebSearchProviderRoute::TinyFish => self.search_tinyfish(query).await?,
             WebSearchProviderRoute::Perplexity => {
                 self.search_perplexity(perplexity::URL, query).await?
             }
             WebSearchProviderRoute::DeepSeek => {
                 self.search_deepseek(query, deepseek_origin).await?
             }
+            WebSearchProviderRoute::AimlApi => self.search_aimlapi(query).await?,
         };
 
         // Result links count as seen for the fetch provenance rule; the
@@ -3269,6 +3639,309 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use WebSearchProviderRoute::DuckDuckGo;
+
+    #[tokio::test]
+    async fn codex_search_records_exact_sources_only_in_the_current_conversation() {
+        use crate::helpers::link_provenance::{ProvenanceMatch, check};
+        use zeroclaw_api::link_provenance::LinkProvenance;
+
+        let store = Arc::new(LinkProvenance::new());
+        let cited = "https://docs.example/guide?edition=2";
+        let extra = "https://other.example/part!";
+        let echoed = "https://sub.query.example/page";
+        let seen = |s: &str| check(&reqwest::Url::parse(s).unwrap(), Some(&store), &[]);
+        assert_eq!(seen(cited), None);
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(Some(store.clone()), async {
+                record_codex_sources("query.example", [cited, extra, echoed].into_iter());
+            })
+            .await;
+        assert_eq!(seen(cited), Some(ProvenanceMatch::SeenLink));
+        assert_eq!(seen(extra), Some(ProvenanceMatch::SeenLink));
+        assert_eq!(seen(echoed), None);
+        assert_eq!(seen("https://docs.example/guide?edition=3"), None);
+        assert_eq!(seen("https://other.example/part"), None);
+        assert!(!store.has_principal_host("docs.example"));
+        let other = LinkProvenance::new();
+        assert_eq!(
+            check(&reqwest::Url::parse(cited).unwrap(), Some(&other), &[]),
+            None
+        );
+        record_codex_sources("another query", ["https://unscoped.example/a"].into_iter());
+        assert_eq!(seen("https://unscoped.example/a"), None);
+    }
+
+    #[test]
+    fn codex_search_uses_shared_guidance_only_for_provider_rate_limits() {
+        use zeroclaw_providers::openai_codex::search::SearchError;
+        let msg = codex_search_failure(SearchError::RateLimited.into()).to_string();
+        assert_eq!(
+            msg,
+            http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS).to_string()
+        );
+        assert!(msg.ends_with(RATE_LIMITED_HINT.as_str()), "{msg}");
+        let other = codex_search_failure(SearchError::Http(503).into()).to_string();
+        assert_eq!(
+            other,
+            get_required_tool_string_with_args(
+                "tool-web-search-tool-error-codex-http",
+                &[("status", "503")],
+            )
+        );
+        assert!(other.contains("503") && !other.contains(RATE_LIMITED_HINT.as_str()));
+    }
+
+    // Tool locale and catalogs are cached process-wide. Use a fresh process so
+    // neither the default language nor this test leaks into concurrent tests.
+    #[test]
+    fn codex_search_uses_disk_translations_and_safe_fallbacks() {
+        use zeroclaw_providers::openai_codex::search::SearchError;
+        const CHILD: &str = "ZEROCLAW_TEST_CODEX_SEARCH_LOCALE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let locale = dir.path().join("data/ftl/fi");
+            std::fs::create_dir_all(&locale).unwrap();
+            std::fs::write(dir.path().join("config.toml"), "locale = 'fi'\n").unwrap();
+            std::fs::write(locale.join("tools.ftl"), concat!(
+                "tool-web-search-tool-error-codex-http = Haku palautti HTTP-tilan { $status }.\n",
+                "tool-web-search-tool-error-codex-interrupted = Vastaus katkesi.\n",
+                "tool-web-search-tool-error-http-summary = Haku epäonnistui: { $provider }\n",
+                "tool-web-search-tool-error-rate-limited = Älä yritä uudelleen.\n",
+                "tool-web-search-tool-error-codex-failed = Haku epäonnistui.\n",
+            )).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "web_search_tool::tests::codex_search_uses_disk_translations_and_safe_fallbacks", "--nocapture"])
+                .env(CHILD, "1")
+                .env("ZEROCLAW_CONFIG_DIR", dir.path())
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        let render = |reason: SearchError| {
+            let err = codex_search_failure(anyhow::Error::new(reason).context("private marker"));
+            format!("{err:#}")
+        };
+        assert_eq!(
+            render(SearchError::Http(503)),
+            "Haku palautti HTTP-tilan 503."
+        );
+        assert_eq!(render(SearchError::Interrupted), "Vastaus katkesi.");
+        assert_eq!(
+            render(SearchError::RateLimited),
+            "Haku epäonnistui: codex (search_status=unavailable, http=429). Älä yritä uudelleen."
+        );
+        // A missing translation must fall back to the embedded English catalog.
+        assert_eq!(
+            render(SearchError::Incomplete),
+            "Codex search did not complete."
+        );
+        let unknown = codex_search_failure(anyhow::Error::msg("private body or query"));
+        assert_eq!(format!("{unknown:#}"), "Haku epäonnistui.");
+        let refusal = get_required_tool_string("tool-web-search-tool-error-codex-changed");
+        let denied = SearchError::Dispatch(anyhow::Error::msg(refusal.clone()));
+        assert_eq!(codex_search_failure(denied.into()).to_string(), refusal);
+    }
+
+    #[tokio::test]
+    async fn codex_search_failure_log_omits_query() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        const QUERY: &str = "synthetic-search-trace-marker";
+        // The absent model rejects locally; no credential or network access.
+        let tool = WebSearchTool::new("codex".into(), None, None, 1, 1);
+        assert!(tool.execute(json!({"query": QUERY})).await.is_err());
+        let mut saw_failure = false;
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains(QUERY));
+            if event["message"] == "web_search: Codex lookup failed" {
+                assert_eq!(event["attributes"]["search_provider"], "codex");
+                saw_failure = true;
+            }
+        }
+        assert!(saw_failure, "expected a provider failure record");
+    }
+
+    #[tokio::test]
+    async fn codex_backend_requires_explicit_model_and_auth_store_without_fallback() {
+        let tool = WebSearchTool::new(" CODEX ".to_owned(), None, None, 3, 10);
+        let q = json!({"query":"RFC 9110"});
+        assert!(
+            tool.execute(q.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("codex_model")
+        );
+        let mut config = zeroclaw_config::schema::WebSearchConfig {
+            codex_model: Some("model".into()),
+            ..Default::default()
+        };
+        let tool = tool.with_codex_config(&config, None);
+        assert!(
+            tool.execute(q.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("codex_auth_profile")
+        );
+        config.codex_auth_profile = Some("research".into());
+        let tool = tool.with_codex_config(&config, None);
+        assert!(
+            tool.execute(q)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("auth store")
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_search_relative_config_and_missing_profile_leave_action_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let relative = std::path::Path::new(".")
+            .join("synthetic-missing-store")
+            .join("config.toml");
+        let mut tool = WebSearchTool::new("codex".into(), None, None, 1, 1);
+        tool.config_path = relative;
+        let config = zeroclaw_config::schema::WebSearchConfig {
+            codex_model: Some("test-model".into()),
+            codex_auth_profile: Some("synthetic-missing".into()),
+            ..Default::default()
+        };
+        let budget = Arc::new(SecurityPolicy {
+            workspace_dir: dir.path().into(),
+            max_actions_per_hour: 1,
+            ..Default::default()
+        });
+        let tool = tool.with_codex_config(&config, None);
+        assert!(tool.config_path.is_absolute());
+        let tool = tool.rate_limited(budget.clone());
+        let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-codex-not-found")
+        );
+        budget
+            .reserve_action()
+            .expect("local rejection must not consume budget")
+            .commit();
+        let denied = tool.execute(json!({"query":"query"})).await.unwrap();
+        assert!(!denied.success);
+        assert!(denied.error.unwrap().contains("Rate limit exceeded"));
+    }
+
+    #[tokio::test]
+    async fn retained_codex_search_cannot_charge_either_profile_until_rebuilt() {
+        use zeroclaw_config::{live::LiveConfig, schema::Config};
+        let mut config = Config::default();
+        config.web_search.enabled = true;
+        config.web_search.search_provider = "codex".into();
+        config.web_search.codex_auth_profile = Some("b".into());
+        config.web_search.codex_model = Some("test".into());
+        let live = LiveConfig::new(config.clone());
+        let build = |cfg: &Config| {
+            WebSearchTool::new("codex".into(), None, None, 1, 1)
+                .with_codex_config(&cfg.web_search, Some(live.handle()))
+        };
+        let retained = build(&config);
+        let before = retained.with_codex_settings(|s| Ok(s.clone())).unwrap();
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        config.web_search.codex_auth_profile = Some("c".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        // Already prepared B and a fresh lookup through the retained tool both fail locally.
+        assert!(
+            retained
+                .admit_codex_dispatch(&before, budget.reserve_action().unwrap())
+                .is_err()
+        );
+        let err = retained
+            .execute(json!({"query":"synthetic"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-codex-reload")
+        );
+        let rebuilt = build(&config);
+        let after = rebuilt.with_codex_settings(|s| Ok(s.clone())).unwrap();
+        assert_eq!(after.profile.as_deref(), Some("c"));
+        assert!(
+            rebuilt
+                .admit_codex_dispatch(&before, budget.reserve_action().unwrap())
+                .is_err()
+        );
+        rebuilt
+            .admit_codex_dispatch(&after, budget.reserve_action().unwrap())
+            .unwrap();
+        assert!(budget.reserve_action().is_none());
+    }
+
+    #[test]
+    fn retained_codex_search_uses_published_selection_and_honors_revocation() {
+        use zeroclaw_config::{live::LiveConfig, schema::Config};
+        let mut config = Config::default();
+        config.web_search.search_provider = "codex".into();
+        config.web_search.enabled = true;
+        config.web_search.codex_model = Some("first".into());
+        config.web_search.codex_auth_profile = Some("one".into());
+        let live = LiveConfig::new(config.clone());
+        let tool = WebSearchTool::new("codex".into(), None, None, 1, 1)
+            .with_codex_config(&config.web_search, Some(live.handle()));
+        let settings = || tool.with_codex_settings(|current| Ok(current.clone()));
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        let admit = |prepared: &CodexSearchSettings| {
+            tool.admit_codex_dispatch(prepared, budget.reserve_action().unwrap())
+        };
+        let original = settings().unwrap();
+        config.web_search.codex_model = Some("second".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&original).is_err());
+        let rotated = settings().unwrap();
+        assert_eq!(rotated.model.as_deref(), Some("second"));
+        assert_eq!(rotated.profile.as_deref(), Some("one"));
+
+        // Changing just the limits also invalidates an already prepared request.
+        config.web_search.timeout_secs = 93;
+        config.web_search.max_results = 8;
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&rotated).is_err());
+        let updated = settings().unwrap();
+        assert_eq!(updated.timeout, Duration::from_secs(93));
+        assert_eq!(updated.max_results, 8);
+
+        config.web_search.enabled = false;
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&updated).is_err());
+        config.web_search.enabled = true;
+        config.web_search.search_provider = "searxng".into();
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&updated).is_err());
+        config.web_search.search_provider = "codex".into();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        admit(&settings().unwrap()).unwrap();
+        assert!(
+            budget.reserve_action().is_none(),
+            "only the admitted dispatch was charged"
+        );
+    }
 
     #[test]
     fn web_search_from_config_preserves_serply_override_state() {
@@ -3563,6 +4236,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_duckduckgo_results_decodes_html_entities() {
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
+        let html = r#"
+            <a class="result__a" href="https://example.com">Tom &amp; Jerry&#x27;s <b>Guide</b></a>
+            <a class="result__snippet">It&#x27;s a &quot;classic&quot; &lt;b&gt; tag</a>
+        "#;
+        let result = tool.parse_duckduckgo_results(html, "test").unwrap();
+        assert!(result.contains("1. Tom & Jerry's Guide"), "{result}");
+        assert!(result.contains("It's a \"classic\" <b> tag"), "{result}");
+        assert!(!result.contains("&amp;"), "{result}");
+    }
+
+    #[test]
     fn test_duckduckgo_block_detection_reports_forbidden_status() {
         let message = duckduckgo_block_message(reqwest::StatusCode::FORBIDDEN, false, false)
             .expect("403 responses should be classified as a DuckDuckGo block");
@@ -3748,7 +4434,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("403 should be reported as a DuckDuckGo block");
 
@@ -3771,7 +4457,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("500 should be reported as a non-block HTTP failure");
 
@@ -3809,7 +4495,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification redirects should be reported as a DuckDuckGo block");
 
@@ -3834,7 +4520,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("verification HTML should be reported as a DuckDuckGo block");
 
@@ -3863,7 +4549,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let err = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect_err("anomaly-modal page should be reported as a DuckDuckGo block");
 
@@ -3888,7 +4574,7 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+            .search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("normal empty result HTML should still parse");
 
@@ -4302,7 +4988,11 @@ mod tests {
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let message = tool
-            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "private query")
+            .search_duckduckgo_at(
+                DuckDuckGo,
+                &format!("{}/html/", server.uri()),
+                "private query",
+            )
             .await
             .expect_err("a page past the limit should be refused")
             .to_string();
@@ -6039,7 +6729,7 @@ mod tests {
         let client = tool
             .keenable_client()
             .expect("client builder should succeed without a proxy");
-        tool.search_keenable_with_client(&client, &server.uri(), "what is rust")
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
 
@@ -6219,7 +6909,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(
@@ -6247,6 +6937,140 @@ mod tests {
         assert_eq!(body["query"], "what is rust");
         assert_eq!(body["max_results"], 5);
         assert_eq!(body["snippet_max_length"], MAX_RESULT_CONTENT_CHARS);
+    }
+
+    #[test]
+    fn test_keenable_schema_exposes_optional_objective() {
+        let schema = keenable_tool(PathBuf::new(), false).parameters_schema();
+        assert_eq!(schema["required"], json!(["query"]));
+        assert_eq!(schema["properties"]["query"]["type"], "string");
+        assert_eq!(schema["properties"]["objective"]["type"], "string");
+        assert!(
+            schema["properties"]["objective"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("one to three sentences")),
+            "objective description should explain its expected shape: {schema}"
+        );
+    }
+
+    #[test]
+    fn test_non_keenable_schema_is_unchanged_without_objective() {
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query. Be specific for better results."
+                }
+            },
+            "required": ["query"]
+        });
+        for provider in ["duckduckgo", "brave", "deepseek", "firecrawl"] {
+            let tool = WebSearchTool::new(provider.to_string(), None, None, 5, 15);
+            assert_eq!(
+                tool.parameters_schema(),
+                expected,
+                "non-Keenable schema changed for {provider}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keenable_request_includes_objective_only_when_nonblank() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query": "what is rust",
+                "results": []
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[web_search]\n").unwrap();
+        let tool = keenable_tool(config_path, false);
+        let client = tool.keenable_client().unwrap();
+
+        tool.search_keenable_with_client(
+            &client,
+            &server.uri(),
+            "what is rust",
+            Some("  Explain Rust ownership to a new developer. Focus on borrow rules.  "),
+        )
+        .await
+        .expect("objective request should succeed against the mock");
+        tool.search_keenable_with_client(&client, &server.uri(), "what is rust", Some("   "))
+            .await
+            .expect("blank objective request should succeed against the mock");
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 2);
+        let with_objective: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(
+            with_objective["objective"],
+            "Explain Rust ownership to a new developer. Focus on borrow rules."
+        );
+        assert_eq!(with_objective["query"], "what is rust");
+        let without_objective: serde_json::Value =
+            serde_json::from_slice(&recorded[1].body).unwrap();
+        assert!(
+            without_objective.get("objective").is_none(),
+            "a blank objective must leave the Keenable request unchanged: {without_objective}"
+        );
+        assert_eq!(
+            without_objective,
+            json!({
+                "query": "what is rust",
+                "max_results": 5,
+                "snippet_max_length": MAX_RESULT_CONTENT_CHARS,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_keenable_request_ignores_objective_argument() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            "[web_search]\nsearch_provider = \"deepseek\"\ndeepseek_api_key = \"fixture-key\"\nmax_results = 2\n",
+        )
+        .unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        config.save().await.unwrap();
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tools/search"))
+            .and(header("authorization", "Bearer fixture-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"query": "rust", "count": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "First",
+                    "url": "https://example.com/one",
+                    "snippet": "First description"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = tool
+            .execute_with_deepseek_origin(
+                json!({"query": "rust", "objective": "Understand ownership"}),
+                &server.uri(),
+            )
+            .await
+            .unwrap();
+        assert!(result.success);
     }
 
     #[tokio::test]
@@ -6282,7 +7106,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let result = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect("request should succeed against the mock");
         assert!(result.contains("No results found"));
@@ -6329,7 +7153,7 @@ mod tests {
             .build()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &server.uri(), "what is rust")
+            .search_keenable_with_client(&client, &server.uri(), "what is rust", None)
             .await
             .expect_err("429 must surface as an error");
         let msg = err.to_string();
@@ -6499,7 +7323,7 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &origin.uri(), "what is rust")
+            .search_keenable_with_client(&client, &origin.uri(), "what is rust", None)
             .await
             .expect_err("a redirect must surface as a failure, not be followed");
         let msg = err.to_string();
@@ -6635,7 +7459,7 @@ mod tests {
             .keenable_client()
             .expect("client builder should succeed without a proxy");
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust")
+            .search_keenable_with_client(&client, &format!("http://{addr}"), "what is rust", None)
             .await
             .expect_err("a body past the cap must be rejected");
         let msg = err.to_string();
@@ -6666,7 +7490,12 @@ mod tests {
             .expect("client builder should succeed without a proxy");
 
         let err = tool
-            .search_keenable_with_client(&client, &format!("http://{address}"), "private query")
+            .search_keenable_with_client(
+                &client,
+                &format!("http://{address}"),
+                "private query",
+                None,
+            )
             .await
             .expect_err("a closed port must fail");
 
@@ -7582,7 +8411,7 @@ mod tests {
             .await;
 
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
-        tool.search_duckduckgo_at(&format!("{}/html/", server.uri()), "test")
+        tool.search_duckduckgo_at(DuckDuckGo, &format!("{}/html/", server.uri()), "test")
             .await
             .expect("mock should answer");
 
@@ -8756,8 +9585,10 @@ autom_api_key = "autom-from-disk"
 autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
 searchapi_api_key = "searchapi-from-disk"
+tinyfish_api_key = "tinyfish-from-disk"
 specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
+aimlapi_api_key = "aimlapi-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8793,8 +9624,10 @@ perplexity_api_key = "perplexity-from-disk"
             ("autom", required(tool.resolve_autom_engine_and_key())),
             ("sofya", required(tool.resolve_sofya_api_key())),
             ("searchapi", required(tool.resolve_searchapi_api_key())),
+            ("tinyfish", required(tool.resolve_tinyfish_api_key())),
             ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
+            ("aimlapi", required(tool.resolve_aimlapi_api_key())),
         ]
     }
 

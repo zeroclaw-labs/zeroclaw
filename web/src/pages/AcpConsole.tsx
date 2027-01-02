@@ -27,7 +27,7 @@ import {
   type AcpSessionUpdateParams,
   type JsonRpcId,
 } from '@/lib/acp';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { ThoughtChunkBuffer } from './acp-console/thought-stream';
 
 type ConsoleMessageKind = 'user' | 'assistant' | 'thought' | 'tool' | 'system';
@@ -769,7 +769,7 @@ function StatusTile({ label, value }: { label: string; value: string }) {
 
 // Calm per-kind treatment for transcript rows. The user turn carries a faint
 // accent tint; everything else sits on neutral surfaces keyed by tokens.
-const TRANSCRIPT_TONE: Record<ConsoleMessageKind, { labelKey: string; className: string }> = {
+const TRANSCRIPT_TONE: Record<ConsoleMessageKind, { labelKey: TranslationKey; className: string }> = {
   user: { labelKey: 'acp.role_you', className: 'bg-pc-accent/[0.06] border-pc-accent/25' },
   assistant: { labelKey: 'acp.role_agent', className: 'bg-pc-elevated border-pc-border' },
   thought: { labelKey: 'acp.role_thought', className: 'bg-pc-surface border-pc-border' },

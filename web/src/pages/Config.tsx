@@ -19,6 +19,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { suggestConfigAlias } from "../lib/configAlias";
 import { nextXmppPolicyKey } from "../lib/xmppPolicy";
 import {
   ApiError,
@@ -812,16 +813,6 @@ function ConfigAliasHelpBox() {
   );
 }
 
-function suggestConfigAlias(aliases: string[]): string {
-  const used = new Set(aliases);
-  if (!used.has("default")) return "default";
-  for (let i = 2; i < 100; i += 1) {
-    const candidate = `default_${i}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  return "default_100";
-}
-
 function validateConfigAlias(alias: string): string | null {
   if (/^(?!_)(?!.*__)(?!.*_$)[a-z0-9_]{1,63}$/.test(alias)) return null;
   return t("config.alias_validation_error");
@@ -881,8 +872,9 @@ function AliasListView({
     };
   }, [mapPath]);
 
+  const suggestedAlias = suggestConfigAlias(aliases);
   const submit = async () => {
-    const trimmed = newAlias.trim() || suggestConfigAlias(aliases);
+    const trimmed = newAlias.trim() || suggestedAlias;
     setAliasError(null);
     const validationError = validateConfigAlias(trimmed);
     if (validationError) {
@@ -966,7 +958,7 @@ function AliasListView({
               <input
                 type="text"
                 className="input-electric flex-1 px-3 py-1.5 text-sm"
-                placeholder={suggestConfigAlias(aliases)}
+                placeholder={suggestedAlias}
                 value={newAlias}
                 onChange={(e) => {
                   setNewAlias(e.target.value);

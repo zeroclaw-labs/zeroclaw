@@ -1,5 +1,6 @@
 //! Property helpers used by the `Configurable` derive macro and the `zeroclaw config` CLI.
 
+use crate::toml_read::{ReadError, from_toml_value};
 use crate::traits::{ConfigTab, CredentialSurfaceClass, PropFieldInfo, PropKind};
 
 pub fn route_hashmap_path<'a, 'k, I>(
@@ -367,6 +368,15 @@ pub fn make_prop_field(
     }
 }
 
+/// `source` written as TOML text and parsed back.
+///
+/// `toml::Value::try_from` is no substitute: it drops a field it cannot
+/// represent and lets the last of two equal keys win, where the text refuses
+/// both. The parser also bounds how deep a value may nest.
+fn through_toml_text<T: serde::Serialize>(source: &T) -> anyhow::Result<toml::Table> {
+    Ok(toml::from_str(&toml::to_string(source)?)?)
+}
+
 /// Get a property value via serde serialization.
 pub fn serde_get_prop<T: serde::Serialize>(
     target: &T,
@@ -406,7 +416,7 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
     empty_is_value: bool,
 ) -> anyhow::Result<()> {
     let serde_name = prop_name_to_serde_field(prefix, name)?;
-    let mut table: toml::Table = toml::from_str(&toml::to_string(target)?)?;
+    let mut table = through_toml_text(target)?;
     let clears_option = is_option
         && (value_str == crate::traits::UNSET_DISPLAY
             || value_str == SECRET_MASK
@@ -421,12 +431,13 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
         };
         table.insert(serde_name.clone(), parsed);
     }
-    let candidate: T = toml::from_str(&toml::to_string(&table)?)?;
+    let candidate: T = from_toml_value(toml::Value::Table(through_toml_text(&table)?))
+        .map_err(ReadError::into_toml_error)?;
     // A finite `f64` can still overflow a narrower field (`f32`) when it is
     // deserialized, which stores infinity. Refuse it as `parse_prop_value`
     // refuses non-finite text, and keep the value already set.
     if kind == PropKind::Float {
-        let stored: toml::Table = toml::from_str(&toml::to_string(&candidate)?)?;
+        let stored = through_toml_text(&candidate)?;
         if let Some(toml::Value::Float(v)) = stored.get(&serde_name)
             && !v.is_finite()
         {
@@ -1205,6 +1216,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrow.threshold, f32::MAX);
+    }
+
+    /// A struct that cannot be written out whole is left as it was, whichever
+    /// field is being set.
+    #[test]
+    fn serde_set_prop_refuses_a_struct_it_would_lose_part_of() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Settings {
+            enabled: bool,
+            #[serde(default)]
+            items: Vec<Option<String>>,
+            name: String,
+            #[serde(flatten)]
+            rest: std::collections::BTreeMap<String, String>,
+        }
+        let settings = |items: &[Option<&str>], extra: &str| Settings {
+            enabled: false,
+            items: items.iter().map(|item| item.map(String::from)).collect(),
+            name: "original".to_string(),
+            rest: [(extra.to_string(), "replacement".to_string())].into(),
+        };
+        let enable = |settings: &mut Settings| {
+            let kind = PropKind::Bool;
+            serde_set_prop(settings, "", "enabled", "true", kind, false, false)
+        };
+
+        let mut whole = settings(&[Some("keep")], "other");
+        enable(&mut whole).unwrap();
+        assert!(whole.enabled);
+
+        let mut unset_item = settings(&[Some("keep"), None], "other");
+        enable(&mut unset_item).unwrap_err();
+        assert!(!unset_item.enabled);
+        assert_eq!(unset_item.items, [Some("keep".to_string()), None]);
+
+        let mut same_key_twice = settings(&[], "name");
+        enable(&mut same_key_twice).unwrap_err();
+        assert!(!same_key_twice.enabled);
+        assert_eq!(same_key_twice.name, "original");
+    }
+
+    #[test]
+    fn set_prop_refusal_is_a_toml_error() {
+        let mut config = crate::schema::Config::default();
+        let error = config.set_prop("gateway.port", "65536").unwrap_err();
+        let error = error.downcast_ref::<toml::de::Error>().unwrap();
+        assert_eq!(
+            error.message(),
+            "invalid value: integer `65536`, expected u16"
+        );
+        assert!(error.to_string().contains("in `port`"), "{error}");
+    }
+
+    #[test]
+    fn set_prop_refuses_a_value_nested_deeper_than_a_config_file_may_be() {
+        let rules = |depth: usize| {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            format!(r#"[{{"hint":"fast","extra":{open}0{close}}}]"#)
+        };
+        let mut config = crate::schema::Config::default();
+        config
+            .set_prop("query_classification.rules", &rules(81))
+            .unwrap_err();
+        assert!(config.query_classification.rules.is_empty());
+        config
+            .set_prop("query_classification.rules", &rules(20))
+            .unwrap();
+        assert_eq!(config.query_classification.rules.len(), 1);
     }
 
     #[test]

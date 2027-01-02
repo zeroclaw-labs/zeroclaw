@@ -55,9 +55,9 @@ pub use outcome::MalformedToolProtocolExhausted;
 #[doc(hidden)]
 pub use outcome::current_model_switch_state;
 pub use outcome::{
-    ContextWindowExceeded, SystemPromptFloorExceedsBudget, append_safeguard_fallback_notice,
-    context_window_exceeded_from_error, is_semantic_empty_terminal_completion,
-    semantic_empty_terminal_completion_message, terminal_completion_error_message,
+    ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
+    is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
+    terminal_completion_error_message,
 };
 pub use outcome::{
     ModelSwitchCallback, ModelSwitchRequested, ServedRoute, ServedRouteSink, ToolLoopCancelled,
@@ -108,18 +108,37 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_api::ingress::{IngressContext, IngressDecision, Transport};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
+
+/// Position of an engine-injected recalled-memory block within the target
+/// user message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    #[default]
+    Prefix,
+    Suffix,
+}
 
 /// The injector's exact raw-history position, carried through prefix trims.
 #[derive(Clone)]
 pub struct MemoryPreamble {
     pub preamble: String,
     pub index: usize,
+    pub placement: MemoryPlacement,
 }
 
-fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
+impl MemoryPreamble {
+    pub fn strip_from<'a>(&self, content: &'a str) -> &'a str {
+        match self.placement {
+            MemoryPlacement::Prefix => content.strip_prefix(&self.preamble).unwrap_or(content),
+            MemoryPlacement::Suffix => content.strip_suffix(&self.preamble).unwrap_or(content),
+        }
+    }
+}
+
+pub(super) fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
     (
         history.len(),
         history
@@ -130,7 +149,7 @@ fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool
     )
 }
 
-fn remap_memory_after_trim(
+pub(super) fn remap_memory_after_trim(
     injected: &mut Option<MemoryPreamble>,
     before: (usize, usize, bool),
     history: &[ChatMessage],
@@ -164,14 +183,14 @@ pub(crate) fn retained_context_snapshot(
         breadcrumb,
         injected
             .as_ref()
-            .map(|target| (target.preamble.as_str(), target.index)),
+            .map(|target| (target.preamble.as_str(), target.index, target.placement)),
     )
 }
 
 pub(crate) fn retained_context_snapshot_with_memory(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: Option<(&str, usize, MemoryPlacement)>,
 ) -> zeroclaw_api::agent::RetainedContextSnapshot {
     zeroclaw_api::agent::RetainedContextSnapshot {
         // Reuse the Agent's canonical replay path so native tool calls/results
@@ -180,8 +199,10 @@ pub(crate) fn retained_context_snapshot_with_memory(
         retained_messages: injected
             .map_or_else(
                 || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                |(preamble, index, placement)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(
+                        history, preamble, index, placement,
+                    )
                 },
             )
             .into_iter()
@@ -1405,17 +1426,16 @@ fn context_window_exceeded_error(
     .into()
 }
 
-/// Refuse a request whose non-droppable floor — the system messages plus the
-/// native tool definitions serialized into the same provider request —
-/// already meets or exceeds the operator's context budget. The warning event
-/// keeps its historical `context_floor_exceeds_budget` key — dashboards and
-/// the incident trace match on it — but the turn now fails closed instead of
-/// dispatching.
-fn context_floor_budget_exceeded_error(
+/// Report a request whose non-droppable floor (the system messages plus the
+/// native tool definitions serialized into the same provider request) already
+/// meets or exceeds the context budget. The budget is a history-trimming
+/// target, not a request limit, so the request is still sent when it fits the
+/// model window; what the operator loses is older turns, and this says why.
+fn record_context_floor_over_budget(
     (provider_name, model): (&str, &str),
     system_floor: usize,
     budget: usize,
-) -> anyhow::Error {
+) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
@@ -1423,23 +1443,18 @@ fn context_floor_budget_exceeded_error(
         model_provider = %provider_name,
     );
     let _guard = span.entered();
-    let error = SystemPromptFloorExceedsBudget {
-        system_floor_tokens: system_floor,
-        context_token_budget: budget,
-    };
     ::zeroclaw_log::record!(
         WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_category(::zeroclaw_log::EventCategory::Agent)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(::serde_json::json!({
                 "system_floor": system_floor,
                 "budget": budget,
                 "error_key": "context_floor_exceeds_budget",
             })),
-        error.remediation()
+        crate::agent::history::context_floor_remediation(system_floor, budget)
     );
-    error.into()
 }
 
 struct PreDispatchTrimResult {
@@ -1470,6 +1485,39 @@ fn record_tool_context_collapse(
             keep_prior_turns.saturating_add(1)
         )
     );
+}
+
+/// Model-facing feedback for a withheld reply. The rejected text never enters
+/// history, so this is the only place the model learns what happened. When the
+/// payload named known tools it says which ones and that none of them ran, so a
+/// refusal cannot be mistaken for a completed action; otherwise it keeps the
+/// generic parse wording. Models without native tool calling do issue calls as
+/// text, so the wording names the format, never text as such, as the reason.
+fn tool_call_rejection_feedback(tools: &[String]) -> String {
+    if tools.is_empty() {
+        return format!(
+            "{}\n\
+             Your previous response looked like an internal tool-call protocol payload, \
+             but ZeroClaw could not parse it into a valid tool call, so nothing was \
+             executed. Use the supported tool-call schema, or answer in natural language \
+             if no tool is needed.",
+            crate::agent::history_trim::TOOL_CALL_PARSE_ERROR_PREFIX
+        );
+    }
+    let names = tools
+        .iter()
+        .map(|tool| format!("`{tool}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{}\n\
+         Your previous response was withheld: it contained a call to {names} that was not \
+         in the supported tool-call format, so {names} did not run and nothing it would \
+         have produced exists. If you need the tool, issue the call again in the supported \
+         tool-call format with no surrounding prose; otherwise answer in natural language. \
+         Do not tell the user the action was done.",
+        crate::agent::history_trim::TOOL_CALL_NOT_EXECUTED_PREFIX
+    )
 }
 
 fn record_reported_budget_trim(
@@ -2158,19 +2206,23 @@ async fn run_tool_call_loop_impl<'a>(
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+    let ingress = p.ingress.clone();
+    zeroclaw_api::TOOL_LOOP_INGRESS
         .scope(
-            store,
-            zeroclaw_providers::with_video_read_policy(
-                policy,
-                Box::pin(run_tool_call_loop_scoped(
-                    p,
-                    initial_ingress,
-                    seed_reported_usage,
-                    repetition_guard,
-                    evidence,
-                    bridge_profile_effort,
-                )),
+            Some(ingress),
+            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                store,
+                zeroclaw_providers::with_video_read_policy(
+                    policy,
+                    Box::pin(run_tool_call_loop_scoped(
+                        p,
+                        initial_ingress,
+                        seed_reported_usage,
+                        repetition_guard,
+                        evidence,
+                        bridge_profile_effort,
+                    )),
+                ),
             ),
         )
         .await
@@ -2243,6 +2295,7 @@ async fn run_tool_call_loop_scoped<'a>(
         tools_registry,
         observer,
         silent,
+        live_sop_interactive,
         approval,
         security,
         multimodal_config,
@@ -2288,6 +2341,9 @@ async fn run_tool_call_loop_scoped<'a>(
     if let Some(evidence) = evidence {
         evidence.begin_turn(turn_id);
     }
+    // The single-shot loop mints this id once per invocation, outside
+    // tool rounds and model switches. Never synthesize a chat session.
+    let cron_turn = (ingress.origin == zeroclaw_api::ingress::TurnOrigin::Cron).then_some(turn_id);
 
     let ingress_policy_cfg = IngressPolicy::default();
 
@@ -2401,6 +2457,14 @@ async fn run_tool_call_loop_scoped<'a>(
     let mut saved_context = None;
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
+        // Channel turns keep stable timestamped user content ahead of volatile
+        // turn-only context so exact-prefix caches match the persisted user
+        // turn on subsequent requests without persisting recalled memory.
+        let placement = if matches!(ingress.origin, zeroclaw_api::ingress::TurnOrigin::Channel) {
+            MemoryPlacement::Suffix
+        } else {
+            MemoryPlacement::Prefix
+        };
         if let crate::agent::memory_inject::InjectPolicy::Inject {
             exclude_conversation,
         } = crate::agent::memory_inject::resolve_inject_policy(
@@ -2408,6 +2472,13 @@ async fn run_tool_call_loop_scoped<'a>(
             has_session,
             turn_memory.suppress,
         ) && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
+            // Idempotence: a model-switch retry re-enters the engine with the
+            // same history; the memory block must not stack.
+            && injected_memory_preamble.is_none()
+            && (placement == MemoryPlacement::Suffix
+                || !turn_state.history[last_user_idx]
+                    .content
+                    .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN))
         {
             if turn_memory.cfg.limit > 0 {
                 saved_context = match turn_memory.handle.saved_context(None).await {
@@ -2428,35 +2499,43 @@ async fn run_tool_call_loop_scoped<'a>(
                     }
                 };
             }
-            // A model-switch retry can already have the ordinary recall preamble.
-            if !turn_state.history[last_user_idx]
-                .content
-                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
-            {
-                let scopes: Vec<Option<&str>> =
-                    turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
-                let context = crate::agent::memory_inject::render_memory_context(
-                    turn_memory.handle,
-                    observer,
-                    &turn_memory.query,
-                    &scopes,
-                    &turn_memory.cfg,
-                    exclude_conversation,
-                    TurnMeta {
-                        agent_alias,
-                        parent_agent_alias,
-                        turn_id,
-                        channel_name,
-                    },
-                )
-                .await;
-                if !context.is_empty() {
-                    let existing = &turn_state.history[last_user_idx].content;
-                    turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                    *injected_memory_preamble = Some(MemoryPreamble {
-                        preamble: context,
-                        index: last_user_idx,
-                    });
+            let scopes: Vec<Option<&str>> =
+                turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
+            let context = crate::agent::memory_inject::render_memory_context(
+                turn_memory.handle,
+                observer,
+                &turn_memory.query,
+                &scopes,
+                &turn_memory.cfg,
+                exclude_conversation,
+                TurnMeta {
+                    agent_alias,
+                    parent_agent_alias,
+                    turn_id,
+                    channel_name,
+                },
+            )
+            .await;
+            if !context.is_empty() {
+                let existing = &turn_state.history[last_user_idx].content;
+                match placement {
+                    MemoryPlacement::Prefix => {
+                        turn_state.history[last_user_idx].content = format!("{context}{existing}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: context,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
+                    MemoryPlacement::Suffix => {
+                        let suffix = format!("\n\n{}", context.trim_end());
+                        turn_state.history[last_user_idx].content = format!("{existing}{suffix}");
+                        *injected_memory_preamble = Some(MemoryPreamble {
+                            preamble: suffix,
+                            index: last_user_idx,
+                            placement,
+                        });
+                    }
                 }
             }
         }
@@ -2484,12 +2563,26 @@ async fn run_tool_call_loop_scoped<'a>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recovery_call_hash()
         });
+    // A note stays pending until a reply to a request that carried it is
+    // accepted, or the final summary carried it. The guard holds it too, for a
+    // run that ends before that, such as one that yields to steering.
+    let mut loop_note = history_window::join_loop_notes(
+        repetition_guard
+            .filter(|_| pacing.loop_detection_enabled)
+            .and_then(|guard| {
+                guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .undelivered_advice()
+            }),
+    );
     let mut loop_detector = crate::agent::loop_detector::LoopDetector::new(
         crate::agent::loop_detector::LoopDetectorConfig {
             enabled: pacing.loop_detection_enabled && repetition_guard.is_none(),
             window_size: pacing.loop_detection_window_size,
             max_repeats: pacing.loop_detection_max_repeats,
             no_progress_min_calls: pacing.loop_detection_no_progress_min_calls,
+            ping_pong_min_cycles: pacing.loop_detection_ping_pong_min_cycles,
         },
     );
 
@@ -2519,6 +2612,11 @@ async fn run_tool_call_loop_scoped<'a>(
         session_prompt_approval_required,
         channel_name,
         channel_reply_target,
+        channel_alias: match &ingress.transport {
+            Transport::Channel { alias, .. } => Some(alias.as_str()),
+            _ => None,
+        },
+        channel_thread_ts: ingress.thread_ts.as_deref(),
         cancellation_token: cancellation_token.as_ref(),
         on_delta: on_delta.as_ref(),
         event_tx: event_tx.as_ref(),
@@ -2699,6 +2797,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         turn_id,
                         config.is_none_or(|c| c.channels.session_prompts_enabled),
                     );
+                    let mut note_carried = false;
                     let summary_call = finish_after_max_iterations(
                         injected_memory_preamble,
                         model_provider,
@@ -2740,12 +2839,19 @@ async fn run_tool_call_loop_scoped<'a>(
                             keep_prior_turns: keep_tool_context_turns,
                             known_tools: &known_tool_names,
                         },
+                        loop_note.as_deref().zip(Some(&mut note_carried)),
                     );
                     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
                         bridge_profile_effort,
-                        Box::pin(summary_call),
+                        zeroclaw_providers::dispatch::scope_cron_turn(
+                            cron_turn,
+                            Box::pin(summary_call),
+                        ),
                     )
                     .await;
+                    if summary_result.is_ok() && note_carried {
+                        repetition::mark_advice_delivered(repetition_guard);
+                    }
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
                     return summary_result;
                 }
@@ -2914,6 +3020,14 @@ async fn run_tool_call_loop_scoped<'a>(
                 .iter()
                 .zip(pre_hook_messages.iter())
                 .all(|(a, b)| a.role == b.role && a.content == b.content);
+        // Added after the hook ran, so an edit the hook makes to a message can
+        // neither cut the note off nor look like a structural change, and before
+        // the suffix is taken, so a trim rebuilds the request with the note.
+        let carries_loop_note = history_window::append_loop_note(
+            &mut provider_request_messages,
+            hook_appended_suffix_only.then_some(pre_hook_messages.len()),
+            loop_note.as_deref(),
+        );
         let hook_suffix = if hook_appended_suffix_only {
             provider_request_messages[pre_hook_messages.len()..].to_vec()
         } else {
@@ -3067,36 +3181,17 @@ async fn run_tool_call_loop_scoped<'a>(
             let system_floor =
                 crate::agent::history::estimate_system_floor_tokens(&provider_request_messages)
                     + tool_schema_tokens;
-            // Hard stop: when the non-droppable floor (system messages plus
-            // native tool schemas) meets or exceeds the context budget, no
-            // history trim can bring the request under it, so the request
-            // must not reach the provider (the warning-only predecessor of
-            // this gate sent a 563K-char system prompt to a live conversation
-            // on 2026-10-20). The refusal is a typed turn error, not a panic,
-            // so callers can deliver the remediation.
-            //
-            // The refusal is raised only when the operator budget is the
-            // binding constraint (`budget < model capacity`): when the budget
-            // reaches model capacity (an explicit budget clamped by the
-            // route's window, or the legacy default clamped the same way),
-            // the capacity check below refuses the identical request with
-            // `ContextWindowExceeded`. That error carries the window's
-            // provenance, so its remediation names a larger model window
-            // only when the window is configured capacity — when it is the
-            // unconfigured-model compatibility stub (possibly raised to the
-            // budget), the refusal instead names `max_context_tokens`,
-            // which is the remediation that actually helps.
-            if context_token_budget < model_context_window
-                && !crate::agent::history::system_floor_within_budget(
-                    system_floor,
-                    context_token_budget,
-                )
-            {
-                return Err(context_floor_budget_exceeded_error(
+            // No history trim can bring such a request under the budget. It
+            // is still dispatched when it fits the model window: shipped
+            // presets and saved profiles set budgets below the default tool
+            // set, and refusing here would refuse their every turn. A request
+            // the model cannot take is refused by the capacity check below.
+            if system_floor >= context_token_budget {
+                record_context_floor_over_budget(
                     (active_model_provider_name, provider_request_model),
                     system_floor,
                     context_token_budget,
-                ));
+                );
             }
         }
 
@@ -3557,6 +3652,7 @@ async fn run_tool_call_loop_scoped<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
+            &iteration_tool_specs.known_tool_names,
         );
         let ProviderCallOutcome {
             chat_result,
@@ -3568,7 +3664,7 @@ async fn run_tool_call_loop_scoped<'a>(
             image_recovery_succeeded,
         } = zeroclaw_providers::dispatch::scope_profile_effort(
             bridge_profile_effort,
-            Box::pin(provider_call),
+            zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(provider_call)),
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -3671,6 +3767,7 @@ async fn run_tool_call_loop_scoped<'a>(
             assistant_history_content,
             native_tool_calls,
             parse_issue_detected,
+            parse_issue_tools,
             protocol_suppressed,
             response_streamed_live,
             reported_input_tokens,
@@ -3696,6 +3793,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.assistant_history_content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
+                    interpreted.parse_issue_tools,
                     streamed_protocol_suppressed,
                     streamed_live_deltas,
                     interpreted.input_tokens,
@@ -3730,15 +3828,21 @@ async fn run_tool_call_loop_scoped<'a>(
                 // A stream that died after caller-visible output: persist the
                 // partial with the interruption marker so wrappers/channels
                 // can commit what the consumer already saw.
-                if let Some(interrupted) = e.downcast_ref::<outcome::StreamInterruptedAfterOutput>()
-                    && !interrupted.partial_text.is_empty()
+                let mut e = e;
+                if let Some(interrupted) = e.downcast_mut::<outcome::StreamInterruptedAfterOutput>()
                 {
-                    let msg = ChatMessage::assistant(format!(
-                        "{}\n\n{}",
-                        interrupted.partial_text,
-                        crate::i18n::get_required_cli_string("turn-stream-interrupted")
-                    ));
-                    turn_state.push_dual(msg);
+                    // Prompt-only tools do not appear in the native request or
+                    // stream guard. Use the iteration's full tool projection
+                    // for recovery advice without changing provider exposure.
+                    interrupted.check_tool_effects |= !iteration_tool_specs.tool_specs.is_empty();
+                    if !interrupted.partial_text.is_empty() {
+                        let msg = ChatMessage::assistant(format!(
+                            "{}\n\n{}",
+                            interrupted.partial_text,
+                            crate::i18n::get_required_cli_string("turn-stream-interrupted")
+                        ));
+                        turn_state.push_dual(msg);
+                    }
                 }
                 // Same for a user cancel after visible streamed output —
                 // the pre-consolidation streaming engine committed the
@@ -3878,13 +3982,7 @@ async fn run_tool_call_loop_scoped<'a>(
             if malformed_tool_protocol_retries <= MAX_MALFORMED_TOOL_PROTOCOL_RETRIES {
                 // This is model feedback, not a tool result: malformed protocol
                 // output has no valid tool_call_id to attach a role=tool message to.
-                let msg = ChatMessage::user(format!(
-                    "{}\n\
-                     Your previous response looked like an internal tool-call protocol payload, \
-                     but ZeroClaw could not parse it into a valid tool call. Use the supported \
-                     tool-call schema, or answer in natural language if no tool is needed.",
-                    crate::agent::history_trim::RUNTIME_FEEDBACK_PREFIXES[0]
-                ));
+                let msg = ChatMessage::user(tool_call_rejection_feedback(&parse_issue_tools));
                 turn_state.push_dual(msg);
                 continue;
             }
@@ -3903,6 +4001,11 @@ async fn run_tool_call_loop_scoped<'a>(
             let msg = ChatMessage::assistant(fallback.to_string());
             turn_state.push_dual(msg);
             return Err(outcome::MalformedToolProtocolExhausted.into());
+        }
+
+        if carries_loop_note {
+            loop_note = None;
+            repetition::mark_advice_delivered(repetition_guard);
         }
 
         // Earlier physical leaves are rejected routing/retry work. The final
@@ -4166,18 +4269,20 @@ async fn run_tool_call_loop_scoped<'a>(
         }
 
         // ── Progress: LLM responded ─────────────────────────────
-        // Emitted AFTER the narration relay above: draft updaters flush on
-        // Status boundaries, and flushing before the turn's narration Text is
-        // queued would deliver the pre-tool message a boundary late for
-        // multi_message channels.
+        // Emitted AFTER the narration relay above. The narration boundary and
+        // optional status line are separate events: suppressing status text
+        // must not move the completed pre-tool narration to a later boundary
+        // on multi_message channels.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+            let _ = tx.send(StreamDelta::NarrationBoundary).await;
+            if let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            ) {
+                let _ = tx.send(StreamDelta::Status(status)).await;
+            }
         }
 
         // A cancel that lands while a call waits for approval ends preparation
@@ -4235,6 +4340,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 excluded_tools,
                 model_switch_callback: model_switch_callback.as_ref(),
                 approval: ctx.approval,
+                interactive_authorization: false,
             };
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
@@ -4327,6 +4433,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_parallel(
                     &executable_calls,
@@ -4347,6 +4456,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_sequential(
                     &executable_calls,
@@ -4456,6 +4568,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 pacing.loop_detection_max_repeats,
             );
             warned_call = guard.recovery_call_hash();
+            loop_note = history_window::join_loop_notes(guard.undelivered_advice());
             disposition
         } else {
             repetition::RepetitionDisposition::default()
@@ -4507,7 +4620,6 @@ async fn run_tool_call_loop_scoped<'a>(
         let collected = collect_tool_results(
             &ordered_results,
             &detection_calls,
-            turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
             max_tool_result_chars,
@@ -4537,6 +4649,12 @@ async fn run_tool_call_loop_scoped<'a>(
         });
 
         if let Ok(collected) = &collected {
+            loop_note = history_window::join_loop_notes(
+                loop_note
+                    .take()
+                    .into_iter()
+                    .chain(collected.loop_notes.iter().cloned()),
+            );
             turn_state.append_tool_round(
                 assistant_history_content,
                 &native_tool_calls,
@@ -4626,8 +4744,6 @@ async fn run_tool_call_loop_scoped<'a>(
             accumulated_display_text.push_str(&visible_reason);
             if repetition_disposition.close {
                 closeout_reply = Some(reason);
-            } else {
-                turn_state.push_dual(ChatMessage::system(reason));
             }
         }
 
@@ -4648,6 +4764,11 @@ async fn run_tool_call_loop_scoped<'a>(
                 tools_registry,
                 observer,
                 silent,
+                // The entry posture of the enclosing turn is carried by the
+                // driver input (`live_sop_interactive`), declared so a
+                // cross-agent SOP step's fresh MCP connections inherit the
+                // human-ownership decision rather than probing the TTY.
+                live_sop_interactive,
                 approval,
                 security,
                 multimodal_config,
@@ -4667,6 +4788,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 knobs,
                 channel_name,
                 channel_reply_target,
+                &ingress.transport,
                 cancellation_token.clone(),
                 on_delta.clone(),
                 shared_budget.as_ref().map(ExecutionTreeBudget::child),
@@ -4725,6 +4847,7 @@ async fn run_tool_call_loop_scoped<'a>(
         turn_id,
         config.is_none_or(|c| c.channels.session_prompts_enabled),
     );
+    let mut note_carried = false;
     let summary_call = finish_after_max_iterations(
         injected_memory_preamble,
         model_provider,
@@ -4766,12 +4889,16 @@ async fn run_tool_call_loop_scoped<'a>(
             keep_prior_turns: keep_tool_context_turns,
             known_tools: &known_tool_names,
         },
+        loop_note.as_deref().zip(Some(&mut note_carried)),
     );
     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
         bridge_profile_effort,
-        Box::pin(summary_call),
+        zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(summary_call)),
     )
     .await;
+    if summary_result.is_ok() && note_carried {
+        repetition::mark_advice_delivered(repetition_guard);
+    }
     *history_has_trim_breadcrumb = turn_state.crumb_present;
     summary_result
 }
@@ -5020,13 +5147,19 @@ pub(crate) async fn assemble_owned_execution(
         parent_approval,
         memory_owner,
         None,
+        false,
     )
     .await
 }
 
 /// [`assemble_owned_execution`] with the step agent's memory, provider and any
 /// source-supplied tools obtained from `capabilities`, and its provider
-/// resolved for `principal`, the enclosing turn's.
+/// resolved for `principal`, the enclosing turn's. The extra `interactive`
+/// parameter is an explicit entry-declared posture (see
+/// `ScopedAssembly::interactive`); the `too_many_arguments` allow matches the
+/// sibling `run*` entries this mirrors rather than folding the flag into an
+/// unrelated bool.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn assemble_owned_execution_with_capabilities(
     config: &zeroclaw_config::schema::Config,
@@ -5039,6 +5172,9 @@ pub async fn assemble_owned_execution_with_capabilities(
     parent_approval: Option<&crate::approval::ApprovalManager>,
     memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
     execution_admission: Option<AgentExecutionAdmission>,
+    // Entry-declared interactivity (see `ScopedAssembly::interactive`): only
+    // the foreground run paths pass true; unattended surfaces pass false.
+    interactive: bool,
 ) -> Result<OwnedAgentExecution> {
     if let Some(admission) = execution_admission.as_ref() {
         admission.revalidate().map_err(|error| {
@@ -5140,6 +5276,7 @@ pub async fn assemble_owned_execution_with_capabilities(
     // live daemon holds exclusively.
     let assembled = crate::tools::scoped::ScopedToolRegistry::assemble_prepared(
         crate::tools::scoped::ScopedAssembly {
+            interactive,
             config,
             agent_alias: alias,
             security: &security,
@@ -5319,6 +5456,10 @@ pub async fn drive_live_sop_actions(
     tools_registry: &crate::tools::scoped::ScopedToolRegistry,
     observer: &dyn crate::observability::Observer,
     silent: bool,
+    // Entry-declared interactivity for any MCP registry a cross-agent SOP
+    // step re-assembles here, carried from the enclosing turn's input (see
+    // `ResolvedIo::live_sop_interactive`); unattended surfaces carry false.
+    live_sop_interactive: bool,
     approval: Option<&crate::approval::ApprovalManager>,
     // The enclosing agent's filesystem policy, threaded from the turn loop's
     // execution context. Same-agent nested SOP steps run under it; a
@@ -5354,6 +5495,9 @@ pub async fn drive_live_sop_actions(
     knobs: &LoopKnobs,
     channel_name: &str,
     channel_reply_target: Option<&str>,
+    // The enclosing turn's transport: a step's cron job announces to the
+    // conversation that started the turn.
+    transport: &Transport,
     cancellation_token: Option<CancellationToken>,
     on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     shared_budget: Option<ExecutionTreeBudget>,
@@ -5485,6 +5629,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5500,6 +5645,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5788,6 +5934,7 @@ pub async fn drive_live_sop_actions(
                                             tools_registry: eff_registry,
                                             observer,
                                             silent,
+                                            live_sop_interactive,
                                             approval: eff_approval,
                                             // Same-agent steps run under the
                                             // enclosing agent's policy; a
@@ -5880,7 +6027,10 @@ pub async fn drive_live_sop_actions(
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
-                                    ingress: IngressContext::sub_turn(),
+                                    ingress: IngressContext {
+                                        transport: transport.clone(),
+                                        ..IngressContext::derived_or_sub_turn()
+                                    },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
                                     // observer/receipt/OTel records for the
@@ -8003,6 +8153,8 @@ mod active_route_context_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
+            channel_thread_ts: None,
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
         let response = ChatResponse {
@@ -8013,6 +8165,7 @@ mod active_route_context_tests {
                 output_tokens: Some(100),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -8367,6 +8520,7 @@ vision_model_provider = "custom.vision"
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: &tools_registry,
                     observer: &observer,
                     silent: true,
@@ -9359,6 +9513,7 @@ mod sop_step_reassembly_tests {
                             temperature: None,
                         },
                         ResolvedIo {
+                            live_sop_interactive: false,
                             tools_registry: &tools,
                             observer: &crate::observability::NoopObserver,
                             silent: true,
@@ -9990,6 +10145,7 @@ mod sop_step_reassembly_tests {
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: tools,
                     observer: &observer,
                     silent: true,
@@ -11070,6 +11226,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -11224,6 +11381,7 @@ mod tool_lifecycle_abandonment_tests {
             parent_agent_alias: None,
             sop_reassembly: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -11625,6 +11783,208 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
+    async fn a_loop_note_survives_request_hooks_with_and_without_a_trim() {
+        use crate::hooks::{HookHandler, HookResult, HookRunner};
+
+        struct Recording(ScriptedProvider, Mutex<Vec<Vec<ChatMessage>>>);
+
+        impl zeroclaw_api::attribution::Attributable for Recording {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&self.0)
+            }
+            fn alias(&self) -> &str {
+                "Recording"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for Recording {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("done".into())
+            }
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                self.1.lock().unwrap().push(request.messages.to_vec());
+                self.0.chat(request, model, temperature).await
+            }
+        }
+
+        const LIMIT: usize = 64;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Hook {
+            CapResults,
+            AddUser,
+            AddSystem,
+            AddAssistant,
+        }
+
+        #[async_trait::async_trait]
+        impl HookHandler for Hook {
+            fn name(&self) -> &str {
+                "request-hook"
+            }
+            async fn before_llm_call(
+                &self,
+                messages: &mut Vec<ChatMessage>,
+                _model: &mut String,
+            ) -> HookResult<()> {
+                match self {
+                    Hook::CapResults => {
+                        // Drop whatever follows the final summary prompt, too.
+                        let end = crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX;
+                        for message in messages.iter_mut().filter(|m| m.role == "user") {
+                            if let Some(at) = message.content.find(end) {
+                                message.content.truncate(at + end.len());
+                            }
+                        }
+                        for message in messages.iter_mut().filter(|m| m.role == "tool") {
+                            let mut result: serde_json::Value =
+                                serde_json::from_str(&message.content).unwrap();
+                            let text = result["content"].as_str().unwrap();
+                            if text.len() > LIMIT {
+                                result["content"] = text[..LIMIT].into();
+                                message.content = result.to_string();
+                            }
+                        }
+                    }
+                    Hook::AddUser => messages.push(ChatMessage::user("hook context")),
+                    Hook::AddSystem => messages.push(ChatMessage::system("hook context")),
+                    Hook::AddAssistant => messages.push(ChatMessage::assistant("hook context")),
+                }
+                HookResult::Continue(())
+            }
+        }
+
+        // Each result is exactly as long as the hook allows. The loop adds the
+        // channel to the arguments the tool echoes.
+        let result =
+            |text: String| serde_json::json!({ "channel": "cli", "text": text }).to_string();
+        let text = "x".repeat(LIMIT - result(String::new()).len());
+        let args = serde_json::json!({ "text": text }).to_string();
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "poll".into(),
+        })]);
+        let specs: Vec<_> = registry.iter().map(|tool| tool.spec()).collect();
+        let schema_tokens = crate::agent::history::estimate_tool_schema_tokens(&specs);
+        // Two rounds end in an ordinary request with the note, three in the final
+        // summary, where the summary prompt carries it.
+        for (hook, rounds, carrier) in [
+            (Hook::CapResults, 2, "tool"),
+            (Hook::AddUser, 2, "tool"),
+            (Hook::AddSystem, 2, "tool"),
+            (Hook::AddAssistant, 2, "tool"),
+            (Hook::CapResults, 3, "user"),
+            (Hook::AddUser, 3, "user"),
+            (Hook::AddSystem, 3, "user"),
+            (Hook::AddAssistant, 3, "user"),
+        ] {
+            let pacing = zeroclaw_config::schema::PacingConfig {
+                loop_detection_max_repeats: rounds,
+                ..Default::default()
+            };
+            let mut budget = 0;
+            for trims in [false, true] {
+                let mut runner = HookRunner::new();
+                runner.register(Box::new(hook));
+                let call = |n: usize| ChatResponse {
+                    tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                        id: format!("c{n}"),
+                        name: "poll".into(),
+                        arguments: args.clone(),
+                        extra_content: None,
+                    }],
+                    text: None,
+                    ..text_response()
+                };
+                let provider = Recording(
+                    ScriptedProvider {
+                        responses: Mutex::new((0..rounds).map(call).collect()),
+                        calls: Mutex::new(0),
+                    },
+                    Mutex::default(),
+                );
+                let mut history = vec![
+                    ChatMessage::system("system"),
+                    // What a turn that reached its limit leaves behind. The
+                    // final summary below asks with the same words.
+                    ChatMessage::user(format!(
+                        "{}{}",
+                        max_iter::CompletionLimit::LocalIterations(3).explanation(),
+                        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
+                    )),
+                    ChatMessage::assistant("old turn ".repeat(40)),
+                    ChatMessage::user("poll it"),
+                ];
+                run_scripted_loop_with_budget(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    Some(&runner),
+                    &pacing,
+                    "turn-hook-loop-note",
+                    false,
+                    None,
+                    &mut history,
+                    budget,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{hook:?}, rounds {rounds}, trims {trims}: {error}")
+                });
+
+                let requests = provider.1.into_inner().unwrap();
+                assert_eq!(requests.len(), rounds + 1);
+                let last = &requests[rounds];
+                let noted: Vec<_> = last
+                    .iter()
+                    .filter(|m| m.content.contains("Loop detection"))
+                    .collect();
+                assert_eq!(
+                    noted.len(),
+                    1,
+                    "{hook:?}, rounds {rounds}, trims {trims}: {last:?}"
+                );
+                assert_eq!(
+                    noted[0].role, carrier,
+                    "{hook:?}, rounds {rounds}, trims {trims}"
+                );
+                let whole = serde_json::json!(result(text.clone())).to_string();
+                let whole = whole.trim_end_matches('"');
+                assert_eq!(
+                    last.iter().filter(|m| m.content.contains(whole)).count(),
+                    rounds,
+                    "{hook:?}: the hook had nothing to cut"
+                );
+                assert_eq!(
+                    last.iter().any(|m| m.content.contains("old turn")),
+                    !trims,
+                    "{hook:?}: only the tight budget drops the older turn"
+                );
+                assert!(!format!("{history:?}").contains("Loop detection"));
+                // One token short of the request that was just sent in full.
+                // The final summary is sent without tools.
+                let schema_tokens = if rounds == 2 { schema_tokens } else { 0 };
+                budget = crate::agent::history::estimate_history_tokens(last) + schema_tokens - 1;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn hook_insertion_before_history_fails_the_turn_instead_of_desyncing_trim() {
         // A `before_llm_call` hook that inserts a message near the front of
         // the request shifts every later message by one position. The
@@ -11675,12 +12035,6 @@ mod tool_lifecycle_abandonment_tests {
         // still present when the pre-dispatch gate below runs. The hook's
         // large insertion is what pushes the actual dispatched population
         // over this budget, forcing that gate to drop a whole turn.
-        //
-        // The fail-closed system-floor gate measures the post-hook request,
-        // so the budget must also clear the hook-inflated system floor —
-        // otherwise the turn fails with the budget refusal before the
-        // pre-dispatch gate runs and the structural-mutation check below is
-        // never reached.
         let post_hook_system_floor = crate::agent::history::estimate_system_floor_tokens(&[
             ChatMessage::system("system"),
             ChatMessage::system("z".repeat(2000)),
@@ -11721,124 +12075,80 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_refusal_fails_closed_when_operator_budget_is_binding() {
-        // The non-droppable system floor (~1,007 tokens) meets the operator
-        // budget while staying far under model capacity, so the turn must be
-        // refused before any provider call with the typed budget error — the
-        // model-capacity floor path below cannot produce that refusal because
-        // the request fits the window.
-        let mut history = vec![
-            ChatMessage::system(format!("text prompt {}", "s".repeat(4000))),
-            ChatMessage::user("x".repeat(20_000)),
-        ];
-        let provider = ScriptedProvider {
-            responses: Mutex::new(vec![]),
-            calls: Mutex::new(0),
-        };
-        let registry = registry_with(Vec::new());
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
-
-        let result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &observer,
-            None,
-            &pacing,
-            "floor-budget-refusal",
-            false,
-            None,
-            &mut history,
-            1_000,
-            None,
-        )
-        .await;
-
-        let error = result
-            .expect_err("a system floor at the operator budget must fail closed before dispatch");
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, 1_000);
-        assert!(
-            refusal.system_floor_tokens >= 1_000,
-            "the refusal must report the measured floor, got {}",
-            refusal.system_floor_tokens
-        );
-    }
-
-    #[tokio::test]
-    async fn system_floor_gate_counts_native_tool_schemas_and_refuses_before_dispatch() {
-        // Reviewer repro: the system prompt alone fits the budget and the
-        // tool schemas alone fit the budget, but their SUM meets the budget —
-        // both ride in the same provider request and no history trim can
-        // remove either one. The legacy system-only measurement dispatched
-        // exactly this shape.
+    async fn floor_over_the_budget_dispatches_when_it_fits_the_model_window() {
+        // The system prompt and the native tool schemas together outgrow the
+        // history budget, which no trim can fix. The model window still holds
+        // the request, so the turn has to run.
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
         ];
         let (schema_tokens, registry) = heavy_schema_registry(6, 6_000);
-        let system_floor = crate::agent::history::estimate_system_floor_tokens(&history);
-        assert!(
-            schema_tokens > 0,
-            "the heavy registry must contribute a native schema share"
-        );
+        let floor = crate::agent::history::estimate_system_floor_tokens(&history) + schema_tokens;
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![text_response()]),
+            calls: Mutex::new(0),
+        };
+        assert!(floor < zeroclaw_config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK);
+
+        for budget in [floor, floor / 2] {
+            *provider.calls.lock().expect("call count lock") = 0;
+            run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &NoopObserver,
+                None,
+                &zeroclaw_config::schema::PacingConfig::default(),
+                "floor-over-budget-dispatch",
+                false,
+                None,
+                &mut history,
+                budget,
+                None,
+            )
+            .await
+            .expect("a history budget below the fixed prompt must not refuse the turn");
+            assert_eq!(*provider.calls.lock().expect("call count lock"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn floor_over_the_model_window_is_refused_before_dispatch() {
+        // A runaway prompt on a model whose window is not configured: it is
+        // over the assumed window as well as the budget, so nothing is sent.
+        let mut history = vec![
+            ChatMessage::system("s".repeat(563_000)),
+            ChatMessage::user("hello".to_string()),
+        ];
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![]),
             calls: Mutex::new(0),
         };
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
 
-        // The budget sits exactly at the combined floor, below the 32,000
-        // model-window stub, so the operator budget (not capacity) binds.
-        let budget = system_floor + schema_tokens;
-        let result = run_scripted_loop_with_budget(
+        let error = run_scripted_loop_with_budget(
             &provider,
-            &registry,
-            &observer,
+            &registry_with(Vec::new()),
+            &NoopObserver,
             None,
-            &pacing,
-            "floor-tool-schemas-refusal",
+            &zeroclaw_config::schema::PacingConfig::default(),
+            "floor-over-window-refusal",
             false,
             None,
             &mut history,
-            budget,
+            40_000,
             None,
         )
-        .await;
+        .await
+        .expect_err("a prompt larger than the model window must be refused");
 
-        let error = result.expect_err(
-            "a floor of system messages plus native tool schemas at the budget \
-             must fail closed before dispatch",
-        );
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, budget);
-        let known_minimum = system_floor + schema_tokens;
-        assert!(
-            refusal.system_floor_tokens >= known_minimum,
-            "the measured floor ({}) must include the native tool schema tokens \
-             on top of the system messages (known minimum: {known_minimum}, \
-             system floor alone: {system_floor})",
-            refusal.system_floor_tokens,
-        );
-        assert_eq!(
-            *provider.calls.lock().expect("call count lock"),
-            0,
-            "the budget refusal must stop the turn before any provider dispatch"
-        );
+        let exceeded = context_window_exceeded_from_error(&error)
+            .expect("the refusal must keep its typed cause");
+        assert!(exceeded.system_tokens > exceeded.model_context_window);
+        assert_eq!(*provider.calls.lock().expect("call count lock"), 0);
     }
 
     #[tokio::test]
-    async fn system_floor_gate_dispatches_when_floor_with_schemas_fits_budget() {
-        // The same heavy-schema shape dispatches once the budget clears the
-        // whole non-droppable floor: the gate is a fail-closed stop, not a
-        // penalty on requests that fit.
+    async fn floor_with_schemas_inside_the_budget_dispatches() {
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
@@ -11875,7 +12185,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_gate_opt_out_zero_budget_dispatches_heavy_schemas() {
+    async fn zero_budget_dispatches_heavy_schemas() {
         // A zero budget is the explicit proactive-trimming disable sentinel:
         // it must never hard-stop, even when the combined floor would meet a
         // nonzero budget. Capacity is the only remaining bound and the heavy
@@ -12144,6 +12454,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "scripted",

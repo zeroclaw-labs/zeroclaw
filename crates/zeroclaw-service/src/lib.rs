@@ -49,6 +49,7 @@ const SERVICE_LOG_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const DESKTOP_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DESKTOP_READINESS_FRAME_MAX_BYTES: usize = 4096;
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHD_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -431,10 +432,6 @@ fn open_private_desktop_subdir(
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
-#[expect(
-    non_snake_case,
-    reason = "Win32 FFI symbols preserve upstream C API names"
-)]
 unsafe extern "system" {
     fn GetSecurityInfo(
         handle: *mut std::ffi::c_void,
@@ -459,10 +456,6 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-#[expect(
-    non_snake_case,
-    reason = "Win32 FFI symbols preserve upstream C API names"
-)]
 unsafe extern "system" {
     fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
@@ -1222,7 +1215,9 @@ pub async fn run_windows_daemon(config_dir: &Path) -> Result<()> {
         }
         writers.finish().await;
         let result = match (result, failures.try_recv()) {
-            (Ok(()), Ok(error)) => Err(anyhow::anyhow!("Windows service capture failed: {error}")),
+            (Ok(()), Ok(error)) => Err(anyhow::Error::msg(format!(
+                "Windows service capture failed: {error}"
+            ))),
             (result, _) => result,
         };
         // Closing a kill-on-close job while its runner is still executing would
@@ -1278,7 +1273,9 @@ async fn supervise_windows_service_child(
     ));
     let outcome = loop {
         if let Ok(error) = failures.try_recv() {
-            break Err(anyhow::anyhow!("Windows service capture failed: {error}"));
+            break Err(anyhow::Error::msg(format!(
+                "Windows service capture failed: {error}"
+            )));
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1288,8 +1285,8 @@ async fn supervise_windows_service_child(
             }
         }
         if writers.tasks.iter().any(JoinHandle::is_finished) {
-            break Err(anyhow::anyhow!(
-                "Windows service log writer stopped unexpectedly"
+            break Err(anyhow::Error::msg(
+                "Windows service log writer stopped unexpectedly",
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1935,13 +1932,79 @@ fn is_running_linux(config: &Config) -> bool {
         .unwrap_or(false)
 }
 
+fn reject_pass_env(pass_env: &[String]) -> Result<()> {
+    if pass_env.is_empty() {
+        return Ok(());
+    }
+    bail!(zeroclaw_i18n::get_required_cli_string(
+        "cli-service-pass-env-unsupported"
+    ))
+}
+
+fn valid_pass_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn resolve_pass_env(pass_env: &[String]) -> Result<Vec<(String, String)>> {
+    resolve_pass_env_with(pass_env, |name| std::env::var(name))
+}
+
+fn resolve_pass_env_with(
+    pass_env: &[String],
+    mut lookup: impl FnMut(&str) -> Result<String, std::env::VarError>,
+) -> Result<Vec<(String, String)>> {
+    let mut resolved = Vec::with_capacity(pass_env.len());
+    for name in pass_env {
+        if !valid_pass_env_name(name) {
+            bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-service-pass-env-invalid-name",
+                &[("name", name)]
+            ));
+        }
+        if resolved.iter().any(|(existing, _)| existing == name) {
+            continue;
+        }
+        let value = match lookup(name) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => {
+                bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                    "cli-service-pass-env-missing",
+                    &[("name", name)]
+                ));
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                    "cli-service-pass-env-not-unicode",
+                    &[("name", name)]
+                ));
+            }
+        };
+        resolved.push((name.clone(), value));
+    }
+    Ok(resolved)
+}
+
 pub fn install(config: &Config, init_system: InitSystem) -> Result<()> {
+    install_with_pass_env(config, init_system, &[])
+}
+
+pub fn install_with_pass_env(
+    config: &Config,
+    init_system: InitSystem,
+    pass_env: &[String],
+) -> Result<()> {
     if cfg!(target_os = "macos") {
-        install_macos(config)
+        let environment = resolve_pass_env(pass_env)?;
+        install_macos(config, &environment)
     } else if cfg!(target_os = "linux") {
         let resolved = init_system.resolve()?;
-        install_linux(config, resolved)
+        install_linux(config, resolved, pass_env)
     } else if cfg!(target_os = "windows") {
+        reject_pass_env(pass_env)?;
         install_windows(config)
     } else {
         anyhow::bail!("Service management is supported on macOS and Linux only");
@@ -1997,7 +2060,24 @@ fn start_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     Ok(())
 }
 
+// The existing scoped-turn environment marker exported by shell and skill tools.
+// Service control consumes that process contract without depending on the tool executors.
+const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
+
+/// Shell/skill tools inherit this marker from the currently scoped turn. It is
+/// a conservative accident guard, not proof of daemon ancestry or a security
+/// boundary: service control from an independent operator remains available.
+fn ensure_operator_service_control() -> Result<()> {
+    if std::env::var_os(SESSION_ID_ENV_VAR).is_some_and(|session| !session.is_empty()) {
+        anyhow::bail!(zeroclaw_i18n::get_required_cli_string(
+            "service-control-active-turn-refused"
+        ));
+    }
+    Ok(())
+}
+
 pub fn stop(config: &Config, init_system: InitSystem) -> Result<()> {
+    ensure_operator_service_control()?;
     if cfg!(target_os = "macos") {
         let plist = macos_service_file()?;
         let _ = run_checked(Command::new("launchctl").arg("stop").arg(SERVICE_LABEL));
@@ -2043,6 +2123,7 @@ fn stop_linux(config: &Config, init_system: InitSystem) -> Result<()> {
 }
 
 pub fn restart(config: &Config, init_system: InitSystem) -> Result<()> {
+    ensure_operator_service_control()?;
     if cfg!(target_os = "macos") {
         stop(config, init_system)?;
         start(config, init_system)?;
@@ -2446,6 +2527,7 @@ fn tail_files(paths: &[PathBuf], lines: usize, follow: bool) -> Result<()> {
 }
 
 pub fn uninstall(config: &Config, init_system: InitSystem) -> Result<()> {
+    ensure_operator_service_control()?;
     if cfg!(target_os = "linux") {
         let resolved = init_system.resolve()?;
         ensure_linux_default_install_scope(config, "uninstall")?;
@@ -2592,7 +2674,27 @@ mod homebrew_tests {
     }
 }
 
-fn install_macos(config: &Config) -> Result<()> {
+fn valid_launchd_xml_character(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xa | 0xd | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff
+    )
+}
+
+fn validate_launchd_environment(environment: &[(String, String)]) -> Result<()> {
+    for (name, value) in environment {
+        if value.chars().any(|c| !valid_launchd_xml_character(c)) {
+            bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-service-pass-env-invalid-launchd-value",
+                &[("name", name)]
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn install_macos(config: &Config, environment: &[(String, String)]) -> Result<()> {
+    validate_launchd_environment(environment)?;
     let file = macos_service_file()?;
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
@@ -2624,7 +2726,12 @@ fn install_macos(config: &Config) -> Result<()> {
     let logs_dir = config_dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
 
-    let plist = render_macos_launch_agent_plist(&exe, &config_dir, homebrew_var_dir.as_deref());
+    let plist = render_macos_launch_agent_plist(
+        &exe,
+        &config_dir,
+        homebrew_var_dir.as_deref(),
+        environment,
+    );
 
     fs::write(&file, plist)?;
     println!("✅ Installed launchd service: {}", file.display());
@@ -2635,12 +2742,13 @@ fn install_macos(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Renders the macOS LaunchAgent plist; path arguments are XML-escaped before interpolation,
-/// and the caller is responsible for writing the returned XML to the plist path.
+/// Renders the macOS LaunchAgent plist; paths and environment values are XML-escaped before
+/// interpolation, and the caller is responsible for writing the returned XML to the plist path.
 fn render_macos_launch_agent_plist(
     exe: &Path,
     config_dir: &Path,
     homebrew_var_dir: Option<&Path>,
+    environment: &[(String, String)],
 ) -> String {
     let working_dir_section = if let Some(var_dir) = homebrew_var_dir {
         format!(
@@ -2651,6 +2759,21 @@ fn render_macos_launch_agent_plist(
         )
     } else {
         String::new()
+    };
+    let environment_section = if environment.is_empty() {
+        String::new()
+    } else {
+        let entries = environment
+            .iter()
+            .map(|(name, value)| {
+                format!(
+                    "    <key>{}</key>\n    <string>{}</string>\n",
+                    xml_escape(name),
+                    xml_escape(value)
+                )
+            })
+            .collect::<String>();
+        format!("  <key>EnvironmentVariables</key>\n  <dict>\n{entries}  </dict>\n")
     };
 
     format!(
@@ -2672,23 +2795,30 @@ fn render_macos_launch_agent_plist(
   <true/>
   <key>KeepAlive</key>
   <true/>
-{working_dir_section}
+{environment_section}{working_dir_section}
 </dict>
 </plist>
 "#,
         label = SERVICE_LABEL,
         exe = xml_escape(&exe.display().to_string()),
         config_dir = xml_escape(&config_dir.display().to_string()),
+        environment_section = environment_section,
         working_dir_section = working_dir_section,
     )
 }
 
-fn install_linux(config: &Config, init_system: InitSystem) -> Result<()> {
+fn install_linux(config: &Config, init_system: InitSystem, pass_env: &[String]) -> Result<()> {
     ensure_linux_default_install_scope(config, "install")?;
 
     match init_system {
-        InitSystem::Systemd => install_linux_systemd(config),
-        InitSystem::Openrc => install_linux_openrc(config),
+        InitSystem::Systemd => {
+            let environment = resolve_pass_env(pass_env)?;
+            install_linux_systemd(config, &environment)
+        }
+        InitSystem::Openrc => {
+            reject_pass_env(pass_env)?;
+            install_linux_openrc(config)
+        }
         InitSystem::Auto => anyhow::bail!("init system must be resolved before service install"),
     }
 }
@@ -2701,7 +2831,42 @@ fn install_linux(config: &Config, init_system: InitSystem) -> Result<()> {
 /// child.
 const SHUTDOWN_DRAIN_BUDGET_SECS: u64 = 600;
 
-fn linux_systemd_unit_contents(exe: &Path) -> String {
+fn escape_systemd_environment_value(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '%' => escaped.push_str("%%"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0x7f {
+                    escaped.push_str(&format!("\\x{code:02x}"));
+                } else if code <= 0xffff {
+                    escaped.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    escaped.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn linux_systemd_unit_contents(exe: &Path, environment: &[(String, String)]) -> String {
+    let environment_section = environment
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "Environment=\"{name}={}\"\n",
+                escape_systemd_environment_value(value)
+            )
+        })
+        .collect::<String>();
     format!(
         "[Unit]\n\
          Description=ZeroClaw daemon\n\
@@ -2721,6 +2886,7 @@ fn linux_systemd_unit_contents(exe: &Path) -> String {
          KillMode=mixed\n\
          # Ensure HOME is set so headless browsers can create profile/cache dirs.\n\
          Environment=HOME=%h\n\
+         {environment_section}\
          # Allow inheriting DISPLAY and XDG_RUNTIME_DIR from the user session\n\
          # so graphical/headless browsers can function correctly.\n\
          PassEnvironment=DISPLAY XDG_RUNTIME_DIR\n\
@@ -2729,17 +2895,18 @@ fn linux_systemd_unit_contents(exe: &Path) -> String {
          WantedBy=default.target\n",
         exe = exe.display(),
         stop_timeout = SHUTDOWN_DRAIN_BUDGET_SECS,
+        environment_section = environment_section,
     )
 }
 
-fn install_linux_systemd(config: &Config) -> Result<()> {
+fn install_linux_systemd(config: &Config, environment: &[(String, String)]) -> Result<()> {
     let file = linux_service_file(config)?;
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let exe = std::env::current_exe().context("Failed to resolve current executable")?;
-    let unit = linux_systemd_unit_contents(&exe);
+    let unit = linux_systemd_unit_contents(&exe, environment);
 
     fs::write(&file, unit)?;
     let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
@@ -3507,6 +3674,7 @@ mod macos_plist_tests {
             Path::new("/opt/homebrew/bin/zeroclaw"),
             Path::new("/opt/homebrew/var/zeroclaw"),
             Some(Path::new("/opt/homebrew/var/zeroclaw")),
+            &[],
         );
 
         assert!(!plist.contains(r#"\""#));
@@ -3524,6 +3692,7 @@ mod macos_plist_tests {
             Path::new("/tmp/Zero<&>\"'Claw/bin/zeroclaw"),
             Path::new("/tmp/Zero<&>\"'Claw"),
             None,
+            &[],
         );
 
         assert!(plist.contains("/tmp/Zero&lt;&amp;&gt;&quot;&apos;Claw/bin/zeroclaw"));
@@ -3533,11 +3702,58 @@ mod macos_plist_tests {
     }
 
     #[test]
+    fn launchd_environment_rejects_only_xml_invalid_control_characters() {
+        let valid = vec![(
+            "PATH".to_string(),
+            "tab\tline\nreturn\r Unicode: \u{0085}".to_string(),
+        )];
+        validate_launchd_environment(&valid).expect("XML-valid characters should be accepted");
+
+        let invalid = vec![("BINARY".to_string(), "bad\u{0001}value".to_string())];
+        let error = validate_launchd_environment(&invalid)
+            .expect_err("XML-invalid control characters should fail");
+        assert!(error.to_string().contains("BINARY"));
+        assert!(error.to_string().contains("cannot represent"));
+    }
+
+    #[test]
+    fn macos_plist_renderer_adds_passed_environment_with_escaped_values() {
+        let environment = vec![
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/opt/homebrew/bin".to_string(),
+            ),
+            (
+                "ZEROCLAW_TEST".to_string(),
+                "space & <tag> \"quote\" 'apostrophe'".to_string(),
+            ),
+        ];
+        let plist = render_macos_launch_agent_plist(
+            Path::new("/usr/local/bin/zeroclaw"),
+            Path::new("/Users/test/.zeroclaw"),
+            None,
+            &environment,
+        );
+
+        assert!(plist.contains(
+            r#"  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin</string>
+    <key>ZEROCLAW_TEST</key>
+    <string>space &amp; &lt;tag&gt; &quot;quote&quot; &apos;apostrophe&apos;</string>
+  </dict>
+"#
+        ));
+    }
+
+    #[test]
     fn macos_plist_routes_only_launchd_through_bounded_capture() {
         let plist = render_macos_launch_agent_plist(
             Path::new("/usr/local/bin/zeroclaw"),
             Path::new("/Users/test/.zeroclaw"),
             None,
+            &[],
         );
 
         assert!(plist.contains("<string>--config-dir</string>"));
@@ -3552,10 +3768,21 @@ mod macos_plist_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_plist_renderer_emits_plutil_parseable_xml() {
+        let environment = vec![
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/opt/homebrew/bin".to_string(),
+            ),
+            (
+                "ZEROCLAW_TEST".to_string(),
+                "space & <tag> \"quote\" 'apostrophe'".to_string(),
+            ),
+        ];
         let plist = render_macos_launch_agent_plist(
             Path::new("/tmp/Zero<&>\"'Claw/bin/zeroclaw"),
             Path::new("/tmp/Zero<&>\"'Claw/var/zeroclaw"),
             Some(Path::new("/tmp/Zero<&>\"'Claw/var/zeroclaw")),
+            &environment,
         );
 
         let file = std::env::temp_dir().join(format!(
@@ -4342,9 +4569,10 @@ mod linux_service_tests {
 
     #[test]
     fn linux_systemd_unit_gives_the_shutdown_drain_time_before_sigkill() {
-        let unit = linux_systemd_unit_contents(Path::new("/usr/local/bin/zeroclaw"));
+        let unit = linux_systemd_unit_contents(Path::new("/usr/local/bin/zeroclaw"), &[]);
         assert!(unit.contains("ExecStart=/usr/local/bin/zeroclaw daemon\n"));
         assert!(unit.contains("Restart=always\n"));
+        assert!(unit.contains("Environment=HOME=%h\n# Allow inheriting DISPLAY"));
 
         let service_section = unit
             .split("[Service]")
@@ -4359,6 +4587,34 @@ mod linux_service_tests {
             service_section.contains("\nKillMode=mixed\n"),
             "tool subprocesses must outlive the stop signal while turns drain: {unit}"
         );
+    }
+
+    #[test]
+    fn linux_systemd_unit_adds_passed_environment_in_the_service_section() {
+        let environment = vec![
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/opt/homebrew/bin".to_string(),
+            ),
+            ("EMPTY".to_string(), String::new()),
+        ];
+        let unit = linux_systemd_unit_contents(Path::new("/usr/local/bin/zeroclaw"), &environment);
+
+        assert!(unit.contains(
+            "Environment=HOME=%h\n\
+             Environment=\"PATH=/usr/local/bin:/opt/homebrew/bin\"\n\
+             Environment=\"EMPTY=\"\n\
+             # Allow inheriting DISPLAY and XDG_RUNTIME_DIR from the user session\n"
+        ));
+    }
+
+    #[test]
+    fn systemd_environment_escaping_preserves_literal_values() {
+        assert_eq!(
+            escape_systemd_environment_value("a\\b\"c%d\ne\tf"),
+            "a\\\\b\\\"c%%d\\ne\\tf"
+        );
+        assert_eq!(escape_systemd_environment_value("\u{0085}"), "\\u0085");
     }
 
     #[test]
@@ -4382,10 +4638,145 @@ mod linux_service_tests {
 mod service_helper_tests {
     use super::*;
 
+    // Run real entrypoints in a subprocess to avoid changing global environment
+    // in this parallel test binary. All platform tools and service files are
+    // isolated too, so a regression cannot operate the developer's service.
+    #[cfg(unix)]
+    #[test]
+    fn scoped_service_termination_refuses_before_platform_side_effects() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let bin = temporary.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let log = temporary.path().join("platform-called");
+        for program in ["launchctl", "systemctl", "rc-service"] {
+            let path = bin.join(program);
+            std::os::unix::fs::symlink(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/service-guard.sh"
+                ),
+                &path,
+            )
+            .unwrap();
+        }
+        for session in [Some("synthetic-session"), Some(""), None] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "service_helper_tests::scoped_service_termination_child",
+                    "--exact",
+                    "--ignored",
+                ])
+                .env("ZEROCLAW_SERVICE_GUARD_CHILD", "1")
+                .env("ZEROCLAW_SERVICE_GUARD_LOG", &log)
+                .env("HOME", temporary.path())
+                .env("XDG_CONFIG_HOME", temporary.path())
+                .env("PATH", &bin);
+            if let Some(session) = session {
+                child.env(SESSION_ID_ENV_VAR, session);
+            } else {
+                child.env_remove(SESSION_ID_ENV_VAR);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "subprocess fixture must actually run"
+            );
+            assert!(!log.exists(), "service control reached a platform command");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture; requires an isolated service environment"]
+    fn scoped_service_termination_child() {
+        assert_eq!(
+            std::env::var("ZEROCLAW_SERVICE_GUARD_CHILD").as_deref(),
+            Ok("1")
+        );
+        if std::env::var_os(SESSION_ID_ENV_VAR).is_none_or(|value| value.is_empty()) {
+            // An independent operator is permitted. Never dispatch a real stop
+            // just to prove the absence of the guard.
+            assert!(ensure_operator_service_control().is_ok());
+            return;
+        }
+        let expected =
+            zeroclaw_i18n::get_required_cli_string("service-control-active-turn-refused");
+        assert!(!expected.starts_with('{'), "English fallback must resolve");
+        assert!(!expected.contains("synthetic-session"));
+        for action in [stop, restart, uninstall] {
+            let error = action(&Config::default(), InitSystem::Auto).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
     #[test]
     fn xml_escape_escapes_reserved_chars() {
         let escaped = xml_escape("<&>\"' and text");
         assert_eq!(escaped, "&lt;&amp;&gt;&quot;&apos; and text");
+    }
+
+    #[test]
+    fn pass_env_resolution_validates_and_deduplicates_names() {
+        let names = vec!["PATH".to_string(), "HOME".to_string(), "PATH".to_string()];
+        let mut lookups = Vec::new();
+        let resolved = resolve_pass_env_with(&names, |name| {
+            lookups.push(name.to_string());
+            Ok(format!("value-for-{name}"))
+        })
+        .expect("valid environment should resolve");
+
+        assert_eq!(
+            resolved,
+            vec![
+                ("PATH".to_string(), "value-for-PATH".to_string()),
+                ("HOME".to_string(), "value-for-HOME".to_string()),
+            ]
+        );
+        assert_eq!(lookups, vec!["PATH", "HOME"]);
+
+        for invalid in ["", "1PATH", "BAD-NAME", "PATH\nEnvironment=INJECTED"] {
+            let error = resolve_pass_env_with(&[invalid.to_string()], |_| {
+                panic!("invalid names must not be looked up")
+            })
+            .expect_err("invalid environment name should fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Invalid environment variable name")
+            );
+        }
+    }
+
+    #[test]
+    fn pass_env_resolution_reports_missing_and_non_unicode_values() {
+        let missing = resolve_pass_env_with(&["MISSING".to_string()], |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .expect_err("missing variable should fail");
+        assert!(missing.to_string().contains("MISSING"));
+        assert!(missing.to_string().contains("not set"));
+
+        let non_unicode = resolve_pass_env_with(&["BINARY".to_string()], |_| {
+            Err(std::env::VarError::NotUnicode("binary".into()))
+        })
+        .expect_err("non-Unicode variable should fail");
+        assert!(non_unicode.to_string().contains("BINARY"));
+        assert!(non_unicode.to_string().contains("valid Unicode"));
+    }
+
+    #[test]
+    fn pass_env_rejection_is_limited_to_nonempty_requests() {
+        reject_pass_env(&[]).expect("an empty list should remain supported");
+        let error = reject_pass_env(&["PATH".to_string()])
+            .expect_err("nonempty unsupported requests should fail");
+        assert!(error.to_string().contains("systemd and launchd"));
     }
 
     #[cfg(not(target_os = "windows"))]

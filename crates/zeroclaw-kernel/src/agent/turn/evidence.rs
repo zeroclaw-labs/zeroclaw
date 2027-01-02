@@ -198,6 +198,7 @@ mod tests {
                     task: "synthetic".into(),
                 },
             ),
+            thread_ts: None,
         }
     }
 

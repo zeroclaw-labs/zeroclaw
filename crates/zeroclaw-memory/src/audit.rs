@@ -2,7 +2,7 @@
 
 use super::traits::{
     ContextRecallMode, ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats,
-    PrincipalScope, ProceduralMessage, StoreOptions,
+    PrincipalScope, ProceduralMessage, RecallOptions, StoreOptions,
 };
 use crate::sqlite_permissions::{check_sqlite_storage, prepare_sqlite_storage};
 use async_trait::async_trait;
@@ -279,13 +279,28 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         self.inner.store(key, content, category, session_id).await
     }
 
-    async fn recall(
+    async fn recall_for_prompt(
         &self,
         query: &str,
         limit: usize,
         session_id: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.log_audit(
+            AuditOp::Recall,
+            None,
+            None,
+            session_id,
+            Some(&format!("query={query}")),
+        );
+        self.inner.recall_for_prompt(query, limit, session_id).await
+    }
+
+    async fn recall_for_prompt_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         self.log_audit(
             AuditOp::Recall,
@@ -295,8 +310,36 @@ impl<M: Memory> Memory for AuditedMemory<M> {
             Some(&format!("query={query}")),
         );
         self.inner
-            .recall(query, limit, session_id, since, until)
+            .recall_for_prompt_for_agents(allowed_agent_ids, query, limit, session_id)
             .await
+    }
+
+    async fn recall(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall_with_options(query, limit, RecallOptions::new(session_id, since, until))
+            .await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.log_audit(
+            AuditOp::Recall,
+            None,
+            None,
+            options.session_id,
+            Some(&format!("query={query}")),
+        );
+        self.inner.recall_with_options(query, limit, options).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -350,6 +393,25 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         );
         self.inner
             .store_for_principal(scope, key, content, category, session_id)
+            .await
+    }
+
+    async fn recall_for_prompt_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.log_audit(
+            AuditOp::Recall,
+            None,
+            None,
+            session_id,
+            Some(&format!("{} query={query}", Self::scope_detail(scope))),
+        );
+        self.inner
+            .recall_for_prompt_for_principal(scope, query, limit, session_id)
             .await
     }
 
@@ -701,16 +763,8 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.log_audit(
-            AuditOp::Recall,
-            None,
-            None,
-            session_id,
-            Some(&format!("query={query}")),
-        );
-        self.inner
-            .recall_for_agents(allowed_agent_ids, query, limit, session_id, since, until)
-            .await
+        let options = RecallOptions::new(session_id, since, until).for_agents(allowed_agent_ids);
+        self.recall_with_options(query, limit, options).await
     }
 
     async fn export(&self, filter: &ExportFilter) -> anyhow::Result<Vec<MemoryEntry>> {

@@ -650,8 +650,10 @@ fn storage_rank(key: &str) -> usize {
     match key {
         "sqlite" => 0,
         "postgres" => 1,
-        "qdrant" => 2,
-        "markdown" => 3,
+        "mariadb" => 2,
+        "mysql" => 3,
+        "qdrant" => 4,
+        "markdown" => 5,
         _ => 99,
     }
 }
@@ -664,6 +666,14 @@ fn storage_description(key: &str) -> Option<&'static str> {
         "postgres" => {
             Some("Shared or multi-instance deployments that need durable server-backed storage.")
         }
+        "mariadb" => Some(
+            "MariaDB deployments: durable server-backed storage via \
+             [storage.mariadb.<alias>] with keyword recall (no vector search).",
+        ),
+        "mysql" => Some(
+            "MySQL deployments: durable server-backed storage via [storage.mysql.<alias>] \
+             with keyword recall (no vector search).",
+        ),
         "qdrant" => {
             Some("Vector database backend for semantic search when you already run Qdrant.")
         }
@@ -1620,6 +1630,9 @@ mod tests {
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: std::sync::Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: std::sync::Arc::new(crate::UnconfiguredModelProvider),
             model: "test-model".to_string(),
             temperature: None,
@@ -1652,6 +1665,10 @@ mod tests {
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -1956,6 +1973,10 @@ mod tests {
         // Mirrors zeroclaw_memory::selectable_memory_backends() exactly.
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"sqlite"));
+        assert!(
+            !keys.contains(&"mariadb") && !keys.contains(&"mysql"),
+            "MariaDB/MySQL are config-driven and must stay out of the fresh memory picker: {keys:?}"
+        );
         assert!(keys.contains(&"none"));
         // Fresh onboarding should not imply the user selected the default.
         let active = items.iter().find(|i| i.badge.as_deref() == Some("active"));
@@ -2636,7 +2657,9 @@ mod tests {
         let cfg = empty_cfg();
         let items = storage_picker(&cfg);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        for expected in ["sqlite", "postgres", "qdrant", "markdown"] {
+        for expected in [
+            "sqlite", "postgres", "mariadb", "mysql", "qdrant", "markdown",
+        ] {
             assert!(
                 keys.contains(&expected),
                 "storage picker must list `{expected}`, got: {keys:?}",

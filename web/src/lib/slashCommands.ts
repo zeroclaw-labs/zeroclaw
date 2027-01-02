@@ -1,4 +1,4 @@
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 
 /**
  * Web chat slash commands.
@@ -21,7 +21,7 @@ export interface CommandSpec {
   /** Display form including the slash and argument hint, e.g. `/model [name]`. */
   usage: string;
   /** i18n key for the one-line description shown in /help and the popover. */
-  descriptionKey: string;
+  descriptionKey: TranslationKey;
 }
 
 /**

@@ -24,11 +24,17 @@ use zeroclaw_plugins::component::{HostInboundMessage, PluginLimits};
 use zeroclaw_plugins::config::{PluginConfigResolver, resolve_plugin_config};
 use zeroclaw_plugins::endpoint::PluginChannelEndpoint;
 use zeroclaw_plugins::instance::PluginInstanceScope;
-use zeroclaw_plugins::services::PluginHostServices;
+use zeroclaw_plugins::services::{
+    PluginHostServices, PluginStateBackend, PluginStateKey, PluginStateService,
+};
 use zeroclaw_plugins::wasm_channel::WasmChannel;
 use zeroclaw_plugins::{PluginCapability, PluginManifest, PluginPermission};
 
-use support::{admit_fixture, state_service};
+use support::{
+    admit_fixture,
+    state::{ReadGate, TestStateBackend},
+    state_service,
+};
 
 fn fixture() -> PathBuf {
     static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
@@ -145,6 +151,13 @@ fn canonical_config(binding: &str, epoch: &str, token: &str) -> CanonicalConfig 
 }
 
 fn host_services(config: CanonicalConfig) -> PluginHostServices {
+    host_services_with_state(config, state_service())
+}
+
+fn host_services_with_state(
+    config: CanonicalConfig,
+    state: PluginStateService,
+) -> PluginHostServices {
     let manifest = manifest();
     let resolver = PluginConfigResolver::new(move |scope| {
         let configured = config.read().expect("lock canonical fixture config");
@@ -155,7 +168,7 @@ fn host_services(config: CanonicalConfig) -> PluginHostServices {
         })?;
         resolve_plugin_config(&manifest, scope, Some(values))
     });
-    PluginHostServices::new(resolver, state_service())
+    PluginHostServices::new(resolver, state)
 }
 
 async fn build_channel(binding: &str, services: &PluginHostServices) -> WasmChannel {
@@ -263,10 +276,15 @@ fn outbound(content: &str, recipient: &str) -> SendMessage {
         cancellation_token: None,
         attachments: Vec::new(),
         in_reply_to: None,
+        merged_in_reply_to: Vec::new(),
         references: Vec::new(),
         suppress_voice: false,
         force_voice: false,
+        inline_attachments: true,
+        error_notice: false,
         unfurl: Default::default(),
+        allowed_mentions: None,
+        routed_peer: None,
     }
 }
 
@@ -814,6 +832,93 @@ async fn externally_cancelled_channel_call_discards_store_and_recreates() {
     .await
     .expect("cancelled call released the channel lock")
     .expect("fresh channel instance served the healthy call");
+}
+
+#[tokio::test]
+async fn interrupted_typing_refresh_finishes_before_stop_without_reconfiguring() {
+    let binding = "typing-cancel";
+    let gate = Arc::new(ReadGate {
+        key: "typing-gate",
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let backend = TestStateBackend::new(Some(Arc::clone(&gate)));
+    let services = host_services_with_state(
+        canonical_config(binding, "v1", "token-typing"),
+        PluginStateService::new(backend.clone()),
+    );
+    let channel = Arc::new(build_channel(binding, &services).await);
+    let manifest = manifest();
+    let scope = PluginInstanceScope::from_manifest(
+        &manifest,
+        PluginCapability::Channel,
+        binding,
+        manifest.permissions.iter().copied(),
+    )
+    .expect("admit fixture scope");
+
+    for _ in 0..5 {
+        let refresh_channel = Arc::clone(&channel);
+        let refresh =
+            ::zeroclaw_spawn::spawn!(async move { refresh_channel.start_typing("room").await });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+            .await
+            .expect("guest reached the gated host import")
+            .expect("fixture gate is open")
+            .forget();
+
+        // Another refresh is waiting for the warm instance. It must never
+        // enter the guest once its future is cancelled.
+        let mut queued = Box::pin(channel.start_typing("cancelled-room"));
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(queued);
+
+        // The scoped typing controller drops the refresh future at pause,
+        // then issues stop. Abort this task at the same suspension point.
+        refresh.abort();
+        assert!(
+            refresh
+                .await
+                .expect_err("refresh task was aborted")
+                .is_cancelled()
+        );
+        gate.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), channel.stop_typing("room"))
+            .await
+            .expect("stop did not remain behind the refresh")
+            .expect("stop typing succeeded");
+        // On the old implementation, cancellation discarded the guest and
+        // left the release permit unused. Drain it so the next iteration
+        // still reaches a pending import even when the regression is present.
+        if let Ok(unused) = gate.release.try_acquire() {
+            unused.forget();
+        }
+    }
+
+    let configurations = backend
+        .get(&scope, &PluginStateKey::parse("channel-session").unwrap())
+        .await
+        .unwrap()
+        .expect("fixture channel was configured");
+    assert_eq!(
+        configurations.revision(),
+        1,
+        "a cancelled typing refresh must not reconnect the channel"
+    );
+    let events = backend
+        .get(&scope, &PluginStateKey::parse("typing-events").unwrap())
+        .await
+        .unwrap()
+        .expect("fixture recorded typing events");
+    assert_eq!(
+        events.value(),
+        "start:room\nstop:room\n".repeat(5).as_bytes(),
+        "admitted refreshes complete before their stops; cancelled queued refreshes never run"
+    );
 }
 
 /// The factory's `configure` snapshot is generation-scoped: reconstruction

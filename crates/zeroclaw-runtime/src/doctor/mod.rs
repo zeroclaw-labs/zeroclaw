@@ -91,18 +91,32 @@ impl DiagItem {
 
 // ── Public entry points ──────────────────────────────────────────
 
-/// Run diagnostics and return structured results (for API/web dashboard).
-pub fn diagnose(config: &Config) -> Vec<DiagResult> {
+/// Config-only diagnostics: degraded sections and config semantics.
+///
+/// Unlike [`diagnose`], this never probes host PATH, workspace tools, or the
+/// daemon process table. Kept crate-private so first-run coverage can stay on
+/// the existing public [`diagnose`] surface.
+fn diagnose_config(config: &Config) -> Vec<DiagResult> {
     let mut items: Vec<DiagItem> = Vec::new();
 
     check_degraded_sections(config, &mut items);
     check_config_semantics(config, &mut items);
+
+    items.into_iter().map(DiagItem::into_result).collect()
+}
+
+/// Run diagnostics and return structured results (for API/web dashboard).
+pub fn diagnose(config: &Config) -> Vec<DiagResult> {
+    let mut results = diagnose_config(config);
+    let mut items: Vec<DiagItem> = Vec::new();
+
     check_workspace(config, &mut items);
     check_daemon_state(config, &mut items);
     check_environment(&mut items);
     check_cli_tools(&mut items);
 
-    items.into_iter().map(DiagItem::into_result).collect()
+    results.extend(items.into_iter().map(DiagItem::into_result));
+    results
 }
 
 /// Outcome of probing one configured provider entry's live catalog.
@@ -1209,7 +1223,14 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
             // Native Ollama services are credential-optional by declaration.
             // Keep this narrow: other local-family diagnostics retain their
             // established API-key warning behavior.
-            if !matches!(family, "ollama" | "hailo_ollama") {
+            let azure_identity = family == "azure"
+                && config
+                    .providers
+                    .models
+                    .azure
+                    .get(alias)
+                    .is_some_and(|azure| !azure.auth_method.is_api_key());
+            if !azure_identity && !matches!(family, "ollama" | "hailo_ollama") {
                 if entry.api_key.as_deref().is_some() {
                     items.push(DiagItem::ok(cat, format!("{label}: API key configured")));
                 } else {
@@ -1541,6 +1562,12 @@ fn localized_validation_warning_message(
         zeroclaw_config::validation_warnings::DEAD_DELEGATE_GRANTS => {
             crate::i18n::get_required_cli_string_with_args(
                 "cli-doctor-dead-delegate-grants",
+                &[("path", warning.path.as_str())],
+            )
+        }
+        zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING => {
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-doctor-openai-tts-model-missing",
                 &[("path", warning.path.as_str())],
             )
         }
@@ -2309,6 +2336,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: zeroclaw_config::schema::TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("tts-1".to_string()),
                     ..Default::default()
                 },
             },
@@ -2504,6 +2532,27 @@ mod tests {
         let ch_item = items.iter().find(|i| i.message.contains("channel"));
         assert!(ch_item.is_some());
         assert_eq!(ch_item.unwrap().severity, Severity::Warn);
+    }
+
+    #[test]
+    fn diagnose_config_reports_only_config_category() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
+        let results = diagnose_config(&config);
+        assert!(
+            !results.is_empty(),
+            "config-only doctor must still inspect an empty first-run config"
+        );
+        assert!(
+            results.iter().all(|item| item.category == "config"),
+            "diagnose_config must not include host, workspace, or daemon probes; got {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|item| item.message.contains("no channels configured")),
+            "config-only doctor must still see that no channel is configured; got {results:?}"
+        );
     }
 
     /// The Codex argument warning is raised where the tool is compiled in. In
@@ -3771,6 +3820,27 @@ mod tests {
         );
         assert!(
             localized.contains("agents.projects_assistant.delegates"),
+            "the localized line must name the config path: {localized}"
+        );
+    }
+
+    #[test]
+    fn openai_tts_model_missing_warning_uses_fluent() {
+        let structured_message = "structured API fallback";
+        let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
+            zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+            structured_message,
+            "providers.tts.openai.work.model",
+        );
+
+        let localized = localized_validation_warning_message(&warning);
+        assert_ne!(localized, structured_message);
+        assert!(
+            !localized.starts_with("{cli-doctor-openai-tts-model-missing"),
+            "the Fluent key must resolve: {localized}"
+        );
+        assert!(
+            localized.contains("providers.tts.openai.work.model"),
             "the localized line must name the config path: {localized}"
         );
     }

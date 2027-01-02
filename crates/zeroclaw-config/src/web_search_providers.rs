@@ -9,6 +9,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSearchProvider {
     DuckDuckGo,
+    DuckDuckGoLite,
     Brave,
     SearXNG,
     Tavily,
@@ -23,15 +24,20 @@ pub enum WebSearchProvider {
     Autom,
     Sofya,
     SearchApi,
+    TinyFish,
     Perplexity,
     DeepSeek,
     ContextDev,
+    Codex,
+    Exa,
+    AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 23] = [
         Self::DuckDuckGo,
+        Self::DuckDuckGoLite,
         Self::Brave,
         Self::Tavily,
         Self::SearXNG,
@@ -46,9 +52,13 @@ impl WebSearchProvider {
         Self::Autom,
         Self::Sofya,
         Self::SearchApi,
+        Self::TinyFish,
         Self::Perplexity,
         Self::DeepSeek,
         Self::ContextDev,
+        Self::Codex,
+        Self::Exa,
+        Self::AimlApi,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -58,6 +68,7 @@ impl WebSearchProvider {
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::DuckDuckGo => "duckduckgo",
+            Self::DuckDuckGoLite => "duckduckgo-lite",
             Self::Brave => "brave",
             Self::SearXNG => "searxng",
             Self::Tavily => "tavily",
@@ -72,9 +83,13 @@ impl WebSearchProvider {
             Self::Autom => "autom",
             Self::Sofya => "sofya",
             Self::SearchApi => "searchapi",
+            Self::TinyFish => "tinyfish",
             Self::Perplexity => "perplexity",
             Self::DeepSeek => "deepseek",
             Self::ContextDev => "contextdev",
+            Self::Codex => "codex",
+            Self::Exa => "exa",
+            Self::AimlApi => "aimlapi",
         }
     }
 
@@ -87,6 +102,7 @@ impl WebSearchProvider {
             "" | "default" | "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => {
                 Self::DuckDuckGo
             }
+            "duckduckgo-lite" | "duckduckgo_lite" | "ddg-lite" | "ddg_lite" => Self::DuckDuckGoLite,
             "brave" | "brave-search" | "brave_search" => Self::Brave,
             "searxng" | "searx" | "searx-ng" | "searx_ng" => Self::SearXNG,
             "tavily" | "tavily-search" | "tavily_search" => Self::Tavily,
@@ -105,9 +121,13 @@ impl WebSearchProvider {
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
+            "tinyfish" | "tinyfish-search" | "tinyfish_search" => Self::TinyFish,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             "deepseek" => Self::DeepSeek,
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
+            "codex" => Self::Codex,
+            "exa" | "exa-search" | "exa_search" => Self::Exa,
+            "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
         Some(provider)

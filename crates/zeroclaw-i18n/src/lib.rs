@@ -61,11 +61,23 @@ pub fn init(locale: &str) {
     CLI_FTL_SOURCES.get_or_init(|| load_cli_ftl_sources(locale));
 }
 
+/// Get a tool catalog string by key (e.g. "tool-cron-add-param-delivery").
+pub fn get_tool_string(key: &str) -> Option<&'static str> {
+    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
+    map.get(key).map(String::as_str)
+}
+
+/// Get a required tool catalog string by key, reporting missing Fluent strings centrally.
+pub fn get_required_tool_string(key: &str) -> String {
+    get_tool_string(key)
+        .map(str::to_string)
+        .unwrap_or_else(|| missing_tool_string(key))
+}
+
 /// Get a tool description by tool name (e.g. "shell", "file_read").
 pub fn get_tool_description(tool_name: &str) -> Option<&'static str> {
-    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
     let key = format!("tool-{}", tool_name.replace('_', "-"));
-    map.get(&key).map(String::as_str)
+    get_tool_string(&key)
 }
 
 /// Get a CLI string by key (e.g. "cli-config-about").
@@ -131,6 +143,17 @@ fn missing_cli_string(key: &str) -> String {
             .with_outcome(zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
         "missing CLI Fluent string"
+    );
+    format!("{{{key}}}")
+}
+
+fn missing_tool_string(key: &str) -> String {
+    zeroclaw_log::record!(
+        WARN,
+        zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({"error_key": "i18n.missing_tool_string", "key": key})),
+        "missing tool Fluent string"
     );
     format!("{{{key}}}")
 }
@@ -425,6 +448,57 @@ mod tests {
         assert!(map.contains_key("tool-shell"));
         assert!(map.contains_key("tool-file-read"));
         assert!(!map.contains_key("tool-nonexistent"));
+    }
+
+    #[test]
+    fn cron_delivery_guidance_preserves_machine_fields_in_every_locale() {
+        let catalogs = [
+            ("en", include_str!("../locales/en/tools.ftl")),
+            ("es", include_str!("../locales/es/tools.ftl")),
+            ("fr", include_str!("../locales/fr/tools.ftl")),
+            ("ja", include_str!("../locales/ja/tools.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/tools.ftl")),
+        ];
+        for (locale, source) in catalogs {
+            let map = format_ftl_messages(source, locale);
+            for (key, machine_field) in [
+                ("tool-cron-add", "delivery_configured=true"),
+                ("tool-cron-add-param-delivery", "'none'"),
+                ("tool-cron-list", "delivery_configured=false"),
+                ("tool-cron-run", "output_delivered"),
+            ] {
+                let description = map.get(key).map(String::as_str).unwrap_or_default();
+                assert!(
+                    description.contains(machine_field),
+                    "{locale} {key} must preserve {machine_field}: {description}"
+                );
+            }
+        }
+
+        let english = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
+        assert!(
+            english["tool-cron-add"]
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add must preserve the supported-channel delivery default"
+        );
+        assert!(
+            english["tool-cron-add"].contains("no channel delivery is attempted"),
+            "cron_add must say what mode 'none' does"
+        );
+        assert!(
+            english["tool-cron-run"].contains("not proof of delivery"),
+            "cron_run must separate execution output from delivery"
+        );
+        assert!(
+            english["tool-cron-add"].contains("after_seconds")
+                && english["tool-cron-add"].contains("delivery.thread_id"),
+            "cron_add catalog text must preserve the native scheduling and threading guidance"
+        );
+        assert!(
+            english["tool-cron-add"].contains("schedule={\"kind\":\"after\"")
+                && english["tool-cron-add"].contains("delivery={\"mode\":\"announce\""),
+            "cron_add catalog examples must render literal JSON braces"
+        );
     }
 
     #[test]
@@ -2341,6 +2415,30 @@ mod tests {
         }
     }
 
+    /// Every client shows this refusal, so no locale may drop the port or fall
+    /// back to English.
+    #[test]
+    fn gateway_port_refusal_is_translated_in_every_locale() {
+        let key = "gateway-port-unavailable";
+        let args = [("port", "42618")];
+        let english = get_english_cli_string_with_args(key, &args);
+        assert_eq!(
+            english,
+            "The gateway could not move to port 42618, so nothing was saved. The daemon log has the cause."
+        );
+        for locale in available_locales() {
+            if locale.code == "en" {
+                continue;
+            }
+            let source = builtin_cli_ftl_source(&locale.code)
+                .unwrap_or_else(|| panic!("missing built-in CLI catalogue for {}", locale.code));
+            let refusal = format_ftl_message(source, &locale.code, key, &args)
+                .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+            assert!(refusal.contains("42618"), "{}: {refusal}", locale.code);
+            assert_ne!(refusal, english, "{}", locale.code);
+        }
+    }
+
     #[test]
     fn plugin_config_entry_key_formats_in_every_builtin_locale() {
         let args = [("capability", "Tool"), ("key", "zpi1_fixture")];
@@ -3839,32 +3937,15 @@ mod tests {
     }
 
     #[test]
-    fn budget_refusal_strings_format_in_every_locale() {
-        // Both fail-closed budget refusals are user-facing in every committed
-        // locale: the floor refusal interpolates its measured numbers and the
-        // unconfigured-window refusal names the max_context_tokens remediation.
+    fn unconfigured_window_refusal_names_the_budget_in_every_locale() {
+        let key = "turn-context-window-unconfigured-error";
         for (source, locale) in committed_locale_sources() {
-            for (key, args) in [
-                (
-                    "turn-system-floor-exceeds-budget-error",
-                    vec![("floor", "143448"), ("budget", "40000")],
-                ),
-                ("turn-context-window-unconfigured-error", vec![]),
-            ] {
-                let formatted = format_ftl_message(source, locale, key, &args)
-                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
-                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
-                for (name, value) in args {
-                    assert!(
-                        formatted.contains(value),
-                        "{locale}: {key} missing {name} in: {formatted}"
-                    );
-                    assert!(
-                        !formatted.contains(&format!("{{${name}}}")),
-                        "{locale}: {key} has unformatted placeholder in: {formatted}"
-                    );
-                }
-            }
+            let formatted = format_ftl_message(source, locale, key, &[])
+                .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+            assert!(
+                formatted.contains("max_context_tokens"),
+                "{locale}: {key} must name the setting to raise: {formatted}"
+            );
         }
     }
 

@@ -45,7 +45,7 @@ pub type SenderAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct WasmChannel {
     endpoint: PluginChannelEndpoint,
     capabilities: ChannelCapabilities,
-    state: Mutex<WarmPluginState<ChannelPlugin>>,
+    state: Arc<Mutex<WarmPluginState<ChannelPlugin>>>,
     factory: ChannelInstanceFactory,
     inbound: InboundQueue,
     // Static component metadata, fixed for one admitted logical binding.
@@ -61,7 +61,7 @@ pub struct WasmChannel {
     guest_health: std::sync::Mutex<GuestHealth>,
     /// The rebuild budget of the warm instance. Only calls holding the
     /// `state` lock change it.
-    rebuild_budget: std::sync::Mutex<RebuildBudget>,
+    rebuild_budget: Arc<std::sync::Mutex<RebuildBudget>>,
     /// Applied at the final host boundary for polling and webhook delivery.
     sender_authorizer: SenderAuthorizer,
     /// Drain end of the bounded gateway-to-plugin queue. Set once by runtime
@@ -396,7 +396,7 @@ impl WasmChannel {
         Ok(Self {
             endpoint,
             capabilities: instance.capabilities,
-            state: Mutex::new(Some(instance.state)),
+            state: Arc::new(Mutex::new(Some(instance.state))),
             factory,
             inbound,
             cached_self_handle: instance.self_handle,
@@ -404,7 +404,7 @@ impl WasmChannel {
             cached_multi_message_delay_ms: instance.multi_message_delay_ms,
             poll_healthy: AtomicBool::new(true),
             guest_health: std::sync::Mutex::new(GuestHealth::Unasked),
-            rebuild_budget: std::sync::Mutex::new(RebuildBudget::new(Instant::now())),
+            rebuild_budget: Arc::new(std::sync::Mutex::new(RebuildBudget::new(Instant::now()))),
             sender_authorizer: deny_all_senders(),
             webhook_rx: std::sync::Mutex::new(None),
         })
@@ -432,6 +432,14 @@ impl WasmChannel {
             self.instance_failed();
         }
         rebuilt
+    }
+
+    /// Called only while holding the warm-slot lock.
+    async fn prepare_instance(&self, state: &mut WarmPluginState<ChannelPlugin>) -> Result<()> {
+        if state.is_none() {
+            *state = Some(self.reinstantiate().await?);
+        }
+        Ok(())
     }
 
     async fn rebuild_instance(&self) -> Result<(Store<PluginState>, ChannelPlugin)> {
@@ -465,9 +473,18 @@ impl WasmChannel {
     /// Wasmtime or missed its deadline, and so discarded the instance, or a
     /// rebuild that failed.
     fn instance_failed(&self) {
+        Self::record_instance_failure(&self.endpoint, &self.rebuild_budget);
+    }
+
+    fn record_instance_failure(
+        endpoint: &PluginChannelEndpoint,
+        rebuild_budget: &std::sync::Mutex<RebuildBudget>,
+    ) {
         let now = Instant::now();
         let delay = {
-            let mut budget = self.rebuild_budget();
+            let mut budget = rebuild_budget
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             budget.failed(now);
             budget.wait(now)
         };
@@ -479,8 +496,8 @@ impl WasmChannel {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({
-                    "channel": self.endpoint.channel_type(),
-                    "channel_alias": self.endpoint.alias(),
+                    "channel": endpoint.channel_type(),
+                    "channel_alias": endpoint.alias(),
                     "retry_in_ms": u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                     "error_key": "plugin_channel_rebuild_delayed",
                 })),
@@ -789,6 +806,9 @@ fn from_wit_media(a: WitMediaAttachment) -> MediaAttachment {
     }
 }
 
+// `inline_attachments` is not carried: the WIT send-message record has no
+// such field, and adding one is an ABI change. A plugin receives the content
+// as written and decides itself whether markers in it become media.
 fn to_wit_send(msg: &SendMessage) -> WitSendMessage {
     WitSendMessage {
         content: msg.content.clone(),
@@ -1334,18 +1354,32 @@ impl Channel for WasmChannel {
         {
             return Ok(());
         }
+        // Waiting for the slot (including any necessary rebuild) remains
+        // cancellable. Once admitted, finish the bounded guest export even if
+        // the scoped typing controller drops its refresh future. The owned
+        // lock stays with the task, so an advertised stop-typing export
+        // cannot overtake this call.
+        let mut guard = Arc::clone(&self.state).lock_owned().await;
+        self.prepare_instance(&mut guard).await?;
+        let endpoint = self.endpoint.clone();
+        let rebuild_budget = Arc::clone(&self.rebuild_budget);
         let recipient = recipient.to_string();
-        call_channel!(
-            self,
-            "channel.start-typing trapped",
-            async move |store: &mut Store<PluginState>, bindings: &mut ChannelPlugin| {
-                bindings
-                    .zeroclaw_plugin_channel()
-                    .call_start_typing(store, &recipient)
-                    .await
-            }
-        )?
-        .map_err(anyhow::Error::msg)
+        zeroclaw_spawn::spawn!(level = DEBUG, async move {
+            call_channel!(
+                @admitted guard,
+                || Self::record_instance_failure(&endpoint, &rebuild_budget),
+                true,
+                "channel.start-typing trapped",
+                async move |store: &mut Store<PluginState>, bindings: &mut ChannelPlugin| {
+                    bindings
+                        .zeroclaw_plugin_channel()
+                        .call_start_typing(store, &recipient)
+                        .await
+                }
+            )?
+            .map_err(anyhow::Error::msg)
+        })
+        .await?
     }
 
     async fn stop_typing(&self, recipient: &str) -> Result<()> {

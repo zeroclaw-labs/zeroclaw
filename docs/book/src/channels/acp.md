@@ -133,6 +133,7 @@ Errors:
 |---|---|
 | `-32000` `SESSION_NOT_FOUND` | No active session with the given `sessionId` |
 | `-32002` `SESSION_BUSY` | A prompt turn is already in flight for this session, wait for it to complete or cancel it first |
+| `-32600` `INVALID_REQUEST` | Gateway WebSocket prompt with a missing or null `id`, or a `jsonrpc` value other than `"2.0"` |
 | `-32602` `INVALID_PARAMS` | Missing or malformed `sessionId` / `prompt` |
 | `-32603` `INTERNAL_ERROR` | Agent task panicked or turn failed |
 
@@ -199,7 +200,7 @@ When a tool requires user approval (via `always_ask` in the autonomy config, or 
   }}
 ```
 
-The server-issued id (`"zc-out-N"`) is always a string prefixed `zc-out-`.
+The server-issued id is an opaque string prefixed `zc-out-`. Echo the entire id on the response. Gateway ids also distinguish requests from different turns so a reattached socket can answer a pending request.
 Correlation is directional: each peer matches responses only against its own
 pending-request map, so the same textual id may be in flight independently in
 both directions.
@@ -218,7 +219,7 @@ Abort an in-flight `session/prompt` turn. This method is a ZeroClaw extension,
 not part of the base ACP spec. If ACP later standardizes a conflicting
 `session/cancel`, ZeroClaw will move its extension to `_meta/session/cancel`.
 
-**Cancel vs. stop:** `session/cancel` aborts an in-flight prompt turn and returns `stopReason: "cancelled"` with any streamed text accumulated up to the interrupt point. `session/stop` gracefully ends the session after the current turn completes, it waits for the turn to finish rather than interrupting it.
+`session/cancel` interrupts the turn and keeps the session open. The prompt returns `stopReason: "cancelled"` with any text streamed before the interruption. Both `session/stop` and `session/close` cancel an active turn and wait for it to finish before ending the session, including after a gateway reconnect.
 
 The canonical parameter is `sessionId`; `session_id` is accepted as a compatibility alias.
 
@@ -275,6 +276,16 @@ A completed turn finalizes the visible transcript and retained provider context 
 
 Daemon RPC also provides `session/kill`, which records a durable tombstone so the session cannot be resumed, and `session/delete`, which removes the selected ACP history and checkpoint. Both methods first cancel an active turn and wait for its finalization before changing durable state. If the durable operation fails, the RPC returns an error, but cancellation is not undone. An idle live session remains available; hard cancellation can remove an active live owner, leaving its saved history and checkpoint available for recovery once storage is working. These two methods are not served by standalone or gateway WebSocket ACP.
 
+### Reconnecting to a gateway session
+
+Only one gateway WebSocket can own a live ACP session at a time. If another connection still owns it, an authorized `session/load` or `session/resume` returns `-32602` (`Session already active`).
+
+When another connected operator owns the session, the gateway includes `error.data.code = "SESSION_ALREADY_ACTIVE"` in this error. The same signal applies to `session/new` with a WebChat ID already open in another operator tab. The dashboard pauses automatic reconnects for that conversation. Close the other tab, then select **Retry** to open the same conversation here.
+
+After a disconnect, the gateway releases each session as soon as its own requests finish. You can resume an idle session while a prompt in another session from the same socket is still running.
+
+If the socket disconnects during a prompt, an authorized connection for the same principal can use either method to take over the live session while the prompt is still running. The gateway checks access to the session and its agent before transferring ownership. The new connection keeps the same agent. To answer a pending approval, call `_zeroclaw/session/reattach` after taking over the session. `session/load` also replays saved history. Use `session/resume` if the client already has that history.
+
 ### `session/load` _(ZeroClaw extension)_
 
 Restore a previously persisted session with **full history replay**. The server seeds the agent with the stored conversation history, then streams that history back to the client as a sequence of `session/update` notifications before returning. The client receives the same update stream it would have seen had the session never ended.
@@ -302,7 +313,7 @@ Errors:
 | `-32000` `SESSION_NOT_FOUND` | No record exists for the given `sessionId` in the store |
 | `-32001` `SESSION_LIMIT_REACHED` | `max_sessions` active sessions already in flight |
 | `-32012` `FORBIDDEN` | The session is killed or the connection lacks access |
-| `-32602` `INVALID_PARAMS` | Session is already active, call `session/close` first |
+| `-32602` `INVALID_PARAMS` | Session is already active on this or another connection. Close it on the owning connection first. |
 | `-32603` `INTERNAL_ERROR` | SQLite read failure |
 
 ### `session/resume` _(ZeroClaw extension)_
@@ -338,7 +349,7 @@ Set the display name of a saved session. Provide its `sessionId` and a `name` of
 
 ### `session/close` _(ZeroClaw extension)_
 
-Deactivate an active session: cancels any in-flight turn, removes the session from the in-memory active set, and unregisters the ACP back-channel. The session record in the SQLite store is **not deleted**, the session can still be restored with `session/load` or `session/resume` later.
+Closing a session cancels any active turn and removes the session from the connection's active set. Only the current owner unregisters the ACP back-channel. If a new connection has taken over, a queued `session/close` or `session/stop` on the old connection leaves the new owner's channel and lease intact. SQLite retains the session history for later `session/load` or `session/resume` calls.
 
 ```json
 → {"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":"s-ab12cd"}}
@@ -407,6 +418,25 @@ zeroclaw-acp-bridge --config-dir=/tmp/zeroclaw
 </div>
 
 You can also supply the bearer token directly via `ZEROCLAW_ACP_BRIDGE_TOKEN` if you prefer not to rely on the cached token file.
+
+### Dashboard sign-in and turn reattachment
+
+When pairing is required, `/acp` also accepts same-origin dashboard sign-in cookies. An explicit pairing token takes precedence. Administrators have operator access. A scoped account must set `?agent=<alias>` and have permission to chat with that agent. It can open one live ACP session per socket, with a shared limit of four conversations across ACP and `/ws/chat` per sign-in, and an 8 MiB frame and message limit. A detached turn keeps its conversation slot while it runs. A replacement socket from the same sign-in can send `?agent=<alias>&resumeSession=<id>` to reuse that slot for the same session, including when all four slots are occupied.
+
+Scoped ACP sessions use the signed-in principal's tool grants. The WebChat surface enables the principal's own memory plane. MCP bundles, external channel handles, and turn steering are reserved for operator access. A sign-out, expiry, or grant change closes the connection and cancels its running turns.
+
+After reconnecting, first restore the session with `session/resume`, then call `_zeroclaw/session/reattach` with `sessionId` and, if known, the last `turnId` and `afterSeq`. A cursor applies only to the turn that issued it. Set `activeOnly` to omit a completed turn or `acceptPartial` to accept the remaining events after older events have been discarded. The result reports `inFlight`, `replayed`, and, when a turn is found, `turnId` and `truncated`.
+
+Turn notifications and successful prompt results carry `_meta.zeroclawTurn` in their `params` and `result`, respectively. Use its `sessionId`, `turnId`, and `seq` to track replay. A reattached socket receives `_zeroclaw/turn_complete` with the terminal result or error. The gateway sends `_zeroclaw/replay_gap` when a live replay reader falls behind. Reattach with the latest cursor to recover buffered events.
+
+When `[gateway] acp_webchat_cutover` and `session_titles` are enabled, a successful saved turn can generate a title for an unnamed operator WebChat. The gateway sends the redacted opening user messages to the agent's summary provider, or to the model that served the turn if no summary provider is configured. A manual rename takes precedence. The socket receives `_zeroclaw/session/title` with only the `sessionId`. Refresh `GET /api/sessions` to read the title.
+
+| WebSocket close code | Meaning |
+|---|---|
+| `4401` | Dashboard sign-in ended |
+| `4403` | Dashboard grants or agent access changed |
+| `4409` | Dashboard conversation budget exhausted |
+| `1012` | Gateway stopped or reloaded |
 
 ## Version compatibility
 

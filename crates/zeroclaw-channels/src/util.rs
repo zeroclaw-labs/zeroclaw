@@ -379,8 +379,19 @@ pub(crate) async fn read_response_body_truncated(
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
     response: reqwest::Response,
-    max_bytes: u64,
+    mut max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
+    read_response_body_with_budget(response, &mut max_bytes).await
+}
+
+/// A declared oversize costs nothing. Once streaming starts, reserve the
+/// remaining budget and refund unused bytes only after a complete read.
+#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
+pub(crate) async fn read_response_body_with_budget(
+    response: reqwest::Response,
+    budget: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
+    let max_bytes = *budget;
     if let Some(content_length) = response.content_length()
         && content_length > max_bytes
     {
@@ -389,11 +400,13 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
+    *budget = 0;
     let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
     if truncated {
         anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
+    *budget = max_bytes - body.len() as u64;
     Ok(body)
 }
 
@@ -784,6 +797,25 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
     format!(
         "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
     )
+}
+
+/// The outbound message for a text approval prompt sent through the
+/// channel's own `send`. Inline attachments are off: the prompt quotes the
+/// tool's arguments, and a file or media marker in them must be shown to the
+/// operator as written, never uploaded or fetched before the call is decided.
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) fn approval_prompt_message(
+    prompt: String,
+    recipient: &str,
+) -> zeroclaw_api::channel::SendMessage {
+    zeroclaw_api::channel::SendMessage::new(prompt, recipient).with_inline_attachments(false)
 }
 
 /// Localized `Tool call 2 of 3` line for an approval prompt, already
@@ -1209,9 +1241,10 @@ mod tests {
         )
         .await;
 
+        let mut budget = 5;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            read_response_body_limited(response, 5),
+            read_response_body_with_budget(response, &mut budget),
         )
         .await
         .expect("chunked oversize must be rejected before the response ends")
@@ -1219,6 +1252,7 @@ mod tests {
         server.abort();
 
         assert!(error.to_string().contains("exceeds 5-byte limit"));
+        assert_eq!(budget, 0, "a second file cannot reuse the streamed bytes");
     }
 
     #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
@@ -1900,6 +1934,19 @@ mod tests {
     }
 
     #[test]
+    fn approval_prompt_message_turns_inline_attachments_off() {
+        let prompt =
+            super::build_yesno_approval_prompt("ab12cd", "send_via", "body: [FILE:/ws/a]", None);
+        let message = super::approval_prompt_message(prompt.clone(), "C123");
+        assert_eq!(message.content, prompt);
+        assert_eq!(message.recipient, "C123");
+        assert!(
+            !message.inline_attachments,
+            "an approval prompt must not upload files named in its arguments"
+        );
+    }
+
+    #[test]
     fn approval_prompt_omits_position_for_a_single_call_batch() {
         // `1 of 1` tells the operator nothing, and every adapter would
         // otherwise have to special-case it.
@@ -1924,6 +1971,7 @@ mod tests {
             arguments_summary: "action: deactivate".to_string(),
             raw_arguments: None,
             position: Some(ApprovalPosition { index: 2, total: 3 }),
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1939,6 +1987,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

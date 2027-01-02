@@ -1090,33 +1090,40 @@ macro_rules! call_channel {
     (@call $self:expr, $count_missed_deadline:expr, $context:expr, $body:expr) => {{
         'plugin_call: {
             let mut guard = $self.state.lock().await;
-            if guard.is_none() {
-                match $self.reinstantiate().await {
-                    Ok(pair) => *guard = Some(pair),
-                    Err(error) => break 'plugin_call Err(error),
-                }
+            if let Err(error) = $self.prepare_instance(&mut guard).await {
+                break 'plugin_call Err(error);
             }
-            let Some((mut store, mut bindings)) = guard.take() else {
-                break 'plugin_call Err(crate::component::unavailable_instance_error());
+            crate::component::call_channel!(
+                @admitted guard, || $self.instance_failed(), $count_missed_deadline, $context, $body
+            )
+        }
+    }};
+    // The caller already holds the prepared warm-slot lock. Both ordinary
+    // calls and host-owned typing refreshes use the same completion boundary.
+    (@admitted $guard:ident, $instance_failed:expr, $count_missed_deadline:expr, $context:expr, $body:expr) => {{
+        'admitted_call: {
+            let Some((mut store, mut bindings)) = $guard.take() else {
+                break 'admitted_call Err(crate::component::unavailable_instance_error());
             };
             let deadline = store.data().call_timeout();
             let mut active_call = crate::component::ActivePluginCall::channel_service(&mut store);
             let f = $body;
+            let instance_failed = $instance_failed;
             let outcome =
                 ::tokio::time::timeout(deadline, f(active_call.store_mut(), &mut bindings)).await;
             drop(active_call);
             match outcome {
                 Ok(Ok(value)) => {
-                    *guard = Some((store, bindings));
+                    *$guard = Some((store, bindings));
                     Ok(value)
                 }
                 Ok(Err(error)) => {
-                    $self.instance_failed();
+                    instance_failed();
                     crate::component::wt(Err(error), $context)
                 }
                 Err(_) => {
                     if $count_missed_deadline {
-                        $self.instance_failed();
+                        instance_failed();
                     }
                     Err(crate::component::call_timeout_error(deadline))
                 }
@@ -1618,11 +1625,11 @@ mod tests {
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
             ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let ca = ca_params.self_signed(&ca_key).expect("self-sign CA");
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).expect("self-sign CA");
             let server_key = rcgen::KeyPair::generate().expect("server key");
             let server = rcgen::CertificateParams::new(vec!["service.example".to_string()])
                 .expect("server parameters")
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .expect("sign server certificate");
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),

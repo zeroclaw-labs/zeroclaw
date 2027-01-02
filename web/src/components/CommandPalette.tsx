@@ -18,7 +18,7 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { loadConfigSearchItems, type ConfigSearchItem } from '@/lib/configSearch';
 import { useAuth } from '@/hooks/useAuth';
 import { navAccessFor, pathAccess, type NavAccess } from '@/lib/navAccess';
@@ -30,8 +30,8 @@ import { navAccessFor, pathAccess, type NavAccess } from '@/lib/navAccess';
 interface Destination {
   to: string;
   icon: typeof LayoutDashboard;
-  labelKey: string;
-  groupKey: string;
+  labelKey: TranslationKey;
+  groupKey: TranslationKey;
 }
 
 const DESTINATIONS: Destination[] = [
