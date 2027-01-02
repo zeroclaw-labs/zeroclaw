@@ -869,6 +869,7 @@ mod tests {
             "oauth",
             "oauth_client_id",
             "oauth_scopes",
+            "oauth_account",
         ] {
             assert!(
                 table.contains(&format!("<code>{field}</code>")),

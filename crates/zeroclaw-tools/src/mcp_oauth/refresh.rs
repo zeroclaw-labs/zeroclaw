@@ -1,10 +1,10 @@
-//! Single-flight serialization for per-resource token refreshes.
+//! Single-flight serialization for per-grant token refreshes.
 //!
 //! Two concurrent MCP requests that both find an expired token must not
 //! issue two refreshes: public-client refresh tokens rotate, and a
 //! server-side replay guard can kill the grant (or the family) when the
 //! same refresh token is redeemed twice. This type hands every refresh for
-//! one canonical resource through one async mutex, so the caller's
+//! one credential grant through one async mutex, so the caller's
 //! check-refresh-save sequence becomes an atomic unit across concurrent
 //! callers in this process.
 //!
@@ -20,7 +20,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 /// Per-key async mutexes, created on demand and kept for the process
-/// lifetime. The key space is the set of configured canonical resources,
+/// lifetime. The key space is the set of configured credential grants,
 /// which is config-bounded and small; entries are never removed, which also
 /// avoids the remove-while-held race where a waiter holds a mutex that a
 /// completer already deleted (two subsequent callers could then pair with
