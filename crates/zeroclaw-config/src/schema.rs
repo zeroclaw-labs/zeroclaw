@@ -3643,6 +3643,18 @@ pub struct OaklmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+/// Canonical HIPS OpenAI-compatible API base URL.
+pub const HIPS_DEFAULT_URL: &str = "https://ai.hips.com/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.hips"]
+pub struct HipsModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── GMI Cloud ──
 
 #[derive(
@@ -5039,6 +5051,7 @@ impl_default_family_endpoint! {
     GutsverseModelProviderConfig,
     Synap402ModelProviderConfig,
     OaklmModelProviderConfig,
+    HipsModelProviderConfig,
     GmiCloudModelProviderConfig,
     AiapiNetworkModelProviderConfig,
     OvhModelProviderConfig,
