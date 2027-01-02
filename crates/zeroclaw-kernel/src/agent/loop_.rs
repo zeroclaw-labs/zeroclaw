@@ -23938,22 +23938,36 @@ This is an example, not an invocation."#;
                 "failed summary must not append a synthetic user turn"
             );
         }
+        let refused_tool_round = floor && !summary;
+        let preserved_history = untrimmed || refused_tool_round;
         assert_eq!(
             history
                 .iter()
                 .any(|m| m.content.starts_with("retained older turn")),
-            untrimmed,
+            preserved_history,
         );
-        assert_eq!(crumb_present, !untrimmed);
+        assert_eq!(
+            history.iter().any(|m| m.content == "older answer"),
+            preserved_history,
+        );
+        assert_eq!(crumb_present, !preserved_history);
         let mut trims = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             if let zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
+                dropped_messages,
+                dropped_turns,
+                tokens_before,
                 tokens_after,
                 tokens_after_source,
                 unsatisfiable_floor,
                 ..
             } = event
             {
+                if refused_tool_round {
+                    assert_eq!(dropped_messages, 0);
+                    assert_eq!(dropped_turns, 0);
+                    assert_eq!(tokens_after, tokens_before);
+                }
                 trims.push((tokens_after, tokens_after_source, unsatisfiable_floor));
             }
         }
@@ -23996,7 +24010,7 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
-    async fn hook_plain_to_native_floor_never_dispatches_oversized_request() {
+    async fn hook_plain_to_native_floor_refuses_dispatch_without_dropping_history() {
         assert_hook_selected_request_budget(HookBudgetScenario::PlainToNativeFloor, false).await;
     }
 
