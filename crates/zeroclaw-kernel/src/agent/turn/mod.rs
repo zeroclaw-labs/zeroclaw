@@ -53,9 +53,9 @@ pub use outcome::MalformedToolProtocolExhausted;
 #[doc(hidden)]
 pub use outcome::current_model_switch_state;
 pub use outcome::{
-    ContextWindowExceeded, SystemPromptFloorExceedsBudget, append_safeguard_fallback_notice,
-    context_window_exceeded_from_error, is_semantic_empty_terminal_completion,
-    semantic_empty_terminal_completion_message, terminal_completion_error_message,
+    ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
+    is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
+    terminal_completion_error_message,
 };
 pub use outcome::{
     ModelSwitchCallback, ModelSwitchRequested, ServedRoute, ServedRouteSink, ToolLoopCancelled,
@@ -1402,17 +1402,16 @@ fn context_window_exceeded_error(
     .into()
 }
 
-/// Refuse a request whose non-droppable floor — the system messages plus the
-/// native tool definitions serialized into the same provider request —
-/// already meets or exceeds the operator's context budget. The warning event
-/// keeps its historical `context_floor_exceeds_budget` key — dashboards and
-/// the incident trace match on it — but the turn now fails closed instead of
-/// dispatching.
-fn context_floor_budget_exceeded_error(
+/// Report a request whose non-droppable floor (the system messages plus the
+/// native tool definitions serialized into the same provider request) already
+/// meets or exceeds the context budget. The budget is a history-trimming
+/// target, not a request limit, so the request is still sent when it fits the
+/// model window; what the operator loses is older turns, and this says why.
+fn record_context_floor_over_budget(
     (provider_name, model): (&str, &str),
     system_floor: usize,
     budget: usize,
-) -> anyhow::Error {
+) {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
@@ -1420,23 +1419,18 @@ fn context_floor_budget_exceeded_error(
         model_provider = %provider_name,
     );
     let _guard = span.entered();
-    let error = SystemPromptFloorExceedsBudget {
-        system_floor_tokens: system_floor,
-        context_token_budget: budget,
-    };
     ::zeroclaw_log::record!(
         WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_category(::zeroclaw_log::EventCategory::Agent)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(::serde_json::json!({
                 "system_floor": system_floor,
                 "budget": budget,
                 "error_key": "context_floor_exceeds_budget",
             })),
-        error.remediation()
+        crate::agent::history::context_floor_remediation(system_floor, budget)
     );
-    error.into()
 }
 
 struct PreDispatchTrimResult {
@@ -3140,36 +3134,17 @@ async fn run_tool_call_loop_scoped<'a>(
             let system_floor =
                 crate::agent::history::estimate_system_floor_tokens(&provider_request_messages)
                     + tool_schema_tokens;
-            // Hard stop: when the non-droppable floor (system messages plus
-            // native tool schemas) meets or exceeds the context budget, no
-            // history trim can bring the request under it, so the request
-            // must not reach the provider (the warning-only predecessor of
-            // this gate sent a 563K-char system prompt to a live conversation
-            // on 2026-10-20). The refusal is a typed turn error, not a panic,
-            // so callers can deliver the remediation.
-            //
-            // The refusal is raised only when the operator budget is the
-            // binding constraint (`budget < model capacity`): when the budget
-            // reaches model capacity (an explicit budget clamped by the
-            // route's window, or the legacy default clamped the same way),
-            // the capacity check below refuses the identical request with
-            // `ContextWindowExceeded`. That error carries the window's
-            // provenance, so its remediation names a larger model window
-            // only when the window is configured capacity — when it is the
-            // unconfigured-model compatibility stub (possibly raised to the
-            // budget), the refusal instead names `max_context_tokens`,
-            // which is the remediation that actually helps.
-            if context_token_budget < model_context_window
-                && !crate::agent::history::system_floor_within_budget(
-                    system_floor,
-                    context_token_budget,
-                )
-            {
-                return Err(context_floor_budget_exceeded_error(
+            // No history trim can bring such a request under the budget. It
+            // is still dispatched when it fits the model window: shipped
+            // presets and saved profiles set budgets below the default tool
+            // set, and refusing here would refuse their every turn. A request
+            // the model cannot take is refused by the capacity check below.
+            if system_floor >= context_token_budget {
+                record_context_floor_over_budget(
                     (active_model_provider_name, provider_request_model),
                     system_floor,
                     context_token_budget,
-                ));
+                );
             }
         }
 
@@ -11792,6 +11767,53 @@ mod tool_lifecycle_abandonment_tests {
         }
     }
 
+    struct MeteredQuestionProbe {
+        provider: Arc<ScriptedProvider>,
+        invocations: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(MeteredQuestionProbe);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for MeteredQuestionProbe {
+        fn name(&self) -> &str {
+            "metered_question_probe"
+        }
+
+        fn description(&self) -> &str {
+            "Runs one accounted synthetic model query"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            args: serde_json::Value,
+        ) -> anyhow::Result<crate::tools::ToolResult> {
+            assert!(zeroclaw_providers::dispatch::goal_tool_usage_required());
+            self.invocations.lock().unwrap().push(args);
+            let messages = [ChatMessage::user("nested query".to_string())];
+            let mut summaries = Vec::new();
+            let response = ResolvedModelAccess {
+                model_provider: self.provider.as_ref(),
+                provider_name: "fallback",
+                model: "model",
+                dispatch_model: "model",
+                temperature: None,
+            }
+            .run_model_query(
+                zeroclaw_api::model_provider::ChatRequest::new(&messages),
+                &mut summaries,
+            )
+            .await?;
+            Ok(crate::tools::ToolResult::ok(
+                response.text.unwrap_or_default(),
+            ))
+        }
+    }
+
     /// A tool whose parameter schema carries operator-scale bulk, so a
     /// request's native tool-schema share is non-trivial next to the system
     /// floor in budget-gate tests.
@@ -15892,12 +15914,6 @@ mod tool_lifecycle_abandonment_tests {
         // still present when the pre-dispatch gate below runs. The hook's
         // large insertion is what pushes the actual dispatched population
         // over this budget, forcing that gate to drop a whole turn.
-        //
-        // The fail-closed system-floor gate measures the post-hook request,
-        // so the budget must also clear the hook-inflated system floor —
-        // otherwise the turn fails with the budget refusal before the
-        // pre-dispatch gate runs and the structural-mutation check below is
-        // never reached.
         let post_hook_system_floor = crate::agent::history::estimate_system_floor_tokens(&[
             ChatMessage::system("system"),
             ChatMessage::system("z".repeat(2000)),
@@ -15938,124 +15954,80 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_refusal_fails_closed_when_operator_budget_is_binding() {
-        // The non-droppable system floor (~1,007 tokens) meets the operator
-        // budget while staying far under model capacity, so the turn must be
-        // refused before any provider call with the typed budget error — the
-        // model-capacity floor path below cannot produce that refusal because
-        // the request fits the window.
-        let mut history = vec![
-            ChatMessage::system(format!("text prompt {}", "s".repeat(4000))),
-            ChatMessage::user("x".repeat(20_000)),
-        ];
-        let provider = ScriptedProvider {
-            responses: Mutex::new(vec![]),
-            calls: Mutex::new(0),
-        };
-        let registry = registry_with(Vec::new());
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
-
-        let result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &observer,
-            None,
-            &pacing,
-            "floor-budget-refusal",
-            false,
-            None,
-            &mut history,
-            1_000,
-            None,
-        )
-        .await;
-
-        let error = result
-            .expect_err("a system floor at the operator budget must fail closed before dispatch");
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, 1_000);
-        assert!(
-            refusal.system_floor_tokens >= 1_000,
-            "the refusal must report the measured floor, got {}",
-            refusal.system_floor_tokens
-        );
-    }
-
-    #[tokio::test]
-    async fn system_floor_gate_counts_native_tool_schemas_and_refuses_before_dispatch() {
-        // Reviewer repro: the system prompt alone fits the budget and the
-        // tool schemas alone fit the budget, but their SUM meets the budget —
-        // both ride in the same provider request and no history trim can
-        // remove either one. The legacy system-only measurement dispatched
-        // exactly this shape.
+    async fn floor_over_the_budget_dispatches_when_it_fits_the_model_window() {
+        // The system prompt and the native tool schemas together outgrow the
+        // history budget, which no trim can fix. The model window still holds
+        // the request, so the turn has to run.
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
         ];
         let (schema_tokens, registry) = heavy_schema_registry(6, 6_000);
-        let system_floor = crate::agent::history::estimate_system_floor_tokens(&history);
-        assert!(
-            schema_tokens > 0,
-            "the heavy registry must contribute a native schema share"
-        );
+        let floor = crate::agent::history::estimate_system_floor_tokens(&history) + schema_tokens;
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![text_response()]),
+            calls: Mutex::new(0),
+        };
+        assert!(floor < zeroclaw_config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK);
+
+        for budget in [floor, floor / 2] {
+            *provider.calls.lock().expect("call count lock") = 0;
+            run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &NoopObserver,
+                None,
+                &zeroclaw_config::schema::PacingConfig::default(),
+                "floor-over-budget-dispatch",
+                false,
+                None,
+                &mut history,
+                budget,
+                None,
+            )
+            .await
+            .expect("a history budget below the fixed prompt must not refuse the turn");
+            assert_eq!(*provider.calls.lock().expect("call count lock"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn floor_over_the_model_window_is_refused_before_dispatch() {
+        // A runaway prompt on a model whose window is not configured: it is
+        // over the assumed window as well as the budget, so nothing is sent.
+        let mut history = vec![
+            ChatMessage::system("s".repeat(563_000)),
+            ChatMessage::user("hello".to_string()),
+        ];
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![]),
             calls: Mutex::new(0),
         };
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
 
-        // The budget sits exactly at the combined floor, below the 32,000
-        // model-window stub, so the operator budget (not capacity) binds.
-        let budget = system_floor + schema_tokens;
-        let result = run_scripted_loop_with_budget(
+        let error = run_scripted_loop_with_budget(
             &provider,
-            &registry,
-            &observer,
+            &registry_with(Vec::new()),
+            &NoopObserver,
             None,
-            &pacing,
-            "floor-tool-schemas-refusal",
+            &zeroclaw_config::schema::PacingConfig::default(),
+            "floor-over-window-refusal",
             false,
             None,
             &mut history,
-            budget,
+            40_000,
             None,
         )
-        .await;
+        .await
+        .expect_err("a prompt larger than the model window must be refused");
 
-        let error = result.expect_err(
-            "a floor of system messages plus native tool schemas at the budget \
-             must fail closed before dispatch",
-        );
-        let refusal = error
-            .chain()
-            .find_map(|source| source.downcast_ref::<SystemPromptFloorExceedsBudget>())
-            .expect("the refusal must keep its typed budget cause");
-        assert_eq!(refusal.context_token_budget, budget);
-        let known_minimum = system_floor + schema_tokens;
-        assert!(
-            refusal.system_floor_tokens >= known_minimum,
-            "the measured floor ({}) must include the native tool schema tokens \
-             on top of the system messages (known minimum: {known_minimum}, \
-             system floor alone: {system_floor})",
-            refusal.system_floor_tokens,
-        );
-        assert_eq!(
-            *provider.calls.lock().expect("call count lock"),
-            0,
-            "the budget refusal must stop the turn before any provider dispatch"
-        );
+        let exceeded = context_window_exceeded_from_error(&error)
+            .expect("the refusal must keep its typed cause");
+        assert!(exceeded.system_tokens > exceeded.model_context_window);
+        assert_eq!(*provider.calls.lock().expect("call count lock"), 0);
     }
 
     #[tokio::test]
-    async fn system_floor_gate_dispatches_when_floor_with_schemas_fits_budget() {
-        // The same heavy-schema shape dispatches once the budget clears the
-        // whole non-droppable floor: the gate is a fail-closed stop, not a
-        // penalty on requests that fit.
+    async fn floor_with_schemas_inside_the_budget_dispatches() {
         let mut history = vec![
             ChatMessage::system("compact system prompt".to_string()),
             ChatMessage::user("hello".to_string()),
@@ -16092,7 +16064,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn system_floor_gate_opt_out_zero_budget_dispatches_heavy_schemas() {
+    async fn zero_budget_dispatches_heavy_schemas() {
         // A zero budget is the explicit proactive-trimming disable sentinel:
         // it must never hard-stop, even when the combined floor would meet a
         // nonzero budget. Capacity is the only remaining bound and the heavy
@@ -16133,6 +16105,255 @@ mod tool_lifecycle_abandonment_tests {
             schema_tokens > 0,
             "the scenario must actually carry a native schema share"
         );
+    }
+
+    #[tokio::test]
+    async fn goal_question_barrier_preserves_accounted_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalOperationAccountingFactory,
+        };
+        use zeroclaw_goal::task::{GoalAccountingState, GoalTaskRegistry};
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(async {
+                for interrupted in [false, true] {
+                    let (store, factory, tracker, scope, directory) =
+                        crate::goal_accounting::tests::fixture().await;
+                    let scope = scope
+                        .for_session(
+                            &zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting")
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let admissions = Arc::new(AtomicUsize::new(0));
+                    let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                        Arc::new(CountedGoalAccounting {
+                            inner: factory.for_scope(scope.clone()),
+                            admissions: Arc::clone(&admissions),
+                        });
+                    let inner = Arc::new(ScriptedProvider {
+                        responses: Mutex::new(vec![ChatResponse {
+                            text: Some("nested result".to_string()),
+                            tool_calls: Vec::new(),
+                            usage: Some(crate::goal_accounting::tests::usage(3, 1)),
+                            reasoning_content: None,
+                        }]),
+                        calls: Mutex::new(0),
+                    });
+                    let invocations = Arc::new(Mutex::new(Vec::new()));
+                    let token = CancellationToken::new();
+                    let question: Box<dyn crate::tools::Tool> = if interrupted {
+                        Box::new(InterruptingTool {
+                            name: "ask_user".to_string(),
+                            token: token.clone(),
+                        })
+                    } else {
+                        Box::new(EchoTool {
+                            name: "ask_user".to_string(),
+                        })
+                    };
+                    let registry = registry_with(vec![
+                        Box::new(MeteredQuestionProbe {
+                            provider: Arc::clone(&inner),
+                            invocations: Arc::clone(&invocations),
+                        }),
+                        question,
+                    ]);
+                    let provider = ScriptedProvider {
+                        responses: Mutex::new(vec![
+                            ChatResponse {
+                                text: None,
+                                tool_calls: vec![
+                                    tool_call(
+                                        "call-before",
+                                        "metered_question_probe",
+                                        serde_json::json!({"phase":"before"}),
+                                    ),
+                                    tool_call(
+                                        "call-question",
+                                        "ask_user",
+                                        serde_json::json!({"question":"continue?"}),
+                                    ),
+                                    tool_call(
+                                        "call-after",
+                                        "metered_question_probe",
+                                        serde_json::json!({"phase":"after"}),
+                                    ),
+                                ],
+                                usage: Some(crate::goal_accounting::tests::usage(10, 2)),
+                                reasoning_content: None,
+                            },
+                            ChatResponse {
+                                usage: Some(crate::goal_accounting::tests::usage(5, 2)),
+                                ..text_response()
+                            },
+                        ]),
+                        calls: Mutex::new(0),
+                    };
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let hooks = lifecycle_runner(Arc::clone(&events), Vec::new());
+                    let mut history = vec![ChatMessage::user("run the tools".to_string())];
+                    let result = GOAL_OPERATION_ACCOUNTING
+                        .scope(
+                            Some(accounting),
+                            run_scripted_loop_with_events(
+                                &provider,
+                                &registry,
+                                &NoopObserver,
+                                Some(&hooks),
+                                &zeroclaw_config::schema::PacingConfig::default(),
+                                "goal-question",
+                                true,
+                                Some(token),
+                                &mut history,
+                                0,
+                                None,
+                                None,
+                            ),
+                        )
+                        .await;
+                    if interrupted {
+                        assert!(result.unwrap_err().is::<ToolLoopCancelled>());
+                    } else {
+                        assert_eq!(result.unwrap(), "done");
+                    }
+                    assert_eq!(
+                        *provider.calls.lock().unwrap(),
+                        if interrupted { 1 } else { 2 }
+                    );
+                    assert_eq!(*inner.calls.lock().unwrap(), 1);
+                    assert_eq!(
+                        *invocations.lock().unwrap(),
+                        vec![serde_json::json!({"phase":"before"})]
+                    );
+                    assert_eq!(
+                        admissions.load(Ordering::SeqCst),
+                        if interrupted { 2 } else { 3 }
+                    );
+
+                    let rows = crate::goal_accounting::tests::cost_records(&directory);
+                    let expected_totals: &[u64] = if interrupted { &[12, 4] } else { &[12, 4, 7] };
+                    assert_eq!(
+                        rows.iter()
+                            .map(|row| row.usage.total_tokens)
+                            .collect::<Vec<_>>(),
+                        expected_totals
+                    );
+                    for row in &rows {
+                        assert_eq!(row.task_id.as_deref(), Some("goal-accounting"));
+                        assert_eq!(
+                            row.conversation_id.as_deref(),
+                            Some("matrix_goal-accounting")
+                        );
+                    }
+                    assert_eq!(rows[0].provider_ref.as_deref(), Some("scripted"));
+                    assert_eq!(rows[0].usage.model, "scripted-model");
+                    assert!(!rows[0].usage.pricing_available);
+                    assert_eq!(rows[1].provider_ref.as_deref(), Some("fallback"));
+                    assert_eq!(rows[1].usage.model, "model");
+                    assert!(rows[1].usage.pricing_available);
+                    assert!((rows[1].usage.cost_usd - 0.000005).abs() < 1e-12);
+                    if !interrupted {
+                        assert_eq!(rows[2].provider_ref.as_deref(), Some("scripted"));
+                        assert_eq!(rows[2].usage.model, "scripted-model");
+                        assert!(!rows[2].usage.pricing_available);
+                    }
+                    let (tokens, cost, pricing_complete) = tracker
+                        .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                        .unwrap();
+                    assert_eq!(tokens, if interrupted { 16 } else { 23 });
+                    assert!((cost - 0.000005).abs() < 1e-12);
+                    assert!(!pricing_complete);
+                    let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+                    assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+                    assert!(goal.pending_call_id.is_none());
+                    assert!(goal.pending_call_epoch.is_none());
+
+                    let assistant = history
+                        .iter()
+                        .find(|message| {
+                            message.role == "assistant" && message.content.contains("call-before")
+                        })
+                        .unwrap();
+                    let assistant_json: serde_json::Value =
+                        serde_json::from_str(&assistant.content).unwrap();
+                    let ids: Vec<_> = assistant_json["tool_calls"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|call| call["id"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(ids, ["call-before", "call-question", "call-after"]);
+                    let results: Vec<serde_json::Value> = history
+                        .iter()
+                        .filter(|message| message.role == "tool")
+                        .map(|message| serde_json::from_str(&message.content).unwrap())
+                        .collect();
+                    assert_eq!(results.len(), 3);
+                    for (result, id) in
+                        results
+                            .iter()
+                            .zip(["call-before", "call-question", "call-after"])
+                    {
+                        assert_eq!(result["tool_call_id"], id);
+                        assert_eq!(result["attachments"], serde_json::json!([]));
+                    }
+                    assert_eq!(results[0]["content"], "nested result");
+                    let question_result = if interrupted {
+                        crate::i18n::get_required_cli_string("turn-tool-interrupted-before-result")
+                    } else {
+                        serde_json::json!({"channel":"cli", "question":"continue?"}).to_string()
+                    };
+                    assert_eq!(results[1]["content"], question_result);
+                    assert_eq!(
+                        results[2]["content"],
+                        crate::i18n::get_required_cli_string("turn-tool-skipped-after-question")
+                    );
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| event.starts_with("before:metered_question_probe:"))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| event.starts_with("after:metered_question_probe:"))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| event.starts_with("before:ask_user:"))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| event.starts_with("after:ask_user:"))
+                            .count(),
+                        usize::from(!interrupted)
+                    );
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| event.starts_with("abandoned:ask_user:"))
+                            .count(),
+                        usize::from(interrupted)
+                    );
+                    assert!(recorded.iter().all(|event| !event.ends_with(":0:2")));
+                    assert!(!zeroclaw_providers::dispatch::goal_tool_usage_required());
+                }
+            }),
+        )
+        .await
+        .expect("question barrier accounting must complete");
     }
 
     #[tokio::test]

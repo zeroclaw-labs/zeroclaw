@@ -39,6 +39,7 @@ pub mod secrets;
 pub mod sections;
 pub mod setup;
 pub mod skill_bundles;
+pub(crate) mod toml_read;
 pub mod traits;
 pub mod typed_value;
 pub mod validation_warnings;

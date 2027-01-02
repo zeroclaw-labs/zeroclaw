@@ -1634,7 +1634,7 @@ pub(crate) mod tests {
         (store, factory, tracker, scope, directory)
     }
 
-    fn usage(input: u64, output: u64) -> TokenUsage {
+    pub(crate) fn usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
             input_tokens: Some(input),
             output_tokens: Some(output),
@@ -4531,7 +4531,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn cost_records(directory: &TempDir) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+    pub(crate) fn cost_records(
+        directory: &TempDir,
+    ) -> Vec<zeroclaw_config::cost::types::CostRecord> {
         std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
             .unwrap()
             .lines()

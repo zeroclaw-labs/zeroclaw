@@ -604,6 +604,53 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     }
   });
 
+  await t.test('only a live owner pauses reconnect until manual retry of the same session', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const sessionId = 'shared-tab';
+    const tab = new AcpChatSocket({ agentAlias: 'test', sessionId, reconnectDelay: 1 });
+    t.after(() => tab.disconnect());
+    const events: WsMessage[] = [];
+    tab.onMessage = (message) => events.push(message);
+    async function resume() {
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      const request = socket.sent.find((frame) => frame.method === 'session/resume')!;
+      assert.deepEqual(request.params, { sessionId });
+      return { socket, id: request.id };
+    }
+
+    tab.connect();
+    const first = await resume();
+    const error = { code: -32602, message: 'Session already active' };
+    first.socket.receive({ id: first.id, error });
+    await Promise.resolve();
+    t.mock.timers.tick(1);
+    assert.notEqual(sockets[sockets.length - 1], first.socket, 'a transient claim can retry');
+
+    const second = await resume();
+    const count = sockets.length;
+    second.socket.receive({
+      id: second.id, error: { ...error, data: { code: 'SESSION_ALREADY_ACTIVE' } },
+    });
+    await Promise.resolve();
+    t.mock.timers.tick(60_000);
+    assert.equal(sockets.length, count);
+    assert.equal(second.socket.readyState, 3);
+    assert.deepEqual(second.socket.sent.map((frame) => frame.method), ['initialize', 'session/resume']);
+    assert.deepEqual(events[events.length - 1], { type: 'session_busy' });
+
+    tab.connect();
+    const retry = await resume();
+    retry.socket.reply('session/resume', { messageCount: 1 });
+    await Promise.resolve();
+    retry.socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+    assert.equal(tab.connected, true);
+    assert.equal(events[events.length - 1]?.session_id, sessionId);
+  });
+
   await t.test('a tombstoned session stops automatic reconnect without creating a replacement', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const sessionId = 'a42d7981-8398-4b5c-a866-3bb27044afd7';
