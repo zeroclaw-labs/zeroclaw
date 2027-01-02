@@ -8821,12 +8821,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     let _ = write!(line_out, "<b>{inner}</b>");
                     continue;
                 }
-                // Italic: *text* or _text_ (single)
+                // Italic: *text* or _text_ (single). Like Markdown, the text
+                // must hug both asterisks, so a `* ` bullet or `2 * 3` stays
+                // literal.
                 if bytes[i] == b'*'
                     && (i == 0 || bytes[i - 1] != b'*')
                     && let Some((inner, _)) =
                         line.get(i + 1..).and_then(|rest| rest.split_once('*'))
                     && !inner.is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
                 {
                     i += 2 + inner.len();
                     let inner = Self::escape_html(inner);
@@ -19359,6 +19363,19 @@ mod tests {
             rendered,
             "<a href=\"https://example.com?q=&quot;x&quot;&amp;a=&#39;b&#39;\">click</a>"
         );
+    }
+
+    #[test]
+    fn telegram_markdown_to_html_keeps_bold_in_star_bullets() {
+        let rendered =
+            TelegramChannel::markdown_to_telegram_html("* **Plan**: ship it\n* **Risk**: low");
+        assert_eq!(rendered, "* <b>Plan</b>: ship it\n* <b>Risk</b>: low");
+    }
+
+    #[test]
+    fn telegram_markdown_to_html_leaves_spaced_asterisks_alone() {
+        let rendered = TelegramChannel::markdown_to_telegram_html("2 * 3 * 4 = 24, *note*");
+        assert_eq!(rendered, "2 * 3 * 4 = 24, <i>note</i>");
     }
 
     #[test]
