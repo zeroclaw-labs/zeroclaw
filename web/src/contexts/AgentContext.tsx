@@ -342,7 +342,7 @@ export interface AgentSessionRuntime {
     sessionId: string;
     autoReconnect?: boolean;
   }): SessionSocket;
-  getMessages(sessionId: string): Promise<SessionMessagesResponse>;
+  getMessages(sessionId: string, signal?: AbortSignal): Promise<SessionMessagesResponse>;
   /** Poll detached turns for transports that cannot reattach and replay. */
   getState?(sessionId: string, signal?: AbortSignal): Promise<SessionStateResponse>;
   delete(sessionId: string): Promise<{ deleted: boolean }>;
@@ -674,18 +674,19 @@ export function AgentProvider({
     hydrationFailedRef.current = null;
     if (pendingStartedOverRef.current !== sid) pendingStartedOverRef.current = null;
     const watch = new AbortController();
+    // Clearing or switching models cancels the watch, not the initial read
+    // that establishes session persistence. Only cancel that read on cleanup.
+    let failureHistory: AbortController | undefined;
     // Whether the gateway is still running this conversation's turn. Any
     // failure, including the 404 of a gateway without session persistence,
     // reads as no: the page then keeps its single transcript load. So does a
     // check without an answer by its deadline, or one the watch ends: each
     // check is cancelled and stops being awaited, whatever its request does.
     let runningTurnId = '';
+    // A terminal error id, null for a confirmed idle session, or unknown.
+    let failedTurnId: string | null | undefined;
     const getState = sessionRuntime.getState?.bind(sessionRuntime);
-    const turnStillRunning = async (): Promise<boolean> => {
-      if (!getState || watch.signal.aborted) return false;
-      // Only a check that starts after Stop's refusal may confirm it: one
-      // already out may carry an answer the gateway gave before the turn ended.
-      const refusedAtStart = stopRefusedRef.current;
+    const boundedRead = async <T,>(read: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       const check = new AbortController();
       const end = () => check.abort();
       const deadline = setTimeout(end, STATE_CHECK_TIMEOUT_MS);
@@ -694,7 +695,23 @@ export function AgentProvider({
         const ended = new Promise<never>((_, reject) => {
           check.signal.addEventListener('abort', () => reject(new Error('state check ended')));
         });
-        const res = await Promise.race([getState(sid, check.signal), ended]);
+        return await Promise.race([read(check.signal), ended]);
+      } finally {
+        clearTimeout(deadline);
+        watch.signal.removeEventListener('abort', end);
+      }
+    };
+    const turnStillRunning = async (): Promise<boolean> => {
+      failedTurnId = undefined;
+      if (!getState || watch.signal.aborted) return false;
+      // Only a check that starts after Stop's refusal may confirm it: one
+      // already out may carry an answer the gateway gave before the turn ended.
+      const refusedAtStart = stopRefusedRef.current;
+      try {
+        const res = await boundedRead(signal => getState(sid, signal));
+        if (res.session_id !== sid) return false;
+        if (res.state === 'error') failedTurnId = res.turn_id || undefined;
+        if (res.state === 'idle') failedTurnId = null;
         const turnId = res.state === 'running' ? res.turn_id ?? '' : null;
         const disowned = disownedTurnsRef.current.get(sid);
         if (disowned !== undefined && disowned !== turnId) disownedTurnsRef.current.delete(sid);
@@ -723,9 +740,6 @@ export function AgentProvider({
         return true;
       } catch {
         return false;
-      } finally {
-        clearTimeout(deadline);
-        watch.signal.removeEventListener('abort', end);
       }
     };
 
@@ -739,14 +753,48 @@ export function AgentProvider({
         // it leaves `running`, so a turn that ends after this answer is either
         // in the transcript or caught by the watch; asked afterwards, a turn
         // ending between the two reads would leave its answer unloaded.
-        const runningBeforeLoad = await turnStillRunning();
+        let runningBeforeLoad = await turnStillRunning();
         if (cancelled) return;
         reloadTurnCheckRef.current = { watch, state: runningBeforeLoad ? 'running' : 'idle' };
         // A running turn means the gateway still has the conversation: a
         // notice deferred before the check answered was about a live turn.
         if (runningBeforeLoad) pendingStartedOverRef.current = null;
-        const res = await sessionRuntime.getMessages(sid);
+        // A failure notice must use a snapshot requested after the error,
+        // never a coalesced GET from a previous visit while the turn ran.
+        if (failedTurnId) failureHistory = new AbortController();
+        let res = await sessionRuntime.getMessages(sid, failureHistory?.signal);
         if (cancelled) return;
+        if (res.session_id !== sid) throw new Error('Session transcript mismatch');
+        let confirmedFailure = false;
+        // Match the rows displayed by mapServerMessagesToPersisted.
+        let last = res.messages.length - 1;
+        while (last >= 0 && res.messages[last]?.role === 'system') last--;
+        // A detached viewer may have missed the terminal error frame. The
+        // state and transcript are separate reads: another client could have
+        // started or finished a different turn during the transcript load.
+        if (failedTurnId && res.session_persistence && res.messages[last]?.role === 'user'
+          && !watch.signal.aborted && !typingRef.current
+          && localMessageMutationVersionRef.current === hydrationStartedAtMutationVersion) {
+          const expected = failedTurnId;
+          runningBeforeLoad = await turnStillRunning();
+          if (cancelled) return;
+          if (runningBeforeLoad) {
+            reloadTurnCheckRef.current = { watch, state: 'running' };
+            pendingStartedOverRef.current = null;
+          } else if (!watch.signal.aborted && failedTurnId === expected) {
+            confirmedFailure = true;
+          } else if (!watch.signal.aborted && failedTurnId !== undefined) {
+            // Only refresh for a confirmed change. A failed secondary read
+            // must not discard the snapshot we have or block the composer.
+            try {
+              const latest = await boundedRead(signal => sessionRuntime.getMessages(sid, signal));
+              if (latest.session_id === sid && latest.session_persistence) res = latest;
+            } catch {
+              // Keep the initial snapshot without attributing an error to it.
+            }
+            if (cancelled) return;
+          }
+        }
         serverKeepsTranscriptsRef.current = res.session_persistence;
         setSessionPersistence(res.session_persistence);
         if (res.session_persistence) {
@@ -762,9 +810,17 @@ export function AgentProvider({
             const completedReplay = replayedCompletionRef.current === replay ? replay : undefined;
             if (completedReplay) replayedCompletionRef.current = null;
             const tail = uncommittedLocalTail(snapshotUsers, browserCopy);
+            const notices: ChatMessage[] = confirmedFailure && !completedReplay && !typingRef.current
+              && tail.length === 0 && hydrated[hydrated.length - 1]?.role === 'user'
+              ? [{
+                id: generateUUID(), role: 'agent', content: t('agent.turn_failed_without_reply'),
+                timestamp: new Date(), ephemeral: true, notice: true, fromHistory: true,
+              }]
+              : [];
             setMessages((previous) => [
               ...(getState ? hydrated : preserveAcpChatDetails(hydrated, previous, completedReplay)),
               ...tail,
+              ...notices,
               ...(completedReplay?.failure ? [completedReplay.failure] : []),
             ]);
           }
@@ -844,6 +900,7 @@ export function AgentProvider({
 
     return () => {
       cancelled = true;
+      failureHistory?.abort();
       watch.abort();
       // Every path that re-runs this effect mid-watch has already ended the
       // watch; should one not have, its lock must not outlive it.

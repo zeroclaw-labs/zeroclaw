@@ -161,7 +161,7 @@ globalThis.fetch = async (input, init) => {
 const { AgentProvider, useAgent, DETACHED_TURN_POLL_MS, STATE_CHECK_TIMEOUT_MS } = await import(
   './AgentContext.tsx'
 );
-const { deleteSession, HttpError, ApiError } = await import('../lib/api.ts');
+const { deleteSession, getSessionMessages, getSessionState, HttpError, ApiError } = await import('../lib/api.ts');
 const { DraftContext } = await import('../hooks/useDraft.ts');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
 const { MemoryRouter } = await import('react-router-dom');
@@ -3668,3 +3668,175 @@ test('whitespace streamed around a tool call never renders as blank lines', asyn
   assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
 });
+
+for (const outcome of ['same', 'other session', 'no id', 'idle', 'answered', 'no store', 'system row', 'new error', 'unavailable', 'finished', 'running']) {
+  test(`detached failure notice: ${outcome}`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const mounted = await mountChat(runtime, true);
+    try {
+      await openSocket(runtime, 0);
+      await settle();
+      await typeInComposer(mounted.renderer, 'unsent draft');
+      await act(async () => { mounted.context().sendMessage('task'); });
+      const calls = stateCallsFor(runtime, 'A');
+      runtime.queueStatePlan('A', async () => sessionState(
+        outcome === 'other session' ? 'B' : 'A', outcome === 'idle' ? 'idle' : 'error',
+        outcome === 'no id' ? undefined : 'one',
+      ));
+      const snapshot = new Deferred<SessionMessagesResponse>();
+      runtime.queueMessages('A', () => snapshot.promise);
+      await act(async () => { runtime.sockets[0]!.emitClose(1006); });
+      await openSocket(runtime, 0);
+      await flushPromises();
+      assert.equal(mounted.context().hydrated, false);
+      runtime.queueStatePlan('A', async () => {
+        if (outcome === 'unavailable') throw Error('offline');
+        if (outcome === 'running') return sessionState('A', 'running', 'two');
+        if (outcome === 'finished') return sessionState('A', 'idle');
+        return sessionState('A', 'error', outcome === 'new error' ? 'two' : 'one');
+      });
+      runtime.queueMessages('A', async () => answered('task', 'newer reply'));
+      const rows = outcome === 'answered' ? answered('task', 'saved reply')
+        : messagesResponse('A', outcome !== 'no store', ['task']);
+      if (outcome === 'system row') rows.messages.push({ role: 'system', content: 'metadata', created_at: null });
+      await act(async () => { snapshot.resolve(rows); });
+      await flushPromises();
+      const notices = mounted.context().messages.filter(m => m.notice && m.content.includes('Check the results'));
+      const show = outcome === 'same' || outcome === 'system row';
+      assert.equal(notices.length, show ? 1 : 0);
+      if (show) {
+        assert.equal(notices[0]!.fromHistory, true);
+        assert.equal(notices[0]!.ephemeral, true);
+        assert.ok(storage.getItem('zeroclaw_chat_history_v1:A')?.includes('task'));
+        assert.ok(!storage.getItem('zeroclaw_chat_history_v1:A')?.includes('Check the results'));
+      }
+      if (outcome === 'unavailable') assert.equal(runtime.messageCalls.length, 2);
+      if (outcome === 'finished') assert.ok(mounted.context().messages.some(m => m.content === 'newer reply'));
+      if (outcome === 'answered') assert.ok(mounted.context().messages.some(m => m.content === 'saved reply'));
+      assert.equal(mounted.context().typing, outcome === 'running');
+      const confirm = ['same', 'system row', 'new error', 'unavailable', 'finished', 'running'].includes(outcome);
+      assert.equal(stateCallsFor(runtime, 'A') - calls, confirm ? 2 : 1);
+      assert.equal(textarea(mounted.renderer).props.value, 'unsent draft');
+      assert.deepEqual(runtime.sockets.flatMap(s => s.sent), ['task']);
+    } finally { await unmount(mounted.renderer); }
+  });
+}
+
+for (const outcome of ['state timeout', 'other session', 'refresh failed', 'refresh timeout', 'refresh mismatch', 'clear']) {
+  test(`detached failure notice: keep the first snapshot on ${outcome}`, async () => {
+    const runtime = new FakeSessionRuntime();
+    const pending = new Deferred<SessionStateResponse>();
+    runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+    runtime.queueStatePlan('A', () => pending.promise);
+    runtime.queueMessages('A', async () => messagesResponse('A', true, ['first snapshot']));
+    runtime.queueMessages('A', async () => {
+      if (outcome === 'refresh timeout') return new Promise<SessionMessagesResponse>(() => {});
+      if (outcome === 'refresh mismatch') return messagesResponse('B', true, ['other transcript']);
+      throw Error('offline');
+    });
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const mounted = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(runtime.stateCalls.length, 2);
+      if (outcome === 'clear') {
+        await act(async () => { mounted.context().clearAllMessages(); });
+        assert.equal(runtime.stateCalls[1]!.signal?.aborted, true);
+      }
+      if (outcome !== 'state timeout') {
+        await act(async () => { pending.resolve(outcome === 'other session'
+          ? sessionState('B', 'error', 'one') : sessionState('A', 'idle')); });
+      }
+      await flushPromises();
+      await act(async () => { mock.timers.tick(STATE_CHECK_TIMEOUT_MS); });
+      await flushPromises();
+      assert.equal(mounted.context().hydrated, true);
+      assert.equal(mounted.context().sessionPersistence, true);
+      assert.deepEqual(mounted.context().messages.map(m => m.content), outcome === 'clear' ? [] : ['first snapshot']);
+      assert.equal(runtime.messageCalls.length, outcome.startsWith('refresh') ? 2 : 1);
+    } finally { mock.timers.reset(); await unmount(mounted.renderer); }
+  });
+}
+
+test('detached failure notice: do not attach an old failure after a local prompt', async () => {
+  storage.setItem('zeroclaw_chat_history_v1:A', JSON.stringify({ messages: [
+    { id: 'unsent', local: true, role: 'user', content: 'not committed', timestamp: new Date().toISOString() },
+  ] }));
+  const runtime = new FakeSessionRuntime();
+  for (let i = 0; i < 2; i++) runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+  runtime.queueMessages('A', async () => messagesResponse('A', true, ['older']));
+  const mounted = await mountChat(runtime);
+  try {
+    await settle();
+    assert.deepEqual(mounted.context().messages.map(m => m.content), ['older', 'not committed']);
+  } finally { await unmount(mounted.renderer); }
+});
+
+test('detached failure notice: a watched turn fails while away', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueStates('A', 'running');
+  for (let i = 0; i < 3; i++) runtime.queueStatePlan('A', async () => sessionState('A', 'error', 'one'));
+  runtime.queueMessages('A', async () => messagesResponse('A', true));
+  runtime.queueMessages('A', async () => answered('task'));
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const mounted = await mountChat(runtime);
+  try {
+    await flushPromises();
+    assert.equal(mounted.context().typing, true);
+    await advancePoll();
+    assert.equal(mounted.context().typing, false);
+    assert.equal(mounted.context().messages.filter(m => m.notice).length, 1);
+    assert.deepEqual(runtime.sockets.flatMap(s => s.sent), []);
+  } finally { mock.timers.reset(); await unmount(mounted.renderer); }
+});
+
+for (const ending of ['user', 'assistant'] as const) {
+  test(`detached failure notice: reopen with an older GET pending (last row: ${ending})`, async (t) => {
+    // Exercise the real API client's in-flight GET coalescing. Only hold the
+    // response taken while the second turn was still running.
+    const runtime = new FakeSessionRuntime();
+    runtime.getMessages = getSessionMessages;
+    runtime.getState = getSessionState;
+    const fetchFixture = globalThis.fetch;
+    const pending = new Deferred<Response>();
+    const earlier = ending === 'user' ? ['first'] : ['first', 'reply'];
+    const stale = Response.json(answered(...earlier));
+    const current = answered(...earlier);
+    current.messages.push({ role: 'user', content: 'second', created_at: null });
+    let historyReads = 0;
+    let stateReads = 0;
+    t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/sessions/A/state') {
+        return Response.json(sessionState('A', ++stateReads === 1 ? 'running' : 'error', 'two'));
+      }
+      if (input === '/api/sessions/A/messages') {
+        return ++historyReads === 1 ? pending.promise : Response.json(current);
+      }
+      return fetchFixture(input, init);
+    });
+    const first = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(historyReads, 1);
+      assert.equal(first.context().hydrated, false);
+    } finally { await unmount(first.renderer); }
+    const reopened = await mountChat(runtime);
+    try {
+      await flushPromises();
+      assert.equal(historyReads, 2, 'the new transcript must not wait for the stale GET');
+      assert.equal(stateReads, 3, 'confirm the same failure after the fresh read');
+      const messages = reopened.context().messages;
+      assert.deepEqual(messages.slice(0, -1).map(m => m.content), [...earlier, 'second']);
+      const notice = messages[messages.length - 1];
+      assert.ok(notice?.notice && notice.ephemeral);
+      assert.match(notice.content, /Check the results/);
+      await act(async () => { pending.resolve(stale); });
+      await flushPromises();
+      assert.deepEqual(reopened.context().messages, messages);
+      assert.deepEqual(runtime.sockets.flatMap(s => s.sent), []);
+    } finally {
+      pending.resolve(stale);
+      await unmount(reopened.renderer);
+    }
+  });
+}

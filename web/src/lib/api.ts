@@ -2338,9 +2338,11 @@ export function getSession(id: string): Promise<Session> {
 /** Load persisted gateway WebSocket chat transcript for the dashboard Agent Chat. */
 export function getSessionMessages(
   id: string,
+  signal?: AbortSignal,
 ): Promise<SessionMessagesResponse> {
   return apiFetch<SessionMessagesResponse>(
     `/api/sessions/${encodeURIComponent(id)}/messages`,
+    signal ? { signal } : {},
   );
 }
 
