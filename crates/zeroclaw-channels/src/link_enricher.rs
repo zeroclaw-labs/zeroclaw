@@ -94,15 +94,19 @@ fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
     http_client_builder(timeout_secs).build()
 }
 
-/// Extract the `<title>` tag content from HTML.
+/// Extract the `<title>` tag content from HTML, keeping the title's original
+/// casing.
+///
+/// The tag names are matched case-insensitively on an ASCII-lowercased copy.
+/// ASCII lowercasing never changes byte lengths, so offsets found in the copy
+/// are valid character boundaries in `html` as well.
 pub fn extract_title(html: &str) -> Option<String> {
-    // Case-insensitive search for <title>...</title>
-    let lower = html.to_lowercase();
-    let (_, after_tag_name) = lower.split_once("<title")?;
+    let lower = html.to_ascii_lowercase();
+    let tag_start = lower.find("<title")?;
     // Skip attributes if any (e.g. <title lang="en">)
-    let (_, after_open_tag) = after_tag_name.split_once('>')?;
-    let (title, _) = after_open_tag.split_once("</title")?;
-    let title = title.trim().to_string();
+    let open_end = tag_start + lower.get(tag_start..)?.find('>')? + 1;
+    let close_start = open_end + lower.get(open_end..)?.find("</title")?;
+    let title = html.get(open_end..close_start)?.trim().to_string();
     if title.is_empty() {
         None
     } else {
@@ -444,7 +448,7 @@ mod tests {
         let summary = fetch_link_summary(&client, &format!("http://public.test.:{port}/start"))
             .await
             .expect("public redirect should succeed");
-        assert_eq!(summary.title, "redirected");
+        assert_eq!(summary.title, "Redirected");
     }
 
     async fn mount_redirect_chain(server: &wiremock::MockServer, redirects: usize) {
@@ -512,19 +516,19 @@ mod tests {
     #[test]
     fn extract_title_basic() {
         let html = "<html><head><title>My Page Title</title></head><body>Hello</body></html>";
-        assert_eq!(extract_title(html), Some("my page title".to_string()));
+        assert_eq!(extract_title(html), Some("My Page Title".to_string()));
     }
 
     #[test]
     fn extract_title_with_entities() {
         let html = "<title>Tom &amp; Jerry&#39;s Page</title>";
-        assert_eq!(extract_title(html), Some("tom & jerry's page".to_string()));
+        assert_eq!(extract_title(html), Some("Tom & Jerry's Page".to_string()));
     }
 
     #[test]
     fn extract_title_case_insensitive() {
         let html = "<HTML><HEAD><TITLE>Upper Case</TITLE></HEAD></HTML>";
-        assert_eq!(extract_title(html), Some("upper case".to_string()));
+        assert_eq!(extract_title(html), Some("Upper Case".to_string()));
     }
 
     #[test]
@@ -535,7 +539,30 @@ mod tests {
         let result = extract_title(html);
         assert!(result.is_some());
         let title = result.unwrap();
-        assert!(title.contains("stanbul"));
+        assert_eq!(title, "İstanbul Guide");
+    }
+
+    #[tokio::test]
+    async fn fetch_link_summary_keeps_title_casing() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "<html><head><Title>GitHub - ZeroClaw Release v0.9 ÄÖÜ</Title></head>\
+                 <body>Hello</body></html>",
+                "text/html",
+            ))
+            .mount(&server)
+            .await;
+
+        let client = http_client_builder(10).build().unwrap();
+        let summary = fetch_link_summary(&client, &format!("{}/", server.uri()))
+            .await
+            .expect("summary");
+        assert_eq!(summary.title, "GitHub - ZeroClaw Release v0.9 ÄÖÜ");
     }
 
     #[test]
@@ -561,7 +588,7 @@ mod tests {
     #[test]
     fn extract_title_decodes_angle_bracket_entity() {
         let html = "<title>Tom &lt;3</title>";
-        assert_eq!(extract_title(html).as_deref(), Some("tom <3"));
+        assert_eq!(extract_title(html).as_deref(), Some("Tom <3"));
     }
 
     // ── Body text extraction ────────────────────────────────────────
