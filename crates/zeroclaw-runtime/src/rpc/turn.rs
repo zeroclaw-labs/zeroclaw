@@ -158,6 +158,53 @@ where
     Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
         + Send,
 {
+    execute_turn_prepared_with_mail(
+        agent,
+        prompt,
+        cancel,
+        attribution,
+        cost_context,
+        SessionTurnInputs {
+            prompts: session_prompts,
+            #[cfg(feature = "session-messages")]
+            mail: None,
+        },
+        connection_activity,
+        steering_rx,
+        admission,
+        callbacks,
+    )
+    .await
+}
+
+pub(crate) struct SessionTurnInputs {
+    pub(crate) prompts: Option<SessionPromptAdmission>,
+    #[cfg(feature = "session-messages")]
+    pub(crate) mail: Option<zeroclaw_kernel::agent::session_mail::SessionMailContext>,
+}
+
+pub(crate) async fn execute_turn_prepared_with_mail<F, Fut, P, Prep>(
+    agent: Arc<Mutex<Agent>>,
+    prompt: String,
+    cancel: CancellationToken,
+    attribution: TurnAttribution,
+    cost_context: Option<ToolLoopCostTrackingContext>,
+    session: SessionTurnInputs,
+    connection_activity: Option<crate::rpc::ConnectionActivity>,
+    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    admission: Option<TurnAdmission>,
+    callbacks: (P, F),
+) -> Result<TurnOutcome, TurnError>
+where
+    F: Fn(TurnEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+    P: FnOnce(tokio::sync::OwnedMutexGuard<Agent>) -> Prep + Send + 'static,
+    Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
+        + Send,
+{
+    let session_prompts = session.prompts;
+    #[cfg(feature = "session-messages")]
+    let session_mail = session.mail;
     let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
@@ -247,7 +294,20 @@ where
                     .await
             }),
         );
-        SessionPromptTurn::scope(session_prompt_tools_allowed, context, turn).await
+        let execution = SessionPromptTurn::scope(session_prompt_tools_allowed, context, turn);
+        #[cfg(feature = "session-messages")]
+        {
+            let sender = session_mail.as_ref().map(|mail| mail.sender.clone());
+            zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER
+                .scope(
+                    sender,
+                    zeroclaw_kernel::agent::session_mail::SESSION_MAIL
+                        .scope(session_mail, execution),
+                )
+                .await
+        }
+        #[cfg(not(feature = "session-messages"))]
+        execution.await
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));

@@ -11,6 +11,7 @@ publish = true
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 getrandom = "0.4"
 hex = "0.4"

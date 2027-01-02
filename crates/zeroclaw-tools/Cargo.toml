@@ -89,6 +89,7 @@ libc = "0.2"
 [features]
 task-ssh-broker = ["tokio/signal"]
 default = []
+session-messages = ["zeroclaw-infra/session-messages"]
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external", "dep:html5ever"]
 probe = ["dep:probe-rs"]
