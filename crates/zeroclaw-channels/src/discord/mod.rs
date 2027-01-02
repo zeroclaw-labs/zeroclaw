@@ -95,6 +95,8 @@ pub struct DiscordChannel {
     typing_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
+    /// Overrides the Discord REST base URL (tests use a local mock server).
+    api_base_override: Option<String>,
     /// Voice transcription config — when set, audio attachments are
     /// downloaded, transcribed, and their text inlined into the message.
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
@@ -181,6 +183,7 @@ impl DiscordChannel {
             reaction_scope: zeroclaw_config::schema::DiscordReactionScope::Off,
             typing_handles: Mutex::new(HashMap::new()),
             proxy_url: None,
+            api_base_override: None,
             transcription: None,
             transcription_manager: None,
             workspace_dir: None,
@@ -775,6 +778,12 @@ impl DiscordChannel {
             "channel.discord",
             self.proxy_url.as_deref(),
         )
+    }
+
+    fn api_base(&self) -> &str {
+        self.api_base_override
+            .as_deref()
+            .unwrap_or(DISCORD_API_BASE)
     }
 
     /// Check if a Discord user ID is in the allowlist.
@@ -3765,7 +3774,8 @@ impl Channel for DiscordChannel {
                 };
 
                 let client = self.http_client();
-                let msg_id = send_discord_message_json(
+                let msg_id = send_discord_message_json_at(
+                    self.api_base(),
                     &client,
                     &self.bot_token,
                     &message.recipient,
@@ -3834,7 +3844,8 @@ impl Channel for DiscordChannel {
                 };
 
                 let client = self.http_client();
-                match edit_discord_message(
+                match edit_discord_message_at(
+                    self.api_base(),
                     &client,
                     &self.bot_token,
                     recipient,
@@ -4048,10 +4059,18 @@ impl Channel for DiscordChannel {
         let reactions = decide_failure_reactions(&failures);
 
         let client = self.http_client();
+        let api_base = self.api_base();
 
         // Path 1: file attachments — delete draft and POST fresh message with files.
         if !local_files.is_empty() {
-            let _ = delete_discord_message(&client, &self.bot_token, recipient, message_id).await;
+            let _ = delete_discord_message_at(
+                api_base,
+                &client,
+                &self.bot_token,
+                recipient,
+                message_id,
+            )
+            .await;
 
             if local_files.len() > 10 {
                 local_files.truncate(10);
@@ -4067,7 +4086,8 @@ impl Channel for DiscordChannel {
                         components: component_action_rows.clone(),
                         ..Default::default()
                     };
-                    send_discord_message_payload_with_files(
+                    send_discord_message_payload_with_files_at(
+                        api_base,
                         &client,
                         &self.bot_token,
                         recipient,
@@ -4076,7 +4096,14 @@ impl Channel for DiscordChannel {
                     )
                     .await?
                 } else {
-                    send_discord_message_json(&client, &self.bot_token, recipient, chunk).await?
+                    send_discord_message_json_at(
+                        api_base,
+                        &client,
+                        &self.bot_token,
+                        recipient,
+                        chunk,
+                    )
+                    .await?
                 };
                 if first_message_id.is_none() {
                     first_message_id = Some(new_id);
@@ -4092,7 +4119,14 @@ impl Channel for DiscordChannel {
 
         // Path 2: text exceeds limit — delete draft and POST as chunked messages.
         if content.chars().count() > DISCORD_MAX_MESSAGE_LENGTH {
-            let _ = delete_discord_message(&client, &self.bot_token, recipient, message_id).await;
+            let _ = delete_discord_message_at(
+                api_base,
+                &client,
+                &self.bot_token,
+                recipient,
+                message_id,
+            )
+            .await;
 
             let chunks = split_message_for_discord(&content);
             let mut first_message_id: Option<String> = None;
@@ -4105,10 +4139,23 @@ impl Channel for DiscordChannel {
                         components: component_action_rows.clone(),
                         ..Default::default()
                     };
-                    send_discord_message_payload(&client, &self.bot_token, recipient, &payload)
-                        .await?
+                    send_discord_message_payload_at(
+                        api_base,
+                        &client,
+                        &self.bot_token,
+                        recipient,
+                        &payload,
+                    )
+                    .await?
                 } else {
-                    send_discord_message_json(&client, &self.bot_token, recipient, chunk).await?
+                    send_discord_message_json_at(
+                        api_base,
+                        &client,
+                        &self.bot_token,
+                        recipient,
+                        chunk,
+                    )
+                    .await?
                 };
                 if first_message_id.is_none() {
                     first_message_id = Some(new_id);
@@ -4128,7 +4175,8 @@ impl Channel for DiscordChannel {
             components: component_action_rows.clone(),
             ..Default::default()
         };
-        let reaction_target = match edit_discord_message_payload(
+        let reaction_target = match edit_discord_message_payload_at(
+            api_base,
             &client,
             &self.bot_token,
             recipient,
@@ -4146,9 +4194,22 @@ impl Channel for DiscordChannel {
                         .with_attrs(::serde_json::json!({"e": e.to_string()})),
                     "Discord finalize_draft edit failed: ; falling back to delete+send"
                 );
-                let _ =
-                    delete_discord_message(&client, &self.bot_token, recipient, message_id).await;
-                send_discord_message_payload(&client, &self.bot_token, recipient, &payload).await?
+                let _ = delete_discord_message_at(
+                    api_base,
+                    &client,
+                    &self.bot_token,
+                    recipient,
+                    message_id,
+                )
+                .await;
+                send_discord_message_payload_at(
+                    api_base,
+                    &client,
+                    &self.bot_token,
+                    recipient,
+                    &payload,
+                )
+                .await?
             }
         };
         self.apply_failure_reactions(recipient, Some(&reaction_target), &reactions)
@@ -4168,8 +4229,14 @@ impl Channel for DiscordChannel {
         self.last_draft_edit.lock().remove(recipient);
 
         let client = self.http_client();
-        if let Err(e) =
-            delete_discord_message(&client, &self.bot_token, recipient, message_id).await
+        if let Err(e) = delete_discord_message_at(
+            self.api_base(),
+            &client,
+            &self.bot_token,
+            recipient,
+            message_id,
+        )
+        .await
         {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -8666,6 +8733,137 @@ mod tests {
         // Should return Ok immediately (rate-limited) without making a network call.
         let result = ch.update_draft("chan", "fake_msg_id", "new text").await;
         assert!(result.is_ok());
+    }
+
+    fn discord_channel_with_api_base(
+        api_base: &str,
+        stream_mode: zeroclaw_config::schema::StreamMode,
+    ) -> DiscordChannel {
+        let mut ch = DiscordChannel::new(
+            "t".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        )
+        .with_streaming(stream_mode, 0, 0);
+        ch.api_base_override = Some(api_base.to_string());
+        ch
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_resends_when_the_final_edit_is_rate_limited() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/channels/chan/messages/draft"))
+            .respond_with(
+                ResponseTemplate::new(429).set_body_json(serde_json::json!({"retry_after": 1.0})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/channels/chan/messages/draft"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/channels/chan/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "fresh-1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ch = discord_channel_with_api_base(
+            &server.uri(),
+            zeroclaw_config::schema::StreamMode::Partial,
+        );
+        ch.finalize_draft("chan", "draft", "Answer ready.", false)
+            .await
+            .expect("rate-limited final edit must fall back to a fresh message");
+
+        let requests = server.received_requests().await.expect("requests");
+        let post = requests
+            .iter()
+            .find(|request| request.method.as_str() == "POST")
+            .expect("fallback POST");
+        let body = String::from_utf8_lossy(&post.body);
+        assert!(
+            body.contains("Answer ready."),
+            "fresh message must carry the final answer: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_reports_failure_when_edit_and_resend_are_rejected() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/channels/chan/messages/draft"))
+            .respond_with(
+                ResponseTemplate::new(429).set_body_json(serde_json::json!({"retry_after": 1.0})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/channels/chan/messages/draft"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/channels/chan/messages"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("rejected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ch = discord_channel_with_api_base(
+            &server.uri(),
+            zeroclaw_config::schema::StreamMode::Partial,
+        );
+        let error = ch
+            .finalize_draft("chan", "draft", "Answer ready.", false)
+            .await
+            .expect_err("a rejected final edit and rejected resend must not report success");
+        assert!(
+            error
+                .to_string()
+                .contains("Discord send message failed (500 Internal Server Error)"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_draft_keeps_progress_edits_best_effort_on_429() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/channels/chan/messages/draft"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ch = discord_channel_with_api_base(
+            &server.uri(),
+            zeroclaw_config::schema::StreamMode::Partial,
+        );
+        ch.update_draft("chan", "draft", "partial text")
+            .await
+            .expect("progress edits remain best-effort");
     }
 
     #[tokio::test]

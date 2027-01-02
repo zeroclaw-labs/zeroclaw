@@ -4330,14 +4330,30 @@ impl Channel for LarkChannel {
 
         let chunks = split_card_markdown(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
         let first = chunks.first().map(String::as_str).unwrap_or("");
-        self.patch_card_content(message_id, first).await?;
+        self.patch_card_content_strict(message_id, first).await?;
 
         if chunks.len() > 1 {
             let url = self.send_message_url(recipient);
-            for chunk in &chunks[1..] {
+            for (delivered, chunk) in (1..).zip(chunks[1..].iter()) {
                 let body = build_interactive_card_body(recipient, chunk);
-                self.send_json_with_token_refresh(&url, &mut token, &body, "finalize_draft chunk")
-                    .await?;
+                if let Err(error) = self
+                    .send_json_with_token_refresh(&url, &mut token, &body, "finalize_draft chunk")
+                    .await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "delivered_chunks": delivered,
+                                "error": format!("{error}"),
+                            })),
+                        "Lark: final draft delivered only in part"
+                    );
+                    return Err(anyhow::Error::new(
+                        zeroclaw_api::channel::FinalizePartialDelivery { delivered },
+                    ));
+                }
             }
         }
 
@@ -4360,6 +4376,27 @@ impl Channel for LarkChannel {
 
 impl LarkChannel {
     async fn patch_card_content(&self, message_id: &str, markdown: &str) -> anyhow::Result<()> {
+        self.patch_card_content_with_policy(message_id, markdown, false)
+            .await
+    }
+
+    /// PATCH the draft card and propagate a rejected edit. Finalization uses
+    /// this so a card left on the placeholder never counts as the answer.
+    async fn patch_card_content_strict(
+        &self,
+        message_id: &str,
+        markdown: &str,
+    ) -> anyhow::Result<()> {
+        self.patch_card_content_with_policy(message_id, markdown, true)
+            .await
+    }
+
+    async fn patch_card_content_with_policy(
+        &self,
+        message_id: &str,
+        markdown: &str,
+        strict: bool,
+    ) -> anyhow::Result<()> {
         let url = self.patch_message_url(message_id);
         let body = serde_json::json!({
             "content": build_card_content(markdown),
@@ -4382,52 +4419,92 @@ impl LarkChannel {
                         })),
                     "Lark: draft PATCH transport-failed (soft)"
                 );
+                if strict {
+                    return Err(anyhow::anyhow!(
+                        "Lark: final draft PATCH transport-failed: {err}"
+                    ));
+                }
                 return Ok(());
             }
         };
 
-        let body_for_inspect = if should_refresh_lark_tenant_token(status, &response) {
-            self.invalidate_token().await;
-            // Retry PATCH after token refresh — same soft-fail discipline:
-            // a transport error on the retry must not propagate.
-            let (retry_status, retry_response) = match self
-                .patch_or_send_once(&url, &body, true)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
+        let (final_status, body_for_inspect) =
+            if should_refresh_lark_tenant_token(status, &response) {
+                self.invalidate_token().await;
+                // Retry PATCH after token refresh — same soft-fail discipline:
+                // a transport error on the retry must not propagate.
+                let (retry_status, retry_response) =
+                    match self.patch_or_send_once(&url, &body, true).await {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note,
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "message_id": message_id,
+                                    "error": format!("{err}"),
+                                    "error_key": "lark.draft_patch.transport_failure_on_retry",
+                                })),
+                                "Lark: draft PATCH retry transport-failed (soft)"
+                            );
+                            if strict {
+                                return Err(anyhow::anyhow!(
+                                    "Lark: final draft PATCH retry transport-failed: {err}"
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    };
+                if should_refresh_lark_tenant_token(retry_status, &retry_response) {
                     ::zeroclaw_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note,)
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "message_id": message_id,
-                                "error": format!("{err}"),
-                                "error_key": "lark.draft_patch.transport_failure_on_retry",
+                                "body": retry_response,
+                                "error_key": "lark.draft_patch.unauthorized_after_refresh",
                             })),
-                        "Lark: draft PATCH retry transport-failed (soft)"
+                        "Lark: draft PATCH still unauthorized after token refresh"
                     );
+                    if strict {
+                        anyhow::bail!(
+                            "Lark: final draft PATCH rejected after token refresh: \
+                         status={retry_status}, body={retry_response}"
+                        );
+                    }
                     return Ok(());
                 }
+                (retry_status, retry_response)
+            } else {
+                (status, response)
             };
-            if should_refresh_lark_tenant_token(retry_status, &retry_response) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "message_id": message_id,
-                            "body": retry_response,
-                            "error_key": "lark.draft_patch.unauthorized_after_refresh",
-                        })),
-                    "Lark: draft PATCH still unauthorized after token refresh"
+
+        if !final_status.is_success() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "message_id": message_id,
+                        "status": final_status.as_u16(),
+                        "body": body_for_inspect,
+                        "error_key": "lark.draft_patch.non_success_status",
+                    })),
+                "Lark: draft PATCH non-success status"
+            );
+            if strict {
+                anyhow::bail!(
+                    "Lark: final draft PATCH rejected: status={final_status}, \
+                     body={body_for_inspect}"
                 );
-                return Ok(());
             }
-            retry_response
-        } else {
-            response
-        };
+            return Ok(());
+        }
 
         let code = extract_lark_response_code(&body_for_inspect).unwrap_or(0);
         if code == LARK_DRAFT_RATE_LIMIT_CODE {
@@ -4440,6 +4517,11 @@ impl LarkChannel {
                     })),
                 "Lark: draft PATCH rate-limited (code=230020)"
             );
+            if strict {
+                anyhow::bail!(
+                    "Lark: final draft PATCH rate-limited (code={LARK_DRAFT_RATE_LIMIT_CODE})"
+                );
+            }
             return Ok(());
         }
         if code != 0 {
@@ -4455,6 +4537,11 @@ impl LarkChannel {
                     })),
                 "Lark: draft PATCH soft-failed"
             );
+            if strict {
+                anyhow::bail!(
+                    "Lark: final draft PATCH rejected: code={code}, body={body_for_inspect}"
+                );
+            }
         }
         Ok(())
     }
@@ -6980,6 +7067,124 @@ mod tests {
         assert_eq!(ch.resolve_sender("oc_chat", Some("ou_user")), "ou_user");
         assert_eq!(ch.resolve_sender("oc_chat", None), "oc_chat");
         assert_eq!(ch.resolve_sender("oc_chat", Some("")), "oc_chat");
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_returns_error_when_the_final_card_update_is_rejected() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-reject",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex("/im/v1/messages/om_draft_rejected"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({"code": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel().with_streaming(StreamMode::Partial, 500);
+        ch.api_base_override = Some(server.uri());
+
+        let error = ch
+            .finalize_draft("oc_chat1", "om_draft_rejected", "Answer ready.", false)
+            .await
+            .expect_err("a rejected final card update must not report success");
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::channel::FinalizePartialDelivery>()
+                .is_none(),
+            "nothing was delivered, so the failure must be retryable: {error:#}"
+        );
+
+        let requests = server.received_requests().await.expect("requests");
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.url.path() == "/im/v1/messages"),
+            "a rejected final edit must not post overflow cards"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_reports_partial_delivery_when_overflow_card_send_fails() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-partial",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex("/im/v1/messages/om_draft_overflow"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({"code": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel().with_streaming(StreamMode::Partial, 500);
+        ch.api_base_override = Some(server.uri());
+        let long = "a".repeat(LARK_CARD_MARKDOWN_MAX_BYTES + 1_000);
+
+        let error = ch
+            .finalize_draft("oc_chat1", "om_draft_overflow", &long, false)
+            .await
+            .expect_err("an overflow chunk failure must not report full delivery");
+        let partial = error
+            .downcast_ref::<zeroclaw_api::channel::FinalizePartialDelivery>()
+            .expect("the first chunk was accepted, so the caller must not resend it");
+        assert_eq!(partial.delivered, 1);
+    }
+
+    #[tokio::test]
+    async fn update_draft_remains_best_effort_when_the_card_update_is_rejected() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-soft",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex("/im/v1/messages/om_draft_soft"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({"code": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel().with_streaming(StreamMode::Partial, 500);
+        ch.api_base_override = Some(server.uri());
+        ch.update_draft("oc_chat1", "om_draft_soft", "partial text")
+            .await
+            .expect("progress edits must stay best-effort");
     }
 
     #[tokio::test]

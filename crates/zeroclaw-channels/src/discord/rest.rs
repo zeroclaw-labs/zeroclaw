@@ -8,18 +8,19 @@ use std::path::PathBuf;
 
 use reqwest::multipart::{Form, Part};
 
+use super::slash::DISCORD_API_BASE;
 use super::types::DiscordOutgoing;
 
 /// POST a content-only plain-text message and return the new message's ID.
-/// A thin adapter over [`send_discord_message_payload`] for the many callers
-/// (non-first chunks, streaming replies, approvals) that send no embeds.
-pub(crate) async fn send_discord_message_json(
+pub(crate) async fn send_discord_message_json_at(
+    api_base: &str,
     client: &reqwest::Client,
     bot_token: &str,
     recipient: &str,
     content: &str,
 ) -> anyhow::Result<String> {
-    send_discord_message_payload(
+    send_discord_message_payload_at(
+        api_base,
         client,
         bot_token,
         recipient,
@@ -36,7 +37,17 @@ pub(crate) async fn send_discord_message_payload(
     recipient: &str,
     payload: &DiscordOutgoing,
 ) -> anyhow::Result<String> {
-    let url = format!("https://discord.com/api/v10/channels/{recipient}/messages");
+    send_discord_message_payload_at(DISCORD_API_BASE, client, bot_token, recipient, payload).await
+}
+
+pub(crate) async fn send_discord_message_payload_at(
+    api_base: &str,
+    client: &reqwest::Client,
+    bot_token: &str,
+    recipient: &str,
+    payload: &DiscordOutgoing,
+) -> anyhow::Result<String> {
+    let url = format!("{api_base}/channels/{recipient}/messages");
     let body = payload.to_rest_json();
 
     let resp = client
@@ -67,7 +78,26 @@ pub(crate) async fn send_discord_message_payload_with_files(
     payload: &DiscordOutgoing,
     files: &[PathBuf],
 ) -> anyhow::Result<String> {
-    let url = format!("https://discord.com/api/v10/channels/{recipient}/messages");
+    send_discord_message_payload_with_files_at(
+        DISCORD_API_BASE,
+        client,
+        bot_token,
+        recipient,
+        payload,
+        files,
+    )
+    .await
+}
+
+pub(crate) async fn send_discord_message_payload_with_files_at(
+    api_base: &str,
+    client: &reqwest::Client,
+    bot_token: &str,
+    recipient: &str,
+    payload: &DiscordOutgoing,
+    files: &[PathBuf],
+) -> anyhow::Result<String> {
+    let url = format!("{api_base}/channels/{recipient}/messages");
 
     let mut form = Form::new().text("payload_json", payload.payload_json());
 
@@ -136,16 +166,17 @@ async fn extract_message_id(resp: reqwest::Response) -> anyhow::Result<String> {
         })
 }
 
-/// Edit an existing Discord message with content only. A thin adapter over
-/// [`edit_discord_message_payload`].
-pub(crate) async fn edit_discord_message(
+/// Edit an existing Discord message with content only.
+pub(crate) async fn edit_discord_message_at(
+    api_base: &str,
     client: &reqwest::Client,
     bot_token: &str,
     channel_id: &str,
     message_id: &str,
     content: &str,
 ) -> anyhow::Result<()> {
-    edit_discord_message_payload(
+    edit_discord_message_payload_at(
+        api_base,
         client,
         bot_token,
         channel_id,
@@ -155,14 +186,16 @@ pub(crate) async fn edit_discord_message(
     .await
 }
 
-pub(crate) async fn edit_discord_message_payload(
+/// Edit an existing Discord message with an embeds/components payload.
+pub(crate) async fn edit_discord_message_payload_at(
+    api_base: &str,
     client: &reqwest::Client,
     bot_token: &str,
     channel_id: &str,
     message_id: &str,
     payload: &DiscordOutgoing,
 ) -> anyhow::Result<()> {
-    let url = format!("https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}");
+    let url = format!("{api_base}/channels/{channel_id}/messages/{message_id}");
     let body = payload.to_rest_json();
 
     let resp = client
@@ -171,15 +204,6 @@ pub(crate) async fn edit_discord_message_payload(
         .json(&body)
         .send()
         .await?;
-
-    if resp.status().as_u16() == 429 {
-        ::zeroclaw_log::record!(
-            DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            "edit message rate-limited (429), skipping update"
-        );
-        return Ok(());
-    }
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -194,15 +218,14 @@ pub(crate) async fn edit_discord_message_payload(
 }
 
 /// Delete a Discord message.
-/// Returns `Ok(())` on success. On HTTP 429 (rate limited), logs at debug
-/// level and returns `Ok(())` since a stale message is cosmetic only.
-pub(crate) async fn delete_discord_message(
+pub(crate) async fn delete_discord_message_at(
+    api_base: &str,
     client: &reqwest::Client,
     bot_token: &str,
     channel_id: &str,
     message_id: &str,
 ) -> anyhow::Result<()> {
-    let url = format!("https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}");
+    let url = format!("{api_base}/channels/{channel_id}/messages/{message_id}");
 
     let resp = client
         .delete(&url)
