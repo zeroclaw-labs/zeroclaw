@@ -2434,6 +2434,25 @@ mod tests {
             .await;
     }
 
+    /// Debug builds on Windows need more than the 2 MiB test thread stack for
+    /// the probe tests.
+    fn block_on_large_stack<F: std::future::Future<Output = ()>>(
+        test: impl FnOnce() -> F + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(test());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     async fn env_override_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
         use std::sync::OnceLock;
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -4212,8 +4231,15 @@ mod tests {
     /// resolve at boot: that stale credential is not what the runtime will
     /// send, and constructing or dispatching with it can fail the update over a
     /// key that was never going to be used.
-    #[tokio::test]
-    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+    #[test]
+    fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override() {
+        block_on_large_stack(
+            set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body,
+        );
+    }
+
+    async fn set_default_does_not_probe_with_the_snapshot_key_after_an_explicit_empty_override_body()
+     {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4441,8 +4467,15 @@ mod tests {
     /// The composed unavailable-model boundary the linked issue calls for: a
     /// realistic `model_not_found` rejection from the endpoint must reach the
     /// operator as an unsuccessful result and restore the persisted alias.
-    #[tokio::test]
-    async fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found() {
+    #[test]
+    fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found() {
+        block_on_large_stack(
+            set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found_inner,
+        );
+    }
+
+    async fn set_default_restores_the_persisted_alias_when_the_effective_model_is_not_found_inner()
+    {
         use wiremock::MockServer;
 
         let _env_guard = env_override_test_lock().await;
@@ -4814,8 +4847,12 @@ mod tests {
     /// When the environment overrides the alias model, the probe validates the
     /// environment-effective model, so a failure must name that model rather
     /// than the one just written to disk.
-    #[tokio::test]
-    async fn set_default_failure_names_the_environment_effective_model() {
+    #[test]
+    fn set_default_failure_names_the_environment_effective_model() {
+        block_on_large_stack(set_default_failure_names_the_environment_effective_model_inner);
+    }
+
+    async fn set_default_failure_names_the_environment_effective_model_inner() {
         use wiremock::MockServer;
 
         let _env_guard = env_override_test_lock().await;

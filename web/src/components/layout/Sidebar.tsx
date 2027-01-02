@@ -23,7 +23,7 @@ import {
   Workflow,
   Wrench,
 } from 'lucide-react';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getStatus } from '@/lib/api';
@@ -35,11 +35,11 @@ import type { StatusResponse } from '@/types/api';
 interface NavItem {
   to: string;
   icon: typeof LayoutDashboard;
-  labelKey: string;
+  labelKey: TranslationKey;
 }
 
 interface NavGroup {
-  headingKey: string;
+  headingKey: TranslationKey;
   items: NavItem[];
 }
 

@@ -69,6 +69,21 @@ mod component {
             .map_or(0, |entry| entry.revision)
     }
 
+    fn record_typing(event: &str, recipient: &str) -> Result<(), String> {
+        let existing = state_get("typing-events").map_err(|_| "read typing events")?;
+        let mut events = existing
+            .as_ref()
+            .map_or_else(Vec::new, |entry| entry.value.clone());
+        events.extend_from_slice(format!("{event}:{recipient}\n").as_bytes());
+        state_put(
+            "typing-events",
+            &events,
+            existing.map(|entry| entry.revision),
+        )
+        .map_err(|_| "write typing events".to_string())?;
+        Ok(())
+    }
+
     fn current_public_config() -> Result<serde_json::Value, String> {
         let config = config_get().map_err(|_| "expected point-of-use public config".to_string())?;
         serde_json::from_str(&config).map_err(|_| "expected public config object".to_string())
@@ -254,6 +269,8 @@ mod component {
                     | ChannelCapabilities::SELF_HANDLE
                     | ChannelCapabilities::WEBHOOK_INGRESS
                     | ChannelCapabilities::REQUEST_CHOICE
+                    | ChannelCapabilities::START_TYPING
+                    | ChannelCapabilities::STOP_TYPING
             } else {
                 ChannelCapabilities::empty()
             }
@@ -297,12 +314,13 @@ mod component {
             false
         }
 
-        fn start_typing(_recipient: String) -> Result<(), String> {
-            Ok(())
+        fn start_typing(recipient: String) -> Result<(), String> {
+            state_get("typing-gate").map_err(|_| "read typing gate")?;
+            record_typing("start", &recipient)
         }
 
-        fn stop_typing(_recipient: String) -> Result<(), String> {
-            Ok(())
+        fn stop_typing(recipient: String) -> Result<(), String> {
+            record_typing("stop", &recipient)
         }
 
         fn supports_draft_updates() -> bool {

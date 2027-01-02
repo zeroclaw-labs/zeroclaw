@@ -4483,6 +4483,9 @@ mod tests {
             config: authority.live_handle(),
             config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider),
             model: "test-model".into(),
             temperature: None,
@@ -5852,8 +5855,26 @@ mod tests {
     /// validation, which for migration acceptance is stricter than
     /// resilient boot. The original file, backup state, and published
     /// pair must all remain unchanged.
-    #[tokio::test]
-    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+    #[test]
+    fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement() {
+        // Debug builds on Windows need more than the 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(
+                        migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner(),
+                    );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn migrate_refuses_a_parsed_but_invalid_candidate_before_replacement_inner() {
         // A valid, unencrypted v1 body; migration acceptance is tested,
         // not secret hydration.
         let v1 = zeroclaw_config::migration::generate(

@@ -4936,6 +4936,9 @@ async fn validate_image_content_with_projection(
 
     // Decode in a blocking pool to avoid stalling the async executor.
     tokio::task::spawn_blocking(move || {
+        // A slice, like every other decode call: a reader over `&Vec<u8>` is a
+        // second copy of each decoder in the binary.
+        let bytes = bytes_owned.as_slice();
         let effective_cap = MAX_DECODED_IMAGE_ALLOC_BYTES.min(budget_cap);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_DECODED_IMAGE_DIMENSION);
@@ -4944,17 +4947,16 @@ async fn validate_image_content_with_projection(
 
         match format {
             image::ImageFormat::Gif => {
-                let mut decoder =
-                    image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes_owned))
-                        .map_err(|error| {
-                            image_error_failure(
-                                &source_owned,
-                                &mime_owned,
-                                error,
-                                projected_allocation,
-                                budget_cap,
-                            )
-                        })?;
+                let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+                    .map_err(|error| {
+                        image_error_failure(
+                            &source_owned,
+                            &mime_owned,
+                            error,
+                            projected_allocation,
+                            budget_cap,
+                        )
+                    })?;
                 // `GifDecoder` starts with `Limits::no_limits()`. Apply limits
                 // before frame iteration so an oversized canvas/frame is
                 // refused by the decoder before its output buffer is allocated.
@@ -5000,7 +5002,7 @@ async fn validate_image_content_with_projection(
                 // level PNG decoder; setting limits only after construction
                 // would leave its internal buffers unconstrained.
                 let decoder = image::codecs::png::PngDecoder::with_limits(
-                    std::io::Cursor::new(&bytes_owned),
+                    std::io::Cursor::new(bytes),
                     limits,
                 )
                 .map_err(|error| {
@@ -5076,17 +5078,18 @@ async fn validate_image_content_with_projection(
                 }
             }
             image::ImageFormat::WebP => {
-                let mut decoder =
-                    image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes_owned))
-                        .map_err(|error| {
-                            image_error_failure(
-                                &source_owned,
-                                &mime_owned,
-                                error,
-                                projected_allocation,
-                                budget_cap,
-                            )
-                        })?;
+                let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(
+                    bytes,
+                ))
+                .map_err(|error| {
+                    image_error_failure(
+                        &source_owned,
+                        &mime_owned,
+                        error,
+                        projected_allocation,
+                        budget_cap,
+                    )
+                })?;
                 image::ImageDecoder::set_limits(&mut decoder, limits).map_err(|error| {
                     image_error_failure(
                         &source_owned,
@@ -5123,7 +5126,7 @@ async fn validate_image_content_with_projection(
                 }
             }
             image::ImageFormat::Jpeg => {
-                let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes_owned));
+                let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
                 reader.set_format(format);
                 reader.limits(limits);
                 let image = reader.decode().map_err(|error| {

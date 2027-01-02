@@ -7693,8 +7693,8 @@ async fn run_draft_updater_with_leak_detection(
                 // falls back to the adapter's chat preference, just as final delivery does.
                 use zeroclaw_config::multi_agent::OutputModality;
                 let voice_override = turn_routing.as_ref().and_then(|(routing, sender_voice)| {
-                    let routes = routing.lock().unwrap_or_else(|error| error.into_inner());
-                    match routes.last() {
+                    let turn = routing.lock().unwrap_or_else(|error| error.into_inner());
+                    match turn.routes.last() {
                         None => *sender_voice,
                         Some(route)
                             if route.channel.as_deref().is_some_and(|ch| !ch.is_empty())
@@ -9248,7 +9248,7 @@ fn scrub_typing_error(error: &anyhow::Error) -> String {
     zeroclaw_runtime::security::scrub(&error.to_string())
 }
 
-fn spawn_scoped_typing_task(
+pub(super) fn spawn_scoped_typing_task(
     channel: Arc<dyn Channel>,
     recipient: String,
     cancellation_token: CancellationToken,
@@ -9264,7 +9264,12 @@ fn spawn_scoped_typing_task(
                 biased;
                 () = stop_signal.cancelled() => break,
                 _ = interval.tick() => {
-                    if let Err(e) = channel.start_typing(&recipient).await {
+                    let result = tokio::select! {
+                        biased;
+                        () = stop_signal.cancelled() => break,
+                        result = channel.start_typing(&recipient) => result,
+                    };
+                    if let Err(e) = result {
                         ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": scrub_typing_error(&e)})), "failed to start typing");
                     }
                 }
@@ -10974,6 +10979,25 @@ fn resolve_cold_crumb_provenance_result(
     }
 }
 
+/// A receipt covers the final answer only. Turn-flush drafts may still own
+/// earlier narration that failed to send. Finalize just that pending suffix
+/// under the original voice policy, without replaying the answer.
+async fn finish_duplicate_draft(
+    channel: &dyn Channel,
+    recipient: &str,
+    draft_id: &str,
+    is_redirect: bool,
+    final_message: &SendMessage,
+) -> anyhow::Result<()> {
+    if !is_redirect && !final_message.force_voice && channel.supports_turn_flush_narration() {
+        channel
+            .finalize_draft(recipient, draft_id, "", final_message.suppress_voice)
+            .await
+    } else {
+        channel.cancel_draft(recipient, draft_id).await
+    }
+}
+
 async fn process_channel_message_body(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -11005,7 +11029,9 @@ async fn process_channel_message_body(
     // same final identity this path reads and writes.
     let mut msg = msg;
 
-    let target_channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
+    let target_entry = find_channel_entry_for_message(&ctx.channels_by_name, &msg);
+    let originating_channel_key = target_entry.as_ref().map(|(key, _)| key.clone());
+    let target_channel = target_entry.map(|(_, ch)| ch);
 
     if let Some(channel) = target_channel.as_ref() {
         if channel.drop_self_messages(&msg) {
@@ -12110,7 +12136,7 @@ async fn process_channel_message_body(
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
     let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        std::sync::Arc::new(std::sync::Mutex::new(tools::TurnRouting::default()));
 
     let sender_voice = sender_prefers_voice(&ctx, &msg);
     let draft_updater = if use_draft_streaming {
@@ -12485,8 +12511,27 @@ async fn process_channel_message_body(
             }, &recovery));
             // Scope this turn's routing handle so concurrent same-agent turns,
             // which share one SendViaTool, never read each other's routes.
+            // After a tool-using turn the ordinary reply is threaded with
+            // `followup_thread_id` (except CLI). Immediate `send_via` must
+            // inherit that same identity so the duplicate guard compares the
+            // destination the final reply will actually use.
+            let reply_thread_ts = if msg.channel == "cli" {
+                msg.thread_ts.clone()
+            } else {
+                followup_thread_id(&msg)
+            };
+            let reply_identity = SendMessage::reply_to(&msg, "");
+            let reply_context = tools::TurnReplyContext {
+                channel_key: originating_channel_key.clone(),
+                recipient: msg.reply_target.clone(),
+                thread_ts: reply_thread_ts,
+                in_reply_to: Some(msg.id.clone()),
+                subject: reply_identity.subject,
+                references: reply_identity.references,
+            };
             let tool_loop =
                 tools::TURN_ROUTING.scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
+            let tool_loop = tools::TURN_REPLY_CONTEXT.scope(Some(reply_context), tool_loop);
             let tool_loop =
                 zeroclaw_runtime::security::channel_restriction::with_inherited_channel_tool_restriction(
                     channel_restriction.clone(),
@@ -13023,11 +13068,10 @@ async fn process_channel_message_body(
             // the per-turn handle scoped into TURN_ROUTING around the loop above
             // so outbound leak redaction uses the actual delivery destination's
             // format when a reply is redirected to a plain-text channel.
-            let turn_route = turn_routing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last()
-                .cloned();
+            let (turn_route, immediate_sends) = {
+                let turn = turn_routing.lock().unwrap_or_else(|e| e.into_inner());
+                (turn.routes.last().cloned(), turn.immediate_sends.clone())
+            };
             let outbound_format_channel = turn_route
                 .as_ref()
                 .and_then(|r| r.channel.as_deref())
@@ -13191,13 +13235,111 @@ async fn process_channel_message_body(
                     .and_then(|r| r.channel.as_deref())
                     .is_some()
                     || delivery_recipient != msg.reply_target;
+                let delivery_channel_key = turn_route
+                    .as_ref()
+                    .and_then(|r| r.channel.clone())
+                    .filter(|k| !k.is_empty())
+                    .or_else(|| originating_channel_key.clone());
+                // Same-turn duplicate guard: models sometimes place identical
+                // text in both the assistant `content` and an immediate
+                // `send_via` `body`. When that immediate send already delivered
+                // exactly this content to exactly this destination, delivering
+                // the ordinary reply again would double the message. Different
+                // content, or the same content to a different destination, is
+                // intentional fanout and delivers normally.
+                //
+                // Thread and reply identity are part of the destination: an
+                // immediate `send_via` is top-level unless it inherited the
+                // turn's reply identity, while the ordinary reply preserves
+                // `msg.thread_ts` / `in_reply_to`. A threaded turn must still
+                // receive its in-thread reply.
+                let mut final_message = if is_redirect {
+                    SendMessage::new(&delivered_response, &delivery_recipient)
+                        .in_thread(msg.thread_ts.clone())
+                        .with_routed_peer(turn_route.as_ref().and_then(|route| route.routed_peer()))
+                } else {
+                    SendMessage::reply_to(&msg, &delivered_response)
+                        .with_cancellation(cancellation_token.clone())
+                };
+                if suppress_voice_override.unwrap_or(false) {
+                    final_message = final_message.suppress_voice();
+                } else if force_voice_override {
+                    final_message = final_message.force_voice();
+                }
+                let duplicate_of_immediate_send = immediate_sends.iter().any(|s| {
+                    Some(s.channel_key.as_str()) == delivery_channel_key.as_deref()
+                        && s.recipient == delivery_recipient
+                        && s.body == delivered_response.trim()
+                        && s.thread_ts == final_message.thread_ts
+                        && s.in_reply_to == final_message.in_reply_to
+                        && s.subject == final_message.subject
+                        && s.references == final_message.references
+                        && channel.matches_final_delivery(
+                            s.delivery,
+                            &final_message,
+                            !is_redirect && draft_message_id.is_some(),
+                        )
+                });
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
                 enum ReplyDelivery {
                     Complete,
                     Partial,
                 }
-                let delivery_result = if is_redirect {
+                let delivery_result = if duplicate_of_immediate_send {
+                    // The draft belongs to the originating channel/recipient,
+                    // even when routing later redirected the final reply.
+                    if let (Some(orig_ch), Some(draft_id)) =
+                        (target_channel.as_ref(), draft_message_id.as_deref())
+                        && let Err(error) = finish_duplicate_draft(
+                            orig_ch.as_ref(),
+                            &msg.reply_target,
+                            draft_id,
+                            is_redirect,
+                            &final_message,
+                        )
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": zeroclaw_runtime::security::scrub(&error.to_string())
+                            })),
+                            "failed to finish draft after duplicate suppression"
+                        );
+                    }
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "channel": delivery_channel_key,
+                                "recipient": delivery_recipient,
+                            })),
+                        "suppressing final reply: an immediate send_via delivery already sent identical content to this destination this turn"
+                    );
+                    // The body already landed, but channels that swap a native
+                    // acknowledgement only from `send_final` still need that
+                    // completion. Skipping it would leave the inbound message
+                    // in the in-progress state.
+                    if let Err(e) = channel.complete_final_reply(&final_message).await {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "failed to complete final-reply acknowledgement after duplicate suppression"
+                        );
+                    }
+                    Ok(ReplyDelivery::Complete)
+                } else if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
                     // draft on the originating channel before delivering elsewhere.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -13205,21 +13347,8 @@ async fn process_channel_message_body(
                     {
                         let _ = orig_ch.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let suppress = suppress_voice_override.unwrap_or(false);
-                    // A reply redirected to an external peer's route is posted
-                    // for that peer; the channel renders the mention.
-                    let mut send_msg = SendMessage::new(&delivered_response, &delivery_recipient)
-                        .in_thread(msg.thread_ts.clone())
-                        .with_routed_peer(
-                            turn_route.as_ref().and_then(|route| route.routed_peer()),
-                        );
-                    if suppress {
-                        send_msg = send_msg.suppress_voice();
-                    } else if force_voice_override {
-                        send_msg = send_msg.force_voice();
-                    }
                     channel
-                        .send_final(&send_msg)
+                        .send_final(&final_message)
                         .await
                         .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
@@ -13340,16 +13469,7 @@ async fn process_channel_message_body(
                         }
                     }
                 } else {
-                    // No draft — plain send.
-                    let suppress = suppress_voice_override.unwrap_or(false);
-                    let mut send_msg = SendMessage::reply_to(&msg, &delivered_response)
-                        .with_cancellation(cancellation_token.clone());
-                    if suppress {
-                        send_msg = send_msg.suppress_voice();
-                    } else if force_voice_override {
-                        send_msg = send_msg.force_voice();
-                    }
-                    match channel.send_final(&send_msg).await {
+                    match channel.send_final(&final_message).await {
                         Ok(()) => Ok(ReplyDelivery::Complete),
                         Err(e) => {
                             ::zeroclaw_log::record!(
@@ -16772,6 +16892,29 @@ fn find_channel_for_message<'a>(
     msg.channel
         .split_once(':')
         .and_then(|(base, _)| channels.get(base))
+}
+
+/// Like [`find_channel_for_message`], but also returns the registry key the
+/// channel resolved under, so delivery accounting can compare destinations
+/// in the same key namespace `send_via` records them in.
+fn find_channel_entry_for_message(
+    channels: &HashMap<String, Arc<dyn Channel>>,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> Option<(String, Arc<dyn Channel>)> {
+    if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
+        let composite = format!("{}.{alias}", msg.channel);
+        if let Some(ch) = channels.get(&composite) {
+            return Some((composite, Arc::clone(ch)));
+        }
+    }
+    if let Some(ch) = channels.get(&msg.channel) {
+        return Some((msg.channel.clone(), Arc::clone(ch)));
+    }
+    msg.channel.split_once(':').and_then(|(base, _)| {
+        channels
+            .get(base)
+            .map(|ch| (base.to_string(), Arc::clone(ch)))
+    })
 }
 
 fn send_message_to_peer_tool_available(
@@ -31377,6 +31520,7 @@ api_key = "anthropic-key"
     struct RecordingChannel {
         sent_messages: tokio::sync::Mutex<Vec<String>>,
         final_send_calls: AtomicUsize,
+        complete_final_reply_calls: AtomicUsize,
         start_typing_calls: AtomicUsize,
         stop_typing_calls: AtomicUsize,
         reactions_added: tokio::sync::Mutex<Vec<(String, String, String)>>,
@@ -31455,6 +31599,14 @@ api_key = "anthropic-key"
     impl Channel for SendMessageRecordingChannel {
         fn name(&self) -> &str {
             self.channel_name
+        }
+
+        async fn send_with_delivery(
+            &self,
+            message: &SendMessage,
+        ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
+            self.send(message).await?;
+            Ok(::zeroclaw_api::channel::SendDelivery::Text)
         }
 
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
@@ -32410,6 +32562,14 @@ api_key = "anthropic-key"
             "test-channel"
         }
 
+        async fn send_with_delivery(
+            &self,
+            message: &SendMessage,
+        ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
+            self.send(message).await?;
+            Ok(::zeroclaw_api::channel::SendDelivery::Text)
+        }
+
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.sent_messages
                 .lock()
@@ -32421,6 +32581,12 @@ api_key = "anthropic-key"
         async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.final_send_calls.fetch_add(1, Ordering::SeqCst);
             self.send(message).await
+        }
+
+        async fn complete_final_reply(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.complete_final_reply_calls
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn listen(
@@ -34436,6 +34602,846 @@ runtime_profile = "hinted"
                 "chat-42".to_string(),
                 "ok".to_string()
             )]
+        );
+    }
+
+    /// Provider that first calls `send_via` with a `body` targeting the test
+    /// channel, then answers the tool-result round with `final_text` as the
+    /// turn's assistant content.
+    struct SendViaBodyModelProvider {
+        body: &'static str,
+        final_text: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SendViaBodyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(format!(
+                "<tool_call>\n{{\"name\":\"send_via\",\"arguments\":{{\"target\":\"test-channel\",\"body\":\"{}\"}}}}\n</tool_call>",
+                self.body
+            ))
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let has_tool_results = messages
+                .iter()
+                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            if has_tool_results {
+                Ok(self.final_text.to_string())
+            } else {
+                self.chat_with_system(None, "", model, temperature).await
+            }
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for SendViaBodyModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "SendViaBodyModelProvider"
+        }
+    }
+
+    /// Real `SendViaTool` wired to the given channel under the same
+    /// `"test-channel"` key the orchestrator's registry uses, in a peer group
+    /// whose external peer matches the test message's reply target.
+    fn send_via_tool_for(channel: Arc<dyn Channel>) -> Box<dyn Tool> {
+        send_via_tool_for_modality(
+            channel,
+            zeroclaw_config::multi_agent::OutputModality::Mirror,
+        )
+    }
+
+    fn send_via_tool_for_modality(
+        channel: Arc<dyn Channel>,
+        output_modality: zeroclaw_config::multi_agent::OutputModality,
+    ) -> Box<dyn Tool> {
+        let map: tools::PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        map.write().insert("test-channel".to_string(), channel);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "test-group".to_string(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                output_modality,
+                channel: "test-channel".into(),
+                external_peers: vec![zeroclaw_config::multi_agent::PeerUsername::new("chat-42")],
+                ..zeroclaw_config::multi_agent::PeerGroupConfig::default()
+            },
+        );
+        Box::new(tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            map,
+            Arc::new(move || groups.clone()),
+        ))
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    async fn telegram_send_via_turn(
+        channel: Arc<dyn Channel>,
+        modality: zeroclaw_config::multi_agent::OutputModality,
+        body: &'static str,
+    ) {
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            Arc::new(SendViaBodyModelProvider {
+                body,
+                final_text: body,
+            }),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for_modality(channel.clone(), modality)],
+        );
+        // Use the same key as the tool and turn fixture. Only count delivery requests.
+        let runtime = Arc::get_mut(&mut ctx).unwrap();
+        runtime.channels_by_name = Arc::new(HashMap::from([("test-channel".into(), channel)]));
+        runtime.show_tool_calls = false;
+        runtime.ack_reactions = false;
+        process_channel_message(
+            ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_send_via_requires_confirmed_matching_modality() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::OutputModality::{Text, Voice};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        const BODY: &str = "This is a substantive reply long enough to produce a voice note.";
+        // (immediate modality, voice peer, first receipt accepted, text sends, voice sends)
+        for (modality, voice_peer, accepted, texts, voices) in [
+            (Text, true, true, 1, 1),
+            (Voice, false, true, 1, 1),
+            (Text, false, true, 1, 0),
+            (Voice, true, true, 0, 1),
+            (Text, false, false, 2, 0),
+            (Voice, true, false, 0, 2),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/speech"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"mock opus".to_vec()))
+                .mount(&server)
+                .await;
+            let mut guards = Vec::new();
+            for (endpoint, count) in [("sendMessage", texts), ("sendVoice", voices)] {
+                let route = format!("/botfake-token/{endpoint}");
+                if !accepted && count == 2 {
+                    Mock::given(method("POST"))
+                        .and(path(route.clone()))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"ok": false, "description": "rejected"}),
+                        ))
+                        .up_to_n_times(1)
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                }
+                let expected = if !accepted && count == 2 { 1 } else { count };
+                guards.push(
+                    Mock::given(method("POST"))
+                        .and(path(route))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"ok": true, "result": {"message_id": 42}}),
+                        ))
+                        .expect(expected)
+                        .mount_as_scoped(&server)
+                        .await,
+                );
+            }
+
+            let mut config = Config::default();
+            config.tts.enabled = true;
+            config.agents.insert(
+                "test-agent".into(),
+                AliasedAgentConfig {
+                    tts_provider: "openai.default".into(),
+                    channels: vec!["telegram.test".into()],
+                    ..Default::default()
+                },
+            );
+            config.providers.tts.openai.insert(
+                "default".into(),
+                OpenAITtsProviderConfig {
+                    base: TtsProviderConfig {
+                        api_key: Some("test".into()),
+                        model: Some("tts-1".into()),
+                        uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                        voice: Some("alloy".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            let channel: Arc<dyn Channel> = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "fake-token".into(),
+                    "test",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_voice_peer_resolver(Arc::new(move || {
+                    if voice_peer {
+                        vec!["chat-42".into()]
+                    } else {
+                        vec![]
+                    }
+                }))
+                .with_tts(&config),
+            );
+            telegram_send_via_turn(channel, modality, BODY).await;
+            // Ordinary voice sends queue their upload in a background task.
+            // Zero-count expectations are verified when the guards drop.
+            for (guard, count) in guards.iter().zip([texts, voices]) {
+                if count == 0 {
+                    continue;
+                }
+                tokio::time::timeout(Duration::from_secs(5), guard.wait_until_satisfied())
+                    .await
+                    .unwrap_or_else(|_| panic!("missing send for {modality:?} voice_peer={voice_peer} accepted={accepted}"));
+            }
+        }
+    }
+
+    /// A known TTS failure must fail `send_via`, record no receipt, and still
+    /// deliver a different ordinary reply.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_send_via_reports_known_tts_failure_and_keeps_ordinary_reply() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::OutputModality::Voice;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        const VOICE_BODY: &str = "This is a substantive reply long enough to produce a voice note.";
+        const FINAL_TEXT: &str = "The voice note failed, so here is the ordinary reply instead.";
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("tts failed"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/botfake-token/sendVoice"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 42}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/botfake-token/sendMessage"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 42}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "test-agent".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.default".into(),
+                channels: vec!["telegram.test".into()],
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "default".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("test".into()),
+                    model: Some("tts-1".into()),
+                    uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                    voice: Some("alloy".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let channel: Arc<dyn Channel> = Arc::new(
+            crate::telegram::TelegramChannel::new(
+                "fake-token".into(),
+                "test",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_api_base(server.uri())
+            .with_tts(&config),
+        );
+        let observer = Arc::new(RecordingObserver::default());
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            Arc::new(SendViaBodyModelProvider {
+                body: VOICE_BODY,
+                final_text: FINAL_TEXT,
+            }),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            observer.clone(),
+            vec![send_via_tool_for_modality(channel.clone(), Voice)],
+        );
+        let runtime = Arc::get_mut(&mut ctx).unwrap();
+        runtime.channels_by_name = Arc::new(HashMap::from([("test-channel".into(), channel)]));
+        runtime.show_tool_calls = false;
+        runtime.ack_reactions = false;
+        process_channel_message(
+            ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let send_via = observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                ObserverEvent::ToolCall {
+                    tool,
+                    success,
+                    result,
+                    ..
+                } if tool == "send_via" => Some((*success, result.clone())),
+                _ => None,
+            })
+            .expect("send_via must complete");
+        assert!(
+            !send_via.0,
+            "a known synthesis failure must make send_via report failure"
+        );
+        let result = send_via.1.unwrap_or_default();
+        assert!(
+            result.contains("voice delivery failed"),
+            "send_via must return a sanitized failure, got {result}"
+        );
+        assert!(
+            !result.contains("tts failed") && !result.contains("500"),
+            "send_via must not leak the TTS provider body, got {result}"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let tts_hits = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/v1/audio/speech"))
+            .count();
+        assert!(
+            tts_hits >= 1,
+            "the failed send_via must reach the TTS 500 mock rather than fail earlier"
+        );
+        let ordinary = requests.iter().any(|request| {
+            request.url.path().ends_with("/sendMessage")
+                && String::from_utf8_lossy(&request.body).contains(FINAL_TEXT)
+        });
+        assert!(
+            ordinary,
+            "the ordinary reply must still be delivered after the failed voice send"
+        );
+        server.verify().await;
+    }
+
+    /// The first send is always text. Only a real attachment needs a second request.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_send_via_suppresses_plain_links_but_keeps_uploads() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::OutputModality::Text;
+        use zeroclaw_config::schema::StreamMode::{MultiMessage, Off};
+
+        let pdf = "https://example.invalid/report.pdf?version=2";
+        let marker = "[DOCUMENT:https://example.invalid/report.pdf]";
+        for (mode, body, uploads) in [
+            (Off, "https://example.invalid/status", 0),
+            (Off, pdf, 1),
+            (Off, marker, 1),
+            (MultiMessage, pdf, 0),
+            (MultiMessage, marker, 1),
+        ] {
+            let server = MockServer::start().await;
+            for (endpoint, count) in [("sendMessage", 1), ("sendDocument", uploads)] {
+                Mock::given(method("POST"))
+                    .and(path(format!("/botfake-token/{endpoint}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok": true, "result": {"message_id": 42}}),
+                    ))
+                    .expect(count)
+                    .mount(&server)
+                    .await;
+            }
+
+            let channel: Arc<dyn Channel> = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "fake-token".into(),
+                    "test",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_streaming(mode, 0),
+            );
+            telegram_send_via_turn(channel, Text, body).await;
+            server.verify().await;
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn duplicate_send_via_retries_pending_telegram_narration_without_replaying_answer() {
+        use wiremock::matchers::{body_partial_json, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::StreamMode;
+
+        let server = MockServer::start().await;
+        let endpoint = "/botfake-token/sendMessage";
+        // Neither HTML nor plain text made it through on the first flush.
+        Mock::given(path(endpoint))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_json(serde_json::json!({"ok": false})),
+            )
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path(endpoint))
+            .and(body_partial_json(
+                serde_json::json!({"text": "Checking status"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 42}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "test",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_streaming(StreamMode::MultiMessage, 0);
+        let draft = channel
+            .send_draft(&SendMessage::new("...", "123"))
+            .await
+            .unwrap()
+            .unwrap();
+        channel
+            .flush_draft_turn("123", &draft, "Checking status")
+            .await
+            .unwrap();
+        let answer = SendMessage::new("https://example.invalid/status", "123");
+        finish_duplicate_draft(&channel, "123", &draft, false, &answer)
+            .await
+            .unwrap();
+        // A sender can require voice even when the chat itself allows text.
+        // A confirmed voice note must not expose pending narration to that chat.
+        let voice_draft = channel.send_draft(&answer).await.unwrap().unwrap();
+        channel
+            .discard_draft_turn("123", &voice_draft, "Pending narration")
+            .await
+            .unwrap();
+        finish_duplicate_draft(&channel, "123", &voice_draft, false, &answer.force_voice())
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    /// Regression for the same-turn duplicate-delivery guard: a model that
+    /// places identical text in an immediate `send_via` `body` and in the
+    /// turn's assistant content must produce exactly one delivered message.
+    #[tokio::test]
+    async fn duplicate_send_via_body_suppresses_final_reply() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        // The test ctx enables show_tool_calls, so the channel also receives a
+        // "🔧 `send_via`: ..." tool-call notification; that surface is
+        // unrelated to delivery accounting and is filtered out here.
+        let sent: Vec<String> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.as_slice(),
+            ["chat-42:Hello there!"],
+            "identical content must reach the destination exactly once"
+        );
+        assert_eq!(
+            channel_impl.final_send_calls.load(Ordering::SeqCst),
+            0,
+            "the ordinary reply must be suppressed as a duplicate of the immediate send_via delivery"
+        );
+        assert_eq!(
+            channel_impl
+                .complete_final_reply_calls
+                .load(Ordering::SeqCst),
+            1,
+            "skipping the ordinary reply must still complete native final-reply acknowledgements"
+        );
+    }
+
+    /// Distinct content is intentional fanout: both the immediate `send_via`
+    /// message and the turn's ordinary reply must be delivered.
+    #[tokio::test]
+    async fn distinct_send_via_body_and_reply_both_deliver() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Heads-up: report archived.",
+                final_text: "Done, and I sent the heads-up.",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<String> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.as_slice(),
+            [
+                "chat-42:Heads-up: report archived.",
+                "chat-42:Done, and I sent the heads-up."
+            ],
+            "distinct content is intentional fanout and both messages must deliver"
+        );
+        assert_eq!(
+            channel_impl.final_send_calls.load(Ordering::SeqCst),
+            1,
+            "the ordinary reply still uses the final-response send path"
+        );
+    }
+
+    /// A threaded turn must keep its in-thread ordinary reply when the
+    /// immediate `send_via` body is identical: both now share thread identity,
+    /// so the guard still suppresses the duplicate rather than dropping the
+    /// only in-thread copy.
+    #[tokio::test]
+    async fn threaded_duplicate_send_via_body_suppresses_final_reply() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        let mut msg = message_sent_hook_test_message();
+        msg.thread_ts = Some("thread-9".to_string());
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "threaded duplicate must deliver once");
+        assert_eq!(sent[0].content, "Hello there!");
+        assert_eq!(sent[0].thread_ts.as_deref(), Some("thread-9"));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// An unthreaded tool-using turn still threads the ordinary reply to the
+    /// inbound message id. The immediate `send_via` body must inherit that
+    /// follow-up thread so identical content is recognized as the same
+    /// destination.
+    #[tokio::test]
+    async fn unthreaded_duplicate_send_via_inherits_followup_thread() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "unthreaded duplicate must deliver once");
+        assert_eq!(sent[0].thread_ts.as_deref(), Some("msg-1"));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// An email-shaped turn must keep the ordinary reply's subject and
+    /// References. A matching immediate `send_via` body is equivalent only
+    /// when it carried those same reply fields.
+    #[tokio::test]
+    async fn email_duplicate_send_via_keeps_reply_subject_and_references() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        let mut msg = message_sent_hook_test_message();
+        msg.subject = Some("Status".to_string());
+        msg.references = vec!["parent-1".to_string()];
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "email duplicate must deliver once");
+        assert_eq!(sent[0].content, "Hello there!");
+        assert_eq!(sent[0].subject.as_deref(), Some("Re: Status"));
+        assert_eq!(
+            sent[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// A successful `send` that did not deliver equivalent output must not
+    /// suppress the ordinary reply.
+    #[tokio::test]
+    async fn undelivered_send_via_body_does_not_suppress_final_reply() {
+        struct UndeliveredSendChannel {
+            inner: SendMessageRecordingChannel,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for UndeliveredSendChannel {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Channel(
+                    ::zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "test"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for UndeliveredSendChannel {
+            fn name(&self) -> &str {
+                "test-channel"
+            }
+            async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.inner.send(message).await
+            }
+            async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.inner.send_final(message).await
+            }
+            async fn listen(
+                &self,
+                tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                self.inner.listen(tx).await
+            }
+        }
+
+        let channel_impl = Arc::new(UndeliveredSendChannel {
+            inner: SendMessageRecordingChannel::default(),
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .inner
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "an undelivered immediate send must leave the ordinary reply intact"
+        );
+    }
+
+    /// Duplicate suppression must cancel the originating draft, not a
+    /// post-routing destination that never owned the placeholder.
+    #[tokio::test]
+    async fn duplicate_send_via_body_cancels_originating_draft() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel {
+            drafts: true,
+            ..SendMessageRecordingChannel::default()
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "duplicate content must still deliver once");
+        assert!(
+            channel_impl.finalized.lock().await.is_empty(),
+            "the ordinary reply must not finalize a draft after suppression"
+        );
+        assert_eq!(
+            channel_impl.cancelled_drafts.lock().await.as_slice(),
+            ["chat-42:draft-1"],
+            "the originating channel and recipient must own draft cancellation"
         );
     }
 
@@ -69915,7 +70921,7 @@ Done."#;
     async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
         use zeroclaw_runtime::agent::loop_::StreamDelta;
         let recording = Arc::new(DraftRecordingChannel::new(false, false));
-        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(tools::TurnRouting::default()));
         let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         channel_map.write().insert(
             "telegram.other".into(),
@@ -69960,7 +70966,7 @@ Done."#;
             ),
             (Some(serde_json::json!({"modality": "voice"})), true, true),
         ] {
-            routing.lock().unwrap().clear();
+            routing.lock().unwrap().routes.clear();
             if let Some(arguments) = arguments {
                 let result = tools::TURN_ROUTING
                     .scope(Some(routing.clone()), route_tool.execute(arguments))

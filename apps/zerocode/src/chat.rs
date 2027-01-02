@@ -6197,6 +6197,15 @@ impl Chat {
         };
     }
 
+    pub(crate) fn finish_mouse_drag(&mut self) {
+        if let ChatPhase::Active(state) = &mut self.phase {
+            state.scrollbar_drag = false;
+            state.mouse_down_entry = None;
+            state.cancel_url_activation();
+            state.finish_transcript_drag();
+        }
+    }
+
     pub(crate) fn finish_transcript_drag_if_released(&mut self, mouse: &MouseEvent) {
         if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
             && let ChatPhase::Active(state) = &mut self.phase
@@ -6637,7 +6646,9 @@ impl Chat {
                                     state.cancel_url_activation();
                                     state.clear_mouse_highlight();
                                     if self.transcript_double_click.click(col, row) {
-                                        state.select_transcript_word(col, row);
+                                        // This press can still extend the word until release.
+                                        state.transcript_drag_active =
+                                            state.select_transcript_word(col, row);
                                     } else {
                                         state.begin_transcript_drag(col, row);
                                     }
@@ -12451,6 +12462,9 @@ impl ChatState {
     }
 
     fn update_transcript_drag_at_edge(&mut self, column: u16, row: u16) -> bool {
+        if !self.transcript_drag_active {
+            return false;
+        }
         let Some(area) = self
             .transcript_snapshot
             .as_ref()
@@ -19604,6 +19618,40 @@ mod tests {
         assert_eq!(state.browse_anchor, Some(0));
         assert_eq!(state.browse_cursor, Some(1));
         assert_eq!(state.transcript_selection, None);
+    }
+
+    #[tokio::test]
+    async fn interrupted_scrollbar_drag_requires_a_new_press() {
+        use crossterm::event::KeyModifiers;
+        let (mut chat, _rx) = test_chat();
+        let mut state = state();
+        state.last_total_rows = 100;
+        state.last_inner_height = 20;
+        state.scrollbar_track_rect = Some(Rect::new(79, 2, 1, 10));
+        chat.phase = ChatPhase::Active(Box::new(state));
+        let area = Rect::new(0, 0, 80, 20);
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 79,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        chat.handle_mouse(press, area).await;
+        // A confirmation takes the release. A later drag must not seek the old scrollbar.
+        chat.finish_mouse_drag();
+        chat.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                row: 11,
+                ..press
+            },
+            area,
+        )
+        .await;
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("expected active chat");
+        };
+        assert_eq!(state.scroll_offset, 17);
     }
 
     #[tokio::test]
