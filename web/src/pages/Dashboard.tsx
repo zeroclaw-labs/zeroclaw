@@ -1048,13 +1048,12 @@ function SessionsTab() {
   const listRequest = useRef<AbortController | null>(null);
   const [deleteRevision, setDeleteRevision] = useState(0);
 
-  useEffect(() => {
+  const loadSessions = useCallback((reason: "initial" | "refresh" | "poll") => {
     // Share the initial GET, but don't coalesce a refresh with a read that
     // started before the turn or deletion finished.
     const request = new AbortController();
     listRequest.current = request;
-    const refresh = events.length > 0 || deleteRevision > 0;
-    getSessions(refresh ? request.signal : undefined)
+    getSessions(reason === "initial" ? undefined : request.signal)
       .then((data) => {
         if (request.signal.aborted) return;
         setSessions(data);
@@ -1062,12 +1061,27 @@ function SessionsTab() {
         setLoading(false);
       })
       .catch((err) => {
-        if (request.signal.aborted) return;
+        // A failed background poll shouldn't replace a usable list.
+        if (request.signal.aborted || reason === "poll") return;
         setError(err.message);
         setLoading(false);
+      })
+      .finally(() => {
+        if (listRequest.current === request) listRequest.current = null;
       });
-    return () => request.abort();
-  }, [events, deleteRevision]);
+  }, []);
+
+  useEffect(() => {
+    loadSessions(events.length > 0 || deleteRevision > 0 ? "refresh" : "initial");
+    return () => listRequest.current?.abort();
+  }, [events, deleteRevision, loadSessions]);
+
+  // Channel telemetry can precede the final write, and a CLI turn may not
+  // reach this event stream. Reconcile only while visible, without restarting
+  // a slow read or issuing a second GET on mount or after a gateway event.
+  usePolling(() => {
+    if (!listRequest.current) loadSessions("poll");
+  }, 15_000, [events, deleteRevision]);
 
   const knownAgents = useMemo(() => {
     const s = new Set<string>();
