@@ -385,6 +385,12 @@ fn delete_provider(
                     agent.transcription_provider = Default::default();
                 }
             }
+            if category == ProviderCategory::Transcription
+                && cfg.transcription.default_provider.as_deref().map(str::trim)
+                    == Some(target.as_str())
+            {
+                cfg.transcription.default_provider = None;
+            }
         }
     }
 
@@ -1056,6 +1062,13 @@ fn rewrite_transcription_provider_refs(
             dirty.push(format!("agents.{name}"));
         }
     }
+    // The global [transcription] default is a real reference too: renaming a
+    // transcription provider must carry it, otherwise every agent without an
+    // explicit `transcription_provider` keeps pointing at the old alias.
+    if cfg.transcription.default_provider.as_deref().map(str::trim) == Some(old_target.as_str()) {
+        cfg.transcription.default_provider = Some(new_target.clone());
+        dirty.push("transcription".to_string());
+    }
     dirty
 }
 
@@ -1299,6 +1312,19 @@ fn collect_provider_refs(
                         agent.transcription_provider.as_str(),
                     ));
                 }
+            }
+            // The global [transcription] default names the same alias; the
+            // rename rewrite must mirror this site (see
+            // `rewrite_transcription_provider_refs`) or the post-condition
+            // would not catch a dangling default.
+            if let Some(dp) = cfg.transcription.default_provider.as_deref()
+                && dp.trim() == target
+            {
+                sites.push(RefSite::soft(
+                    "transcription.default_provider".to_string(),
+                    ScrubAction::ClearOptional,
+                    dp,
+                ));
             }
         }
     }
@@ -1559,8 +1585,8 @@ mod tests {
     }
     use crate::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
     use crate::schema::{
-        AliasedAgentConfig, Config, DelegateTargetConfig, EmbeddingRouteConfig, ModelRouteConfig,
-        PermissionProfileConfig, PluginEntryConfig,
+        AliasedAgentConfig, Config, DeepgramTranscriptionProviderConfig, DelegateTargetConfig,
+        EmbeddingRouteConfig, ModelRouteConfig, PermissionProfileConfig, PluginEntryConfig,
     };
 
     /// Empty config with the alias-keyed containers cleared so Config::default
@@ -1898,6 +1924,110 @@ mod tests {
             "agents.scribe.transcription_provider"
         );
         assert_eq!(report.scrubs[0].action, ScrubAction::ClearOptional);
+    }
+
+    #[test]
+    fn provider_transcription_global_default_is_found_and_renamed() {
+        let mut cfg = empty_config();
+        cfg.providers.transcription.deepgram.insert(
+            "default".to_string(),
+            DeepgramTranscriptionProviderConfig::default(),
+        );
+        cfg.agents.insert(
+            "scribe".to_string(),
+            AliasedAgentConfig {
+                transcription_provider: "deepgram.default".into(),
+                ..Default::default()
+            },
+        );
+        cfg.transcription.default_provider = Some("deepgram.default".to_string());
+        let kind = AliasKind::Provider {
+            category: ProviderCategory::Transcription,
+            family: "deepgram".to_string(),
+        };
+        // Reference collection must see the global default alongside the agent field.
+        let sites = find_all_references(&cfg, &kind, "default");
+        let paths: Vec<_> = sites.iter().map(|s| s.path.as_str()).collect();
+        assert!(paths.contains(&"agents.scribe.transcription_provider"));
+        assert!(paths.contains(&"transcription.default_provider"));
+        // The rename cascade must rewrite BOTH and persist the transcription section.
+        let report = rename_with_cascade(&mut cfg, &kind, "default", "backup").unwrap();
+        assert_eq!(
+            cfg.transcription.default_provider.as_deref(),
+            Some("deepgram.backup")
+        );
+        assert_eq!(
+            cfg.agents["scribe"].transcription_provider,
+            "deepgram.backup"
+        );
+        assert!(report.dirty_paths.iter().any(|p| p == "transcription"));
+        assert!(find_all_references(&cfg, &kind, "default").is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_transcription_global_default_is_cleared_and_persisted_on_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n\
+             [transcription]\n\
+             default_provider = \"deepgram.default\"\n\
+             max_duration_secs = 99\n\n\
+             [providers.transcription.deepgram.default]\n\n\
+             [agents.scribe]\n\
+             transcription_provider = \"deepgram.default\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, seed).unwrap();
+        let mut cfg = empty_config();
+        cfg.config_path = config_path.clone();
+        cfg.transcription.default_provider = Some(" deepgram.default ".to_string());
+        cfg.transcription.max_duration_secs = 99;
+        cfg.providers.transcription.deepgram.insert(
+            "default".to_string(),
+            DeepgramTranscriptionProviderConfig::default(),
+        );
+        cfg.agents.insert(
+            "scribe".to_string(),
+            AliasedAgentConfig {
+                transcription_provider: "deepgram.default".into(),
+                ..Default::default()
+            },
+        );
+        let kind = AliasKind::Provider {
+            category: ProviderCategory::Transcription,
+            family: "deepgram".to_string(),
+        };
+        let report = delete_with_cascade(&mut cfg, &kind, "default", CascadePolicy::RefuseOnHard)
+            .expect("the selected default is an optional reference");
+        assert!(cfg.transcription.default_provider.is_none());
+        assert!(cfg.agents["scribe"].transcription_provider.is_empty());
+        assert!(find_all_references(&cfg, &kind, "default").is_empty());
+        assert_eq!(
+            report.dirty_paths(),
+            [
+                "agents.scribe",
+                "providers.transcription.deepgram.default",
+                "transcription.default_provider",
+            ]
+        );
+        for path in report.dirty_paths() {
+            cfg.mark_dirty(&path);
+        }
+        cfg.save_dirty().await.unwrap();
+
+        let saved = std::fs::read_to_string(config_path).unwrap();
+        let disk = crate::migration::migrate_to_current(&saved).unwrap();
+        assert!(disk.transcription.default_provider.is_none(), "{saved}");
+        assert_eq!(disk.transcription.max_duration_secs, 99, "{saved}");
+        assert!(
+            !disk
+                .providers
+                .transcription
+                .deepgram
+                .contains_key("default")
+        );
+        assert!(disk.agents["scribe"].transcription_provider.is_empty());
     }
 
     // ── review two delete-impact gaps ────────────────────────────────

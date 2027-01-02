@@ -16,7 +16,7 @@ Providers are typed by family, addressed as `providers.models.<type>.<alias>`. `
 
 See [Configuration](./configuration.md) for the full schema and [Catalog](./catalog.md) for a worked example per family.
 
-## Per-agent dispatch: there are no global defaults
+## Per-agent model dispatch
 
 A provider entry on its own does nothing. To use it, an agent references it by `model_provider` (along with a `risk_profile` and optional `runtime_profile`). `risk_profile` and `runtime_profile` reference independent alias maps, so their names need not match. `Config::validate()` fails loud at startup if any reference doesn't resolve. Every callsite picks a configured alias or opts out; there is no global "default provider" or "default model" knob.
 
@@ -24,7 +24,7 @@ For multi-agent deployments, give each agent its own `model_provider`. Channels 
 
 ## Per-agent voice (TTS) and transcription
 
-Voice synthesis and speech-to-text follow the same pattern: a typed-family provider entry, then a per-agent reference. There are no global TTS or transcription selector fields. Each agent that wants voice sets its own routing.
+Voice synthesis (TTS) uses a typed-family provider entry and a per-agent `tts_provider` reference. Speech-to-text (STT) likewise prefers an explicit per-agent `transcription_provider`. Operators can also set `[transcription].default_provider` as an optional deployment-wide fallback for agents without a transcription provider of their own. Use the registered provider name, such as `groq.default` for a typed provider. Leaving both selectors unset preserves the existing channel behavior, including automatically binding a sole registered transcription provider.
 
 ## Where to next
 
