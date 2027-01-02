@@ -95,7 +95,7 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    When the provider reports a valid total for such a call (for example
    OpenRouter's `usage.cost`), that total replaces the partial estimate,
    clears `unpriced_tokens` for the call, and suppresses the missing-pricing
-   warning for it — so a priced row can appear even while the rate sheet is
+   warning for it, so a priced row can appear even while the rate sheet is
    still incomplete.
 
 4. **CostTracker is a process-global singleton** (`OnceLock` in
