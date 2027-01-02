@@ -27,6 +27,7 @@ import { Search, X, Check, Minus, AlertCircle, Zap } from 'lucide-react';
 import {
   loadToolCatalogResult,
   peekToolCatalog,
+  subscribeToolCatalogInvalidation,
   type CatalogEntry,
   type CatalogLoadWarning,
 } from '@/lib/toolCatalog';
@@ -99,6 +100,11 @@ export default function ToolPermissionGrid({
   const [search, setSearch] = useState('');
   const [customName, setCustomName] = useState('');
   const [customError, setCustomError] = useState<string | null>(null);
+
+  useEffect(
+    () => subscribeToolCatalogInvalidation(() => setReloadSeq((n) => n + 1)),
+    [],
+  );
 
   useEffect(() => {
     const cached = reloadSeq === 0 ? peekToolCatalog(cacheKey) : null;

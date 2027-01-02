@@ -3,9 +3,9 @@
 // place that fetches and caches it so the two components (and anything else
 // that needs the catalog) stay in sync instead of hitting the network twice.
 
-import { getTools, getCliTools } from "@/lib/api";
+import { getTools, getCliTools, invalidateInFlightToolRequests } from "@/lib/api";
 import {
-  settleToolCatalogResult,
+  createToolCatalogStore,
   type CatalogEntry,
   type ToolCatalogLoadResult,
 } from "./toolCatalog.logic";
@@ -17,39 +17,38 @@ export type { CatalogEntry, CatalogLoadWarning, ToolCatalogLoadResult } from "./
 // agent alias (`''` = the gateway's default-agent listing): the agent-tools
 // half is `getTools(agent)`, so a catalog bound to a specific agent (e.g. a
 // channel's owning agent) caches that agent's real scoped catalog separately
-// from the default. Each per-agent catalog is effectively static for the
-// daemon's lifetime.
-const catalogCache = new Map<string, CatalogEntry[]>();
-const catalogInflight = new Map<string, Promise<ToolCatalogLoadResult>>();
+// from the default. Invalidated whenever the daemon reloads in place.
+const store = createToolCatalogStore(
+  {
+    fetchTools: getTools,
+    fetchCliTools: getCliTools,
+  },
+  {
+    onInvalidate: invalidateInFlightToolRequests,
+  },
+);
 
 /** Synchronous cache peek — `null` when nothing has been fetched yet for
  *  this agent. Lets a consumer seed its initial state without waiting on
  *  the `loadToolCatalog` promise when a previous mount already warmed it. */
 export function peekToolCatalog(agent?: string): CatalogEntry[] | null {
-  return catalogCache.get(agent ?? "") ?? null;
+  return store.peek(agent);
 }
 
 export function loadToolCatalogResult(agent?: string): Promise<ToolCatalogLoadResult> {
-  const key = agent ?? "";
-  const cached = catalogCache.get(key);
-  if (cached) return Promise.resolve({ entries: cached, warnings: [] });
-  const inflight = catalogInflight.get(key);
-  if (inflight) return inflight;
-  const promise = Promise.allSettled([getTools(agent), getCliTools()])
-    .then(([toolsResult, cliToolsResult]) => {
-      const result = settleToolCatalogResult(toolsResult, cliToolsResult);
-      if (result.warnings.length === 0) {
-        catalogCache.set(key, result.entries);
-      }
-      return result;
-    })
-    .finally(() => {
-      catalogInflight.delete(key);
-    });
-  catalogInflight.set(key, promise);
-  return promise;
+  return store.loadResult(agent);
 }
 
 export function loadToolCatalog(agent?: string): Promise<CatalogEntry[]> {
-  return loadToolCatalogResult(agent).then((result) => result.entries);
+  return store.load(agent);
+}
+
+/** Clear all cached per-agent catalogs and notify mounted consumers to re-fetch. */
+export function invalidateToolCatalogCache(): void {
+  store.invalidate();
+}
+
+/** Subscribe to catalog invalidation events (returns an unsubscribe callback). */
+export function subscribeToolCatalogInvalidation(listener: () => void): () => void {
+  return store.subscribe(listener);
 }
