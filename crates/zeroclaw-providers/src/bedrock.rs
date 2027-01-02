@@ -1092,6 +1092,17 @@ impl BedrockModelProvider {
                     } else {
                         Self::parse_user_content_blocks(&msg.content)
                     };
+                    // Converse rejects a conversation whose roles do not
+                    // alternate. A user turn that follows tool results (a turn
+                    // cut off before the model answered) or another user turn
+                    // joins the previous user message instead of opening a
+                    // second one; tool results stay first in the merged content.
+                    if let Some(last) = converse_messages.last_mut()
+                        && last.role == "user"
+                    {
+                        last.content.extend(content_blocks);
+                        continue;
+                    }
                     converse_messages.push(ConverseMessage {
                         role: "user".to_string(),
                         content: content_blocks,
@@ -3305,6 +3316,55 @@ credential_process=some-command
                 .timeout_secs,
             300
         );
+    }
+
+    #[tokio::test]
+    async fn chat_sends_alternating_roles_after_an_unanswered_tool_result() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            BedrockModelProvider::builder("test")
+                .bearer_token("test-token")
+                .build()
+        });
+        // The previous turn ended after the tool result was recorded, before
+        // the model answered it; the user then sent two messages in a row.
+        let messages = vec![
+            ChatMessage::user("list the files"),
+            ChatMessage::assistant(
+                r#"{"content":"","tool_calls":[{"id":"t1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(r#"{"tool_call_id":"t1","content":"a.txt"}"#),
+            ChatMessage::user("are you there?"),
+            ChatMessage::user("hello?"),
+        ];
+        provider
+            .chat(ProviderChatRequest::new(&messages), "test-model", None)
+            .await
+            .expect("mocked converse call should succeed");
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let body: serde_json::Value = requests[0].body_json().expect("json body");
+        let sent = body["messages"].as_array().expect("messages array");
+        let roles: Vec<&str> = sent.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"], "roles: {roles:?}");
+        let last = sent[2]["content"].as_array().expect("content array");
+        assert_eq!(last[0]["toolResult"]["toolUseId"], "t1");
+        assert_eq!(last[1]["text"], "are you there?");
+        assert_eq!(last[2]["text"], "hello?");
     }
 
     #[tokio::test]
