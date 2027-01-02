@@ -609,7 +609,9 @@ code, kbd, pre {
 
 @media (width < 48rem), (height < 30rem) {
   .reload-banner { padding: 0 8px 0 12px; gap: 0 8px; }
-  .reload-toggle { display: flex; overflow-wrap: anywhere; padding-block: 6px; }
+  .reload-toggle { display: flex; overflow-wrap: anywhere; padding: 6px 4px; }
+  /* The compact row sits flush against the header. Keep the shared focus outline inside it. */
+  .reload-toggle:focus-visible, .reload-dismiss:focus-visible { outline-offset: -2px; }
   .reload-dismiss { grid-area: 1 / 3; }
   .reload-toggle[aria-expanded="false"] + .reload-details { display: none; }
   .reload-details {

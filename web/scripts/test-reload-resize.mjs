@@ -65,13 +65,28 @@ async function exercise() {
   await nextFrame();
   const label = toggle().querySelector('span');
   const dismiss = doc.querySelector('.reload-dismiss');
-  for (const [size, text] of [['200%', label.textContent], ['100%', 'LongUnbrokenTranslatedConfigurationLabel']]) {
+  for (const [size, text] of [
+    ['100%', label.textContent],
+    ['200%', label.textContent],
+    ['100%', 'LongUnbrokenTranslatedConfigurationLabel'],
+  ]) {
     doc.documentElement.style.fontSize = size;
     label.textContent = text;
     await nextFrame();
     const arrow = toggle().querySelector('svg').getBoundingClientRect();
     check(arrow.right <= dismiss.getBoundingClientRect().left, 'toggle overlaps dismiss at ' + size);
     check(toggle().scrollWidth <= toggle().clientWidth, 'toggle text overflow at ' + size);
+    const banner = toggle().parentElement.getBoundingClientRect();
+    for (const control of [toggle(), dismiss]) {
+      control.focus();
+      const style = frame.contentWindow.getComputedStyle(control);
+      const bounds = control.getBoundingClientRect();
+      const width = parseFloat(style.outlineWidth);
+      const edge = width + parseFloat(style.outlineOffset);
+      check(control.matches(':focus-visible') && width > 0 &&
+        bounds.top - edge >= banner.top && bounds.bottom + edge <= banner.bottom,
+        control.classList[0] + ' focus outline clipped at ' + size);
+    }
   }
 }
 

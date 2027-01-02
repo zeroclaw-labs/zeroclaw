@@ -108,7 +108,7 @@ export default function ReloadBanner() {
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => setExpanded((open) => !open)}
-        className="reload-toggle items-center justify-between gap-2 text-start text-sm font-medium text-pc-text rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+        className="reload-toggle items-center justify-between gap-2 text-start text-sm font-medium text-pc-text rounded-[var(--radius-sm)]"
       >
         <span className="min-w-0">{t('reload_banner.changed')}</span>
         <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 ${expanded ? 'rotate-180' : ''}`} />
@@ -158,7 +158,7 @@ export default function ReloadBanner() {
         onClick={() => { setExpanded(false); setDismissedSig(sig); }}
         aria-label={t('reload_banner.dismiss')}
         title={t('reload_banner.dismiss')}
-        className="reload-dismiss flex items-center justify-center p-1 rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+        className="reload-dismiss flex items-center justify-center p-1 rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text"
       >
         <X className="h-4 w-4" />
       </button>
