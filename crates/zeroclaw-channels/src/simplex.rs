@@ -1872,7 +1872,10 @@ impl Channel for SimplexChannel {
                     .context("simplex_narration_prefix_mismatch")?
                     .trim();
                 if !phase.is_empty() {
-                    live.update(phase, false, false);
+                    let projected = crate::attachment_markers::project(phase, false);
+                    if !projected.text.is_empty() {
+                        live.update(&projected.text, false, false);
+                    }
                 }
             }
         }
