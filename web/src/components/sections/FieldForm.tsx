@@ -49,7 +49,7 @@ import ToolPermissionGrid, {
   type ToolPermissionGridValue,
 } from "@/components/ToolPermissionGrid";
 import { profileLevelFromDraft, parseOptionalAllowedTools, parseDenyAllToolsDraft, serializeAllowedTools } from "@/components/ToolPermissionGrid.logic";
-import { Badge, Button, ComboBox, Select } from "@/components/ui";
+import { Badge, BoolSwitch, Button, ComboBox, Select } from "@/components/ui";
 import type { BadgeTone } from "@/components/ui";
 import { t } from "@/lib/i18n";
 import {
@@ -90,64 +90,6 @@ import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
   return entry.populated ? entry.value : undefined;
-}
-
-/**
- * Inline switch for a `bool` field. Track + thumb pattern with an
- * adjacent `true` / `false` label so the form stays readable when
- * dense. The component is dumb — it takes the current `value` and
- * fires `onChange(next)` on click; the parent owns the draft state.
- */
-function BoolSwitch({
-  id,
-  value,
-  onChange,
-}: {
-  id?: string;
-  value: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <button
-      type="button"
-      id={id}
-      role="switch"
-      aria-checked={value}
-      onClick={() => onChange(!value)}
-      className="inline-flex items-center gap-2 rounded-full px-1 py-1 select-none"
-      style={{
-        background: value
-          ? "var(--color-status-success-alpha-08)"
-          : "var(--pc-bg-elevated)",
-        border: "1px solid",
-        borderColor: value
-          ? "var(--color-status-success-alpha-20)"
-          : "var(--pc-border)",
-      }}
-    >
-      <span
-        className="relative inline-block h-4 w-7 rounded-full transition-colors"
-        style={{
-          background: value
-            ? "var(--color-status-success)"
-            : "var(--pc-border)",
-        }}
-      >
-        <span
-          className="absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all"
-          style={{ left: value ? "calc(100% - 14px)" : "2px" }}
-        />
-      </span>
-      <span
-        className="text-xs font-medium pr-2"
-        style={{
-          color: value ? "var(--color-status-success)" : "var(--pc-text-muted)",
-        }}
-      >
-        {value ? "true" : "false"}
-      </span>
-    </button>
-  );
 }
 
 interface FieldFormProps {
@@ -2197,6 +2139,7 @@ function FieldRow({
         {renderer === "bool" ? (
           <BoolSwitch
             id={entry.path}
+            label={humanizeFieldLabel(entry.path)}
             value={value === "true"}
             onChange={(next) => onChange(next ? "true" : "false")}
           />
@@ -2873,6 +2816,7 @@ function ObjectArrayField({
       {meta.kind === "bool" ? (
         <div className="mt-1">
           <BoolSwitch
+            label={meta.key}
             value={display === "true"}
             onChange={(next) => onChange(next)}
           />

@@ -9,6 +9,8 @@ export type Locale = 'ar' | 'bn' | 'cs' | 'da' | 'de' | 'el' | 'en' | 'es' | 'fi
 
 const translations = {
   zh: {
+    'common.switch_on': '开',
+    'common.switch_off': '关',
     "voice.remote_device_resources": "要选择并试听语音，请在所选浏览器中打开此设置。可用语音及本地听写支持由该浏览器提供。其他偏好可在此修改。",
     "voice.device_load_error": "无法加载此设备的偏好设置。配对可能已被撤销。",
     "voice.devices_error": "无法加载已配对设备。请返回此标签页或刷新后重试。",
@@ -409,6 +411,8 @@ const translations = {
   },
 
   en: {
+    'common.switch_on': 'On',
+    'common.switch_off': 'Off',
     'agent.avatar_upload': 'Or upload a square thumbnail to this workspace now (PNG, JPEG or WebP). Save to use it.',
     'agent.avatar_failed': 'Could not upload the avatar. Choose a PNG, JPEG or WebP image up to 8 MiB.',
     'xmpp.allowed_users': 'Allowed users',
@@ -2119,6 +2123,8 @@ const translations = {
   },
 
   tr: {
+    'common.switch_on': 'Açık',
+    'common.switch_off': 'Kapalı',
     "voice.sample_text": "Merhaba. Bu, seçilen sesin bir örneğidir.",
     'sidebar.update_available': "Güncelleme mevcut",
     'upgrade.title': "Yükselt",
@@ -2421,6 +2427,8 @@ const translations = {
   },
 
   ar: {
+    'common.switch_on': 'تشغيل',
+    'common.switch_off': 'إيقاف',
     "voice.remote_device_resources": "لاختيار صوت وتجربته، افتح هذه الإعدادات في المتصفح المحدد. يعرض ذلك المتصفح الأصوات المتاحة ودعم الإملاء المحلي. يمكنك تغيير التفضيلات الأخرى هنا.",
     "voice.device_load_error": "تعذر تحميل تفضيلات الجهاز. ربما أُلغي اقترانه.",
     "voice.devices_error": "تعذر تحميل الأجهزة المقترنة. عد إلى علامة التبويب هذه أو أعد تحميل الصفحة للمحاولة مجددًا.",
@@ -2765,6 +2773,8 @@ const translations = {
   },
 
   bn: {
+    'common.switch_on': 'চালু',
+    'common.switch_off': 'বন্ধ',
     "voice.sample_text": "নমস্কার। এটি নির্বাচিত কণ্ঠের একটি নমুনা।",
     'sidebar.update_available': "আপডেট উপলব্ধ",
     'upgrade.title': "আপগ্রেড",
@@ -3055,6 +3065,8 @@ const translations = {
   },
 
   cs: {
+    'common.switch_on': 'Zapnuto',
+    'common.switch_off': 'Vypnuto',
     "voice.sample_text": "Dobrý den. Toto je ukázka vybraného hlasu.",
     'sidebar.update_available': "Dostupná aktualizace",
     'upgrade.title': "Aktualizovat",
@@ -3345,6 +3357,8 @@ const translations = {
   },
 
   da: {
+    'common.switch_on': 'Til',
+    'common.switch_off': 'Fra',
     "voice.sample_text": "Hej. Dette er en prøve på den valgte stemme.",
     'sidebar.update_available': "Opdatering tilgængelig",
     'upgrade.title': "Opgrader",
@@ -3635,6 +3649,8 @@ const translations = {
   },
 
   de: {
+    'common.switch_on': 'An',
+    'common.switch_off': 'Aus',
     "voice.remote_device_resources": "Öffnen Sie diese Einstellungen im ausgewählten Browser, um dessen Stimmen zu wählen und zu testen sowie lokales Diktieren zu prüfen. Andere Einstellungen können Sie hier ändern.",
     "voice.device_load_error": "Geräteeinstellungen konnten nicht geladen werden. Die Kopplung wurde möglicherweise aufgehoben.",
     "voice.devices_error": "Geräte konnten nicht geladen werden. Kehren Sie zu diesem Tab zurück oder laden Sie die Seite neu.",
@@ -3979,6 +3995,8 @@ const translations = {
   },
 
   el: {
+    'common.switch_on': 'Ενεργό',
+    'common.switch_off': 'Ανενεργό',
     "voice.sample_text": "Γεια σας. Αυτό είναι ένα δείγμα της επιλεγμένης φωνής.",
     'sidebar.update_available': "Διαθέσιμη ενημέρωση",
     'upgrade.title': "Αναβάθμιση",
@@ -4269,6 +4287,8 @@ const translations = {
   },
 
   es: {
+    'common.switch_on': 'Activado',
+    'common.switch_off': 'Desactivado',
     "voice.remote_device_resources": "Abre esta configuración en el navegador seleccionado para elegir y probar sus voces y comprobar el dictado local. Las demás preferencias se pueden cambiar aquí.",
     "voice.device_load_error": "No se pudieron cargar las preferencias. Puede que se haya revocado el dispositivo.",
     "voice.devices_error": "No se pudieron cargar los dispositivos. Vuelve a esta pestaña o recarga para reintentar.",
@@ -4613,6 +4633,8 @@ const translations = {
   },
 
   fi: {
+    'common.switch_on': 'Päällä',
+    'common.switch_off': 'Pois',
     'agent.avatar_upload': 'Voit myös lähettää työtilaan pienoiskuvan (PNG, JPEG tai WebP). Ota kuva käyttöön tallentamalla asetukset.',
     'agent.avatar_failed': 'Profiilikuvan lataus epäonnistui. Valitse enintään 8 MiB:n PNG-, JPEG- tai WebP-kuva.',
     "voice.sample_text": "Hei. Tämä on näyte valitusta äänestä.",
@@ -4905,6 +4927,8 @@ const translations = {
   },
 
   fr: {
+    'common.switch_on': 'Activé',
+    'common.switch_off': 'Désactivé',
     "voice.remote_device_resources": "Ouvrez ces paramètres dans le navigateur sélectionné pour choisir et tester ses voix et vérifier la dictée locale. Les autres préférences peuvent être modifiées ici.",
     "voice.device_load_error": "Impossible de charger les préférences. L’association de cet appareil a peut-être été révoquée.",
     "voice.devices_error": "Impossible de charger les appareils. Revenez à cet onglet ou actualisez pour réessayer.",
@@ -5263,6 +5287,8 @@ const translations = {
   },
 
   he: {
+    'common.switch_on': 'פועל',
+    'common.switch_off': 'כבוי',
     "voice.sample_text": "שלום. זוהי דוגמה לקול שנבחר.",
     'sidebar.update_available': "עדכון זמין",
     'upgrade.title': "שדרוג",
@@ -5553,6 +5579,8 @@ const translations = {
   },
 
   hi: {
+    'common.switch_on': 'चालू',
+    'common.switch_off': 'बंद',
     "voice.sample_text": "नमस्ते। यह चुनी गई आवाज़ का एक नमूना है।",
     'sidebar.update_available': "अपडेट उपलब्ध",
     'upgrade.title': "अपग्रेड",
@@ -5843,6 +5871,8 @@ const translations = {
   },
 
   hu: {
+    'common.switch_on': 'Be',
+    'common.switch_off': 'Ki',
     "voice.sample_text": "Üdvözlöm. Ez a kiválasztott hang mintája.",
     'sidebar.update_available': "Frissítés érhető el",
     'upgrade.title': "Frissítés",
@@ -6133,6 +6163,8 @@ const translations = {
   },
 
   id: {
+    'common.switch_on': 'Aktif',
+    'common.switch_off': 'Nonaktif',
     "voice.sample_text": "Halo. Ini adalah contoh suara yang dipilih.",
     'sidebar.update_available': "Pembaruan tersedia",
     'upgrade.title': "Tingkatkan",
@@ -6423,6 +6455,8 @@ const translations = {
   },
 
   it: {
+    'common.switch_on': 'Attivo',
+    'common.switch_off': 'Disattivo',
     "voice.remote_device_resources": "Apri queste impostazioni nel browser selezionato per scegliere e provare le sue voci e verificare la dettatura locale. Le altre preferenze possono essere modificate qui.",
     "voice.device_load_error": "Impossibile caricare le preferenze. L’associazione del dispositivo potrebbe essere stata revocata.",
     "voice.devices_error": "Impossibile caricare i dispositivi. Torna a questa scheda o ricarica per riprovare.",
@@ -6767,6 +6801,8 @@ const translations = {
   },
 
   ja: {
+    'common.switch_on': 'オン',
+    'common.switch_off': 'オフ',
     "voice.remote_device_resources": "音声の選択と試聴は、選択したブラウザーでこの設定を開いて行ってください。利用可能な音声とローカル音声入力の対応状況は、そのブラウザーが提供します。その他の設定はここで変更できます。",
     "voice.device_load_error": "デバイスの設定を読み込めませんでした。ペアリングが解除された可能性があります。",
     "voice.devices_error": "ペアリング済みデバイスを読み込めませんでした。このタブに戻るか、再読み込みしてお試しください。",
@@ -7125,6 +7161,8 @@ const translations = {
   },
 
   ko: {
+    'common.switch_on': '켜짐',
+    'common.switch_off': '꺼짐',
     "voice.sample_text": "안녕하세요. 선택한 음성의 예시입니다.",
     'sidebar.update_available': "업데이트 사용 가능",
     'upgrade.title': "업그레이드",
@@ -7415,6 +7453,8 @@ const translations = {
   },
 
   nb: {
+    'common.switch_on': 'På',
+    'common.switch_off': 'Av',
     "voice.sample_text": "Hei. Dette er en prøve på den valgte stemmen.",
     'sidebar.update_available': "Oppdatering tilgjengelig",
     'upgrade.title': "Oppgrader",
@@ -7705,6 +7745,8 @@ const translations = {
   },
 
   nl: {
+    'common.switch_on': 'Aan',
+    'common.switch_off': 'Uit',
     "voice.sample_text": "Hallo. Dit is een voorbeeld van de geselecteerde stem.",
     'sidebar.update_available': "Update beschikbaar",
     'upgrade.title': "Upgraden",
@@ -7995,6 +8037,8 @@ const translations = {
   },
 
   pl: {
+    'common.switch_on': 'Wł.',
+    'common.switch_off': 'Wył.',
     "voice.sample_text": "Dzień dobry. To jest próbka wybranego głosu.",
     'sidebar.update_available': "Dostępna aktualizacja",
     'upgrade.title': "Aktualizuj",
@@ -8285,6 +8329,8 @@ const translations = {
   },
 
   pt: {
+    'common.switch_on': 'Ligado',
+    'common.switch_off': 'Desligado',
     'xmpp.allowed_users': 'Usuários autorizados',
     'xmpp.create_policy': 'Criar política de autorização para este canal',
     'xmpp.allowed_users_help': 'A autorização usa os peer groups deste canal. Adicione JIDs de contas, sem recurso, em external_peers; regras ignore prevalecem. Uma lista vazia nega todos. Vincule o canal separadamente a um agente habilitado.',
@@ -8678,6 +8724,8 @@ const translations = {
   },
 
   ro: {
+    'common.switch_on': 'Pornit',
+    'common.switch_off': 'Oprit',
     "voice.sample_text": "Bună ziua. Acesta este un exemplu al vocii selectate.",
     'sidebar.update_available': "Actualizare disponibilă",
     'upgrade.title': "Actualizează",
@@ -8968,6 +9016,8 @@ const translations = {
   },
 
   ru: {
+    'common.switch_on': 'Вкл.',
+    'common.switch_off': 'Выкл.',
     "voice.remote_device_resources": "Чтобы выбрать и проверить голос, откройте эти настройки в выбранном браузере. Он сообщает о доступных голосах и поддержке локальной диктовки. Остальные настройки можно изменить здесь.",
     "voice.device_load_error": "Не удалось загрузить настройки устройства. Возможно, привязка отменена.",
     "voice.devices_error": "Не удалось загрузить устройства. Вернитесь на эту вкладку или обновите страницу.",
@@ -9326,6 +9376,8 @@ const translations = {
   },
 
   sv: {
+    'common.switch_on': 'På',
+    'common.switch_off': 'Av',
     "voice.sample_text": "Hej. Det här är ett prov på den valda rösten.",
     'sidebar.update_available': "Uppdatering tillgänglig",
     'upgrade.title': "Uppgradera",
@@ -9616,6 +9668,8 @@ const translations = {
   },
 
   th: {
+    'common.switch_on': 'เปิด',
+    'common.switch_off': 'ปิด',
     "voice.sample_text": "สวัสดี นี่คือตัวอย่างเสียงที่เลือก",
     'sidebar.update_available': "มีอัปเดต",
     'upgrade.title': "อัปเกรด",
@@ -9906,6 +9960,8 @@ const translations = {
   },
 
   tl: {
+    'common.switch_on': 'Naka-on',
+    'common.switch_off': 'Naka-off',
     "voice.sample_text": "Kumusta. Ito ay halimbawa ng napiling boses.",
     'sidebar.update_available': "May available na update",
     'upgrade.title': "I-upgrade",
@@ -10196,6 +10252,8 @@ const translations = {
   },
 
   uk: {
+    'common.switch_on': 'Увімк.',
+    'common.switch_off': 'Вимк.',
     "voice.sample_text": "Вітаю. Це зразок вибраного голосу.",
     'sidebar.update_available': "Доступне оновлення",
     'upgrade.title': "Оновити",
@@ -10486,6 +10544,8 @@ const translations = {
   },
 
   ur: {
+    'common.switch_on': 'چالو',
+    'common.switch_off': 'بند',
     "voice.sample_text": "سلام۔ یہ منتخب آواز کا ایک نمونہ ہے۔",
     'sidebar.update_available': "اپ ڈیٹ دستیاب ہے",
     'upgrade.title': "اپ گریڈ",
@@ -10776,6 +10836,8 @@ const translations = {
   },
 
   vi: {
+    'common.switch_on': 'Bật',
+    'common.switch_off': 'Tắt',
     "voice.sample_text": "Xin chào. Đây là mẫu của giọng đã chọn.",
     'sidebar.update_available': "Có bản cập nhật",
     'upgrade.title': "Nâng cấp",

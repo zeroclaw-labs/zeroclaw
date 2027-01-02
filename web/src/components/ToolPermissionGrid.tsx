@@ -31,6 +31,7 @@ import {
   type CatalogLoadWarning,
 } from '@/lib/toolCatalog';
 import { t } from '@/lib/i18n';
+import { BoolSwitch } from '@/components/ui';
 import { ToolCatalogWarningPanel } from './ToolCatalogWarningPanel';
 import {
   APPROVAL_WILDCARD,
@@ -302,28 +303,14 @@ export default function ToolPermissionGrid({
         </div>
       )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 justify-between">
-        <div className="flex items-center gap-2 text-sm">
-          <button
-            type="button"
+        <div className="flex flex-wrap items-center gap-2 min-w-0 text-sm">
+          <BoolSwitch
             id={strictId}
-            role="switch"
-            aria-checked={strict}
+            label={t('tool_permission_grid.strict_allowlist')}
+            value={strict}
             disabled={disabled}
-            onClick={() => setStrict(!strict)}
-            className={[
-              'relative inline-flex h-[22px] w-[38px] flex-shrink-0 items-center rounded-full border transition-colors',
-              strict ? 'bg-pc-accent border-pc-accent' : 'bg-pc-input border-pc-border-strong',
-              disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
-              'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40',
-            ].join(' ')}
-          >
-            <span
-              className={[
-                'inline-block h-4 w-4 transform rounded-full bg-pc-text transition-transform',
-                strict ? 'translate-x-[18px]' : 'translate-x-0.5',
-              ].join(' ')}
-            />
-          </button>
+            onChange={setStrict}
+          />
           <label htmlFor={strictId} className="font-medium text-pc-text-secondary cursor-pointer">
             {t('tool_permission_grid.strict_allowlist')}
           </label>
