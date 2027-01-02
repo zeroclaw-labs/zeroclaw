@@ -62,9 +62,13 @@ example `external_peers = ["*", "@you:example.org"]`) or list the target rooms
 in `allowed_rooms`.
 
 Any other invite is declined silently: it stays pending in the room, and the
-inviter gets no rejection. ZeroClaw does not retry it later, so after fixing
+inviter gets no rejection. ZeroClaw does not join it later, so after fixing
 the peer set or `allowed_rooms`, cancel the pending invite and send a new one
-(see [§5A](#a-room-and-membership)).
+(see [§5A](#a-room-and-membership)). To keep declined invites from piling up
+in the bot's store, ZeroClaw checks pending invites at startup and hourly and
+rejects any invite its current admission rules still refuse once the invite
+is more than seven days old. An invite the current config would now admit is
+left pending for the operator.
 
 ## 2. Configuration
 
@@ -208,7 +212,7 @@ Work through in order.
 
 ### A. Room and membership
 
-- Confirm the bot account has joined the room. If the bot's invite is still pending, ZeroClaw declined it: the inviter is not in the peer set, the room is not in a non-empty `allowed_rooms`, or the inviter is admitted only by `*` while `allowed_rooms` is empty. Declined invites are not retried. Fix the config, restart the daemon, then cancel the pending invite and invite the bot again. With debug logging on ([§6](#6-debug-logging)), each declined invite logs `matrix: decline invite from non-allowed sender or room` with the inviter and room ID. An invite declined because only `*` admits the inviter logs `matrix: decline invite admitted only by wildcard peer grant` at the default (info) level.
+- Confirm the bot account has joined the room. If the bot's invite is still pending, ZeroClaw declined it: the inviter is not in the peer set, the room is not in a non-empty `allowed_rooms`, or the inviter is admitted only by `*` while `allowed_rooms` is empty. Declined invites are not joined later; after seven days a still-refused invite is rejected by the periodic cleanup and logged as `matrix: rejected stale declined room invite`. Fix the config, restart the daemon, then cancel the pending invite and invite the bot again. With debug logging on ([§6](#6-debug-logging)), each declined invite logs `matrix: decline invite from non-allowed sender or room` with the inviter and room ID. An invite declined because only `*` admits the inviter logs `matrix: decline invite admitted only by wildcard peer grant` at the default (info) level.
 - If you put a room in `allowed_rooms`, it must be the **canonical** room ID (`!room:server`), not a `#alias:server`. Aliases are not resolved for the allowlist, so an alias entry silently matches nothing. Find the canonical ID in Element via Room settings → Advanced → Internal room ID. If the room was created through the Admin/Client API with a custom room ID, it may have no `:server` part: copy the ID exactly. On startup, any `allowed_rooms` entry that matches no joined room is logged as `matrix: allowed_rooms entry matches no joined room` at the default (warn) level, together with a one-line `matrix: effective gates` summary.
 - A message that passes login but never reaches the agent hits an isolation gate. Gate drops are visible at the default log level: `matrix: drop message from non-allowed sender` (warn), `matrix: drop message from non-allowed room` (info), `matrix: drop unmentioned message from` (info), and the E2EE key-gap marker `matrix: reacting ❓ to undecryptable event …` (info). A silent channel with none of these markers means the sync loop itself is down, not the gates.
 
