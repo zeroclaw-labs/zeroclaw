@@ -979,6 +979,14 @@ pub struct ChannelInfo {
     pub configured: bool,
 }
 
+impl ChannelInfo {
+    /// A configuration scaffold without production send or listen support,
+    /// regardless of whether an alias has been configured.
+    pub fn is_configuration_only(&self) -> bool {
+        self.kind == "voice-call"
+    }
+}
+
 /// The trait for describing a channel
 pub trait ChannelConfig {
     /// human-readable name

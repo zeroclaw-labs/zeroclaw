@@ -177,7 +177,11 @@ fn channels_rows(parity: &Parity) -> Result<Vec<Row>> {
         let (openclaw, hermes) = external_cells(parity.channels.get(info.kind));
         rows.push(Row {
             label: info.name.to_string(),
-            zeroclaw: Status::Supported,
+            zeroclaw: if info.is_configuration_only() {
+                Status::None
+            } else {
+                Status::Supported
+            },
             openclaw,
             hermes,
         });
@@ -502,11 +506,11 @@ mod tests {
     }
 
     #[test]
-    fn channel_column_is_all_supported_from_walk() {
+    fn channel_column_distinguishes_voice_call_from_supported_channels() {
         let parity = load_parity(&root()).unwrap();
-        for r in channels_rows(&parity).unwrap() {
-            assert_eq!(r.zeroclaw, Status::Supported);
-        }
+        let rendered = table("Channel", &channels_rows(&parity).unwrap());
+        assert!(rendered.contains("| Voice Call | ❌ |"));
+        assert!(rendered.contains("| Telegram | ✅ |"));
     }
 
     #[test]

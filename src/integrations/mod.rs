@@ -34,6 +34,7 @@ pub fn show_integration_info(config: &Config, name: &str) -> Result<()> {
     let icon = match entry.status {
         IntegrationStatus::Active => "✅",
         IntegrationStatus::Available => "⚪",
+        IntegrationStatus::Unavailable => "❌",
     };
     let status = localized_integration_status(entry.status);
     let category_heading = get_required_cli_string("cli-integrations-category-heading");
@@ -53,6 +54,10 @@ pub fn show_integration_info(config: &Config, name: &str) -> Result<()> {
     );
     println!("  {}: {}", status_heading, status);
     println!();
+
+    if entry.status == IntegrationStatus::Unavailable {
+        return Ok(());
+    }
 
     // Setup hints. Channel-specific steps that are not yet covered by a
     // standalone book walkthrough stay here so `zeroclaw integration info
@@ -206,6 +211,7 @@ fn localized_integration_category(category: IntegrationCategory) -> String {
 fn localized_integration_status(status: IntegrationStatus) -> String {
     let key = match status {
         IntegrationStatus::Available => "cli-integrations-status-available",
+        IntegrationStatus::Unavailable => "cli-integrations-status-unavailable",
         IntegrationStatus::Active => "cli-integrations-status-active",
     };
     get_required_cli_string(key)

@@ -905,10 +905,8 @@ fn default_max_call_duration() -> u64 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.voice_call"]
 pub struct VoiceCallConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
+    /// Validate credentials for this alias (default: `false`). Enabling Voice Call
+    /// does not start a listener or enable production calls.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -942,17 +940,12 @@ impl crate::traits::ChannelConfig for VoiceCallConfig {
         "Voice Call"
     }
     fn desc() -> &'static str {
-        "outbound voice call channel"
+        "voice call channel scaffold; production send and listen are not implemented"
     }
 }
 
 impl VoiceCallConfig {
-    /// Whether all required credentials (`account_id`, `auth_token`,
-    /// `from_number`) are present. Mirrors `WhatsAppConfig::is_cloud_config`'s
-    /// role: the channel orchestrator uses this bool to decide whether to
-    /// build the channel at all, skipping (with a warning) an
-    /// enabled-but-uncredentialed alias instead of building a listener that
-    /// can never connect and crashloops its per-channel supervisor.
+    /// Whether the account ID, auth token and caller number are present.
     pub fn has_required_credentials(&self) -> bool {
         !crate::traits::is_unset_display_value(&self.account_id)
             && !crate::traits::is_unset_display_value(&self.auth_token)

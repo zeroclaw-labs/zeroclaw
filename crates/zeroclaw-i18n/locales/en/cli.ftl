@@ -29,6 +29,7 @@ cli-integrations-category-platform = Platforms
 cli-integrations-status-heading = Status
 cli-integrations-status-active = Active
 cli-integrations-status-available = Available
+cli-integrations-status-unavailable = Unavailable
 cli-integrations-setup-heading = Setup
 cli-integrations-setup-macos-heading = Setup (macOS only)
 cli-integrations-builtin-heading = Built-in
@@ -462,6 +463,11 @@ channel-whatsapp-web-feature-missing-warning =   ⚠ WhatsApp Web is configured 
 channel-whatsapp-web-feature-missing-build =     Build/run with: cargo build --features whatsapp-web
 channel-whatsapp-web-feature-missing-install =     If installed to PATH, reinstall with: cargo install --path . --force --locked --features whatsapp-web
 channel-whatsapp-web-feature-missing-error = WhatsApp Web channel requires the 'whatsapp-web' feature. Enable with: cargo build --features whatsapp-web (or, if installed to PATH: cargo install --path . --force --locked --features whatsapp-web)
+
+channel-voice-call-unimplemented = Voice Call is not implemented: production send and listen are unavailable.
+channel-voice-call-unimplemented-send = Voice Call send is not implemented.
+channel-voice-call-unimplemented-listen = Voice Call listen is not implemented.
+channel-voice-call-unavailable = is configured but production send and listen are not implemented.
 
 channel-wecom-ws-stream-bootstrap = Working on it, please wait.
 channel-wecom-ws-stop-ack = Stopped the current message.

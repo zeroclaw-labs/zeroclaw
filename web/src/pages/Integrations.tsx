@@ -16,6 +16,12 @@ function statusBadge(status: Integration['status']) {
         label: t('integrations.status_active'),
         tone: 'ok' as BadgeTone,
       };
+    case 'Unavailable':
+      return {
+        icon: Puzzle,
+        label: t('integrations.status_unavailable'),
+        tone: 'neutral' as BadgeTone,
+      };
     case 'Available':
       return {
         icon: Zap,
@@ -147,7 +153,9 @@ export default function Integrations() {
               {items.map((integration) => {
                 const badge = statusBadge(integration.status);
                 const BadgeIcon = badge.icon;
-                const href = configHref(integration.name, integration.category, integration.key);
+                const href = integration.status === 'Unavailable'
+                  ? null
+                  : configHref(integration.name, integration.category, integration.key);
                 const ctaLabel =
                   integration.status === 'Active'
                     ? t('integrations.configure')
@@ -177,7 +185,7 @@ export default function Integrations() {
                   </>
                 );
                 // Configurable integrations are launcher buttons; the rest
-                // (Platform/OS facts) render as inert status tiles.
+                // render as inert status tiles.
                 return href ? (
                   <button
                     key={integration.name}

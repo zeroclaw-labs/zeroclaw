@@ -852,6 +852,14 @@ mod tests {
     }
 
     #[test]
+    fn voice_call_enabled_description_explains_the_production_limit() {
+        let schema = schemars::schema_for!(crate::schema::Config);
+        let table = field_table_for_path(&schema.to_value(), "channels.voice_call", true, None)
+            .expect("voice_call should resolve to the alias fields");
+        assert!(table.contains("does not start a listener"));
+    }
+
+    #[test]
     fn config_fields_descends_array_section_to_entry_struct() {
         // `mcp.servers` is a Vec<McpServerConfig> (schemars `items`), not a map.
         // The path walker must step into the element struct so a `[[mcp.servers]]`

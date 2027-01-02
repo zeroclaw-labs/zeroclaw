@@ -1837,6 +1837,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'integrations.load_error': 'Failed to load integrations',
     'integrations.status_active': 'Active',
     'integrations.status_available': 'Available',
+    'integrations.status_unavailable': 'Unavailable',
     'integrations.subtitle': 'Browse available integrations and jump to their channel configuration.',
     'integrations.configure': 'Configure',
     'integrations.set_up': 'Set up',
