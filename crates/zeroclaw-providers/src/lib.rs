@@ -2462,6 +2462,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("anubisrouter", "Anubis Router", false),
             ("synap402", "Synap", false),
             ("oaklm", "OakLM", false),
+            ("hips", "HIPS", false),
             ("gmicloud", "GMI Cloud", false),
             ("aiapi_network", "AI API (aiapi.network)", false),
             ("moonshot", "Moonshot", false),
@@ -3264,6 +3265,25 @@ model = "{MODEL}"
                 .await
                 .unwrap(),
             "Summary ready."
+        );
+    }
+
+    #[test]
+    fn hips_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let hips = providers
+            .iter()
+            .find(|provider| provider.name == "hips")
+            .expect("HIPS provider should be listed");
+        assert_eq!(hips.display_name, "HIPS");
+        assert_eq!(canonicalize_v2_model_provider_name("hips"), "hips");
+        assert_eq!(
+            default_model_provider_url("hips"),
+            Some("https://ai.hips.com/v1")
+        );
+        assert!(
+            create_model_provider("hips", Some("provider-test-credential")).is_ok(),
+            "HIPS should construct through the OpenAI-compatible family factory"
         );
     }
 

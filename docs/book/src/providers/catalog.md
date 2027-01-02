@@ -979,6 +979,21 @@ model = "deepseek-v4.1-flash-1214"
 api_key = "..."
 ```
 
+**HIPS**: slot `hips`. OpenAI-compatible endpoint `https://ai.hips.com/v1`
+with bearer-token auth. HIPS is an inference marketplace on a distributed GPU
+network. `GET https://ai.hips.com/v1/models` requires a key; the list also holds
+image, audio and embedding models, so pick a chat model. HIPS refuses a
+`max_tokens` above a model's output limit. Models and prices are on
+[hips.com/inference/models](https://hips.com/inference/models), docs on
+[hips.com/docs](https://hips.com/docs). Create a key at
+[console.hips.com/keys](https://console.hips.com/keys).
+
+```toml
+[providers.models.hips.default]
+model = "deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
 open-weight and proprietary models behind one OpenAI-compatible endpoint. The
 endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs
