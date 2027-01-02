@@ -4420,9 +4420,7 @@ impl LarkChannel {
                     "Lark: draft PATCH transport-failed (soft)"
                 );
                 if strict {
-                    return Err(anyhow::anyhow!(
-                        "Lark: final draft PATCH transport-failed: {err}"
-                    ));
+                    anyhow::bail!("Lark: final draft PATCH transport-failed: {err}");
                 }
                 return Ok(());
             }
@@ -4433,32 +4431,32 @@ impl LarkChannel {
                 self.invalidate_token().await;
                 // Retry PATCH after token refresh — same soft-fail discipline:
                 // a transport error on the retry must not propagate.
-                let (retry_status, retry_response) =
-                    match self.patch_or_send_once(&url, &body, true).await {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note,
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({
-                                    "message_id": message_id,
-                                    "error": format!("{err}"),
-                                    "error_key": "lark.draft_patch.transport_failure_on_retry",
-                                })),
-                                "Lark: draft PATCH retry transport-failed (soft)"
-                            );
-                            if strict {
-                                return Err(anyhow::anyhow!(
-                                    "Lark: final draft PATCH retry transport-failed: {err}"
-                                ));
-                            }
-                            return Ok(());
+                let (retry_status, retry_response) = match self
+                    .patch_or_send_once(&url, &body, true)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note,
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "message_id": message_id,
+                                "error": format!("{err}"),
+                                "error_key": "lark.draft_patch.transport_failure_on_retry",
+                            })),
+                            "Lark: draft PATCH retry transport-failed (soft)"
+                        );
+                        if strict {
+                            anyhow::bail!("Lark: final draft PATCH retry transport-failed: {err}");
                         }
-                    };
+                        return Ok(());
+                    }
+                };
                 if should_refresh_lark_tenant_token(retry_status, &retry_response) {
                     ::zeroclaw_log::record!(
                         WARN,
