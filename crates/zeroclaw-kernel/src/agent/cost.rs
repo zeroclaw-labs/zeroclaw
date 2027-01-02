@@ -445,7 +445,7 @@ fn price_usage(
         .cache_creation_input_tokens
         .unwrap_or(0)
         .min(input_tokens.saturating_sub(cached_input_tokens));
-    let unpriced = unpriced_usage(
+    let mut unpriced = unpriced_usage(
         rates,
         input_tokens,
         cached_input_tokens,
@@ -468,6 +468,18 @@ fn price_usage(
     cost_usage.reasoning_tokens = usage.reasoning_tokens;
     cost_usage.provider_total_tokens = usage.provider_total_tokens;
     cost_usage.provider_cost_usd = usage.provider_cost_usd;
+    // When the rate sheet cannot price every dimension, the provider's own
+    // reported spend (e.g. OpenRouter `usage.cost`) is the total actually
+    // billed, so it replaces the partial rate-sheet estimate and the usage
+    // is no longer unpriced. Fully priced usage keeps rate-sheet pricing.
+    if unpriced.tokens > 0
+        && let Some(provider_cost) = usage
+            .provider_cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    {
+        cost_usage.cost_usd = provider_cost;
+        unpriced = UnpricedUsage::default();
+    }
     Some((cost_usage, unpriced))
 }
 
@@ -2035,6 +2047,47 @@ mod tests {
         assert_eq!(legacy_record.usage.reasoning_tokens, None);
         assert_eq!(legacy_record.usage.provider_total_tokens, None);
         assert_eq!(legacy_record.usage.provider_cost_usd, None);
+    }
+
+    #[test]
+    fn record_tool_loop_cost_usage_uses_provider_cost_when_unpriced() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            provider_cost_usd: Some(0.0123),
+            ..Default::default()
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (total_tokens, cost_usd) = runtime
+            .block_on(TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                record_tool_loop_cost_usage(
+                    "openrouter",
+                    "unpriced-provider-cost-test-model",
+                    &usage,
+                )
+            }))
+            .expect("cost usage");
+
+        assert_eq!(total_tokens, 5_200);
+        assert!((cost_usd - 0.0123).abs() < 1e-12);
+        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+            .expect("costs.jsonl should be written");
+        let record: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
+        assert!((record.usage.cost_usd - 0.0123).abs() < 1e-12);
+        assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
+        assert_eq!(record.usage.unpriced_tokens, 0);
+        assert!(record.usage.pricing_available);
     }
 
     #[test]

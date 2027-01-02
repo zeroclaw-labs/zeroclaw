@@ -2178,6 +2178,11 @@ struct UsageInfo {
     /// write-premium spend is visible in logs.
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported spend in USD (`usage.cost`, e.g. OpenRouter).
+    /// Wrong-shaped or invalid values degrade to absent metadata instead of
+    /// failing the whole usage object.
+    #[serde(default, deserialize_with = "deserialize_optional_provider_cost")]
+    cost: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2249,7 +2254,7 @@ impl UsageInfo {
             cache_creation_input_tokens,
             reasoning_tokens,
             provider_total_tokens: self.total_tokens,
-            provider_cost_usd: None,
+            provider_cost_usd: self.cost,
         }
     }
 }
@@ -2260,6 +2265,25 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(normalize_token_count_value))
+}
+
+pub(crate) fn deserialize_optional_provider_cost<'de, D>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(normalize_provider_cost_value))
+}
+
+fn normalize_provider_cost_value(value: serde_json::Value) -> Option<f64> {
+    let cost = match value {
+        serde_json::Value::Number(number) => number.as_f64()?,
+        serde_json::Value::String(value) => value.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
 }
 
 fn deserialize_optional_completion_tokens_details<'de, D>(
@@ -15729,6 +15753,37 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(150));
         assert_eq!(usage.output_tokens, Some(60));
         assert_eq!(usage.cached_input_tokens, Some(120));
+    }
+
+    #[test]
+    fn api_response_parses_usage_cost_into_provider_cost() {
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 150,
+                "completion_tokens": 60,
+                "cost": 0.0042
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.provider_cost_usd, Some(0.0042));
+    }
+
+    #[test]
+    fn api_response_ignores_invalid_usage_cost_without_losing_usage() {
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 150,
+                "completion_tokens": 60,
+                "cost": "not-a-number"
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.input_tokens, Some(150));
+        assert_eq!(usage.provider_cost_usd, None);
     }
 
     #[test]

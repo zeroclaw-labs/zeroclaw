@@ -1,4 +1,4 @@
-use crate::compatible::sse_bytes_to_events;
+use crate::compatible::{deserialize_optional_provider_cost, sse_bytes_to_events};
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -200,6 +200,11 @@ struct UsageInfo {
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
+    /// Provider-reported spend in USD (`usage.cost`). Wrong-shaped or
+    /// invalid values degrade to absent metadata instead of failing the
+    /// whole usage object.
+    #[serde(default, deserialize_with = "deserialize_optional_provider_cost")]
+    cost: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,6 +235,7 @@ impl UsageInfo {
             reasoning_tokens: self
                 .completion_tokens_details
                 .and_then(|d| d.reasoning_tokens),
+            provider_cost_usd: self.cost,
             ..Default::default()
         }
     }
@@ -2596,6 +2602,36 @@ data: [DONE]
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
         assert_eq!(usage.cached_input_tokens, Some(15000));
+    }
+
+    #[test]
+    fn native_response_maps_usage_cost_into_provider_cost() {
+        let json = r#"{
+            "choices": [{"message": {"content": "Hello"}}],
+            "usage": {
+                "prompt_tokens": 25000,
+                "completion_tokens": 500,
+                "cost": 0.0123,
+                "cost_details": {"upstream_inference_cost": 0.0123}
+            }
+        }"#;
+        let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.expect("usage").into_token_usage();
+        assert_eq!(usage.provider_cost_usd, Some(0.0123));
+    }
+
+    #[test]
+    fn native_response_ignores_invalid_usage_cost_without_losing_usage() {
+        for cost in ["-1.5", "\"not-a-number\"", "null"] {
+            let json = format!(
+                r#"{{"choices": [{{"message": {{"content": "Hello"}}}}],
+                    "usage": {{"prompt_tokens": 100, "completion_tokens": 50, "cost": {cost}}}}}"#
+            );
+            let resp: NativeChatResponse = serde_json::from_str(&json).unwrap();
+            let usage = resp.usage.expect("usage").into_token_usage();
+            assert_eq!(usage.input_tokens, Some(100));
+            assert_eq!(usage.provider_cost_usd, None, "cost={cost}");
+        }
     }
 
     #[test]
