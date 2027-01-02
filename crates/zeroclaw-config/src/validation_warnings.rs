@@ -129,6 +129,9 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 /// - `context_compression_invalid_threshold`: `context_compression.enabled`
 ///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
 ///   never runs.
+/// - `history_pruning_unsupported`: one warning per non-default `keep_recent`
+///   or `collapse_tool_results` under `runtime_profiles.<alias>.history_pruning`.
+///   Both fields still parse but have no effect on history retention.
 /// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
 ///   and per agent with a non-empty `knowledge_bundles` list. The runtime
 ///   ignores knowledge bundles, so their configured sources have no effect.
