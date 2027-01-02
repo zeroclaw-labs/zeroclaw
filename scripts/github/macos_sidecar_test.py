@@ -133,7 +133,7 @@ class SidecarTest(unittest.TestCase):
                 trial.build(self.context, job)
                 args, kwargs = run.call_args
                 self.assertEqual(args[0], ["bash", "scripts/desktop/prepare-kernel.sh", "--target", target,
-                                           "--distribution", "dist", "--features", "embedded-web",
+                                           "--features", "embedded-web",
                                            "--trial-timings"])
                 self.assertEqual(kwargs["env"]["CARGO_PROFILE"], "release")
                 self.assertEqual(kwargs["env"]["ZEROCLAW_KERNEL_PATH"], "")

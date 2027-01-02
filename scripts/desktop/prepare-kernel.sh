@@ -35,7 +35,7 @@ PROFILE="${CARGO_PROFILE:-release}"
 
 TARGET=""
 FEATURES=""
-DISTRIBUTION="dist"
+DISTRIBUTION="dist-compat"
 TRIAL_TIMINGS=false
 while [[ $# -gt 0 ]]; do
   case "$1" in

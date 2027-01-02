@@ -150,7 +150,7 @@ def build(context, job):
     target = UNIVERSAL if job == "serial" else SLICES[job][0]
     subprocess.run(
         ["bash", "scripts/desktop/prepare-kernel.sh", "--target", target,
-         "--distribution", "dist", "--features", "embedded-web", "--trial-timings"],
+         "--features", "embedded-web", "--trial-timings"],
         env=dict(os.environ, CARGO_PROFILE="release", ZEROCLAW_KERNEL_PATH=""),
         check=True,
     )

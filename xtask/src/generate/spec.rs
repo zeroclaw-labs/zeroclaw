@@ -901,13 +901,22 @@ pub fn resolve_feature_list_for_target(
         }
     }
 
-    exclude_features(
+    let mut features = exclude_features(
         features,
         exclusions
             .get(target)
             .map(Vec::as_slice)
             .unwrap_or_default(),
-    )
+    )?;
+    // Only target-qualified standard builds with the registry plugin host omit native Matrix.
+    if matches!(selection, Selection::Dist)
+        && features
+            .iter()
+            .any(|feature| feature == "plugins-wasm-cranelift")
+    {
+        features.retain(|feature| feature != "channel-matrix");
+    }
+    Ok(features)
 }
 
 /// Read canonical data via `cargo_metadata` - Cargo's own resolver, so the
@@ -1000,7 +1009,7 @@ pub enum Selection {
     /// `channels-full` aggregate. Not offered by installer menus until a
     /// stable broad artifact lifecycle exists.
     DistBroad,
-    /// Compatibility alias for the standard distribution.
+    /// Standard distribution with native Matrix retained on every target.
     DistCompat,
     /// The standard distribution without the dashboard and web gateway:
     /// `Dist` minus the registry's `cli_excluded_features`.
@@ -1036,7 +1045,7 @@ impl Selection {
             Selection::Minimal => "core only, no default features",
             Selection::Dist => "standard distribution, minimal/full tools (recommended)",
             Selection::DistBroad => "broad-channel distribution measurement build",
-            Selection::DistCompat => "standard distribution compatibility alias",
+            Selection::DistCompat => "standard distribution with native Matrix retained",
             Selection::CliOnly => "standard distribution without the dashboard (CLI-only)",
             Selection::All => "every feature including hardware and browser",
             Selection::Features(_) => "custom feature selection",
@@ -1381,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_distribution_carries_full_adapters_and_compat_is_an_alias() {
+    fn standard_distribution_carries_full_adapters_and_targetless_compat_matches() {
         let dist = resolve_feature_list(&root(), &Selection::Dist).unwrap();
         let compat = resolve_feature_list(&root(), &Selection::DistCompat).unwrap();
         let optional =
@@ -1412,6 +1421,7 @@ mod tests {
         }
         let desktop =
             std::fs::read_to_string(root().join("scripts/desktop/prepare-kernel.sh")).unwrap();
+        assert!(desktop.contains("\nDISTRIBUTION=\"dist-compat\"\n"));
         assert!(desktop.contains("--selection \"$DISTRIBUTION\" --target \"$triple\""));
         assert!(desktop.contains("--no-default-features"));
     }
@@ -1724,8 +1734,13 @@ mod tests {
     }
 
     #[test]
-    fn release_exclusions_remove_only_named_features() {
-        let dist = resolve_feature_list(&root(), &Selection::Dist).unwrap();
+    fn release_exclusions_and_native_matrix_follow_target_policy() {
+        let release =
+            std::fs::read_to_string(root().join(".github/workflows/release-stable-manual.yml"))
+                .unwrap();
+        let targets = matrix_targets(job_block(&release, "  build:\n"));
+        let smoke_targets = matrix_targets(job_block(&release, "  plugin-smoke:\n"));
+        assert_eq!(targets.len(), 10);
         let meta = cargo_metadata::MetadataCommand::new()
             .manifest_path(root().join("Cargo.toml"))
             .no_deps()
@@ -1733,19 +1748,32 @@ mod tests {
             .unwrap();
         let exclusions = dist_target_exclusions(workspace_root_package(&meta).unwrap()).unwrap();
 
-        for selection in [Selection::Dist, Selection::DistBroad, Selection::DistCompat] {
+        for selection in [
+            Selection::Dist,
+            Selection::DistBroad,
+            Selection::DistCompat,
+            Selection::CliOnly,
+        ] {
             let unfiltered = resolve_feature_list(&root(), &selection).unwrap();
-            for (target, excluded) in &exclusions {
+            assert!(unfiltered.iter().any(|feature| feature == "channel-matrix"));
+            for target in &targets {
                 let resolved =
                     resolve_feature_list_for_target(&root(), &selection, Some(target)).unwrap();
-                assert_eq!(resolved.len(), unfiltered.len() - excluded.len());
-                for feature in &unfiltered {
-                    assert_eq!(
-                        resolved.contains(feature),
-                        !excluded.contains(feature),
-                        "unexpected resolution for {target}: {feature}"
-                    );
-                }
+                let excluded = exclusions
+                    .get(target)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let omit_matrix =
+                    matches!(selection, Selection::Dist) && smoke_targets.contains(target);
+                let expected: Vec<_> = unfiltered
+                    .iter()
+                    .filter(|feature| {
+                        !excluded.contains(feature)
+                            && !(omit_matrix && feature.as_str() == "channel-matrix")
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(resolved, expected, "{}: {target}", selection.id());
             }
         }
 
@@ -1755,8 +1783,6 @@ mod tests {
             Some("aarch64-apple-darwin"),
         )
         .unwrap();
-        assert_eq!(host, dist);
-
         let outside_dist = features_outside_dist(&root()).unwrap();
         let not_in_dist = outside_dist.first().expect("dist is not the kitchen sink");
         assert!(exclude_features(host, std::slice::from_ref(not_in_dist)).is_err());
@@ -1871,6 +1897,10 @@ mod tests {
             std::fs::read_to_string(root().join(".github/workflows/cross-platform-target.yml"))
                 .unwrap();
         let normal = job_block(&target_workflow, "  build:\n");
+        assert!(
+            normal
+                .contains("(inputs.distribution == 'dist' || inputs.distribution == 'dist-broad')")
+        );
         assert!(normal.contains(
             "\n    timeout-minutes: ${{ (inputs.target == 'aarch64-apple-darwin' || inputs.target == 'x86_64-apple-darwin') && 180 || 90 }}\n"
         ));
