@@ -143,6 +143,7 @@ use zeroclaw_runtime::agent::loop_::{
     scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
+use zeroclaw_runtime::agent::thinking::ThinkingJudge;
 use zeroclaw_runtime::approval::ApprovalManager;
 use zeroclaw_runtime::observability::traits::{ObserverEvent, ObserverMetric};
 use zeroclaw_runtime::observability::{self, Observer};
@@ -3127,28 +3128,34 @@ fn parse_thinking_command_arg(raw: Option<&str>) -> Result<Option<ThinkingLevel>
 }
 
 struct ChannelThinkingResolution {
-    effective_content: String,
-    level: ThinkingLevel,
     params: zeroclaw_runtime::agent::thinking::ThinkingParams,
     effective_temperature: Option<f64>,
 }
 
-fn resolve_channel_thinking(
-    content: &str,
+/// Remove a leading `/think:<level>` from `content` so routing, enrichment
+/// and the model see only the request, returning the level it named.
+fn take_thinking_directive(content: &mut String) -> Option<ThinkingLevel> {
+    let (level, remaining) = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)?;
+    *content = remaining;
+    Some(level)
+}
+
+async fn resolve_channel_thinking(
+    directive: Option<ThinkingLevel>,
     session_override: Option<ThinkingLevel>,
+    content: &str,
     config: &ThinkingConfig,
     base_temperature: Option<f64>,
+    judge: impl Future<Output = Option<ThinkingJudge>>,
 ) -> ChannelThinkingResolution {
-    let (directive, effective_content) =
-        match zeroclaw_runtime::agent::thinking::parse_thinking_directive(content) {
-            Some((level, remaining)) => (Some(level), remaining),
-            None => (None, content.to_string()),
-        };
     let level = zeroclaw_runtime::agent::thinking::resolve_thinking_level(
         directive,
         session_override,
         config,
-    );
+        content,
+        judge,
+    )
+    .await;
     let params = zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(level, config);
     let effective_temperature = base_temperature.map(|temperature| {
         zeroclaw_runtime::agent::thinking::clamp_temperature(
@@ -3157,8 +3164,6 @@ fn resolve_channel_thinking(
     });
 
     ChannelThinkingResolution {
-        effective_content,
-        level,
         params,
         effective_temperature,
     }
@@ -11179,20 +11184,14 @@ async fn process_channel_message_body(
         .unwrap_or_else(|e| e.into_inner())
         .get(&history_key)
         .copied();
-    let thinking = resolve_channel_thinking(
-        &msg.content,
-        thinking_override,
-        &ctx.agent_cfg.resolved.thinking,
-        runtime_defaults_snapshot(ctx.as_ref()).defaults.temperature,
-    );
-    if thinking.effective_content != msg.content {
+    let thinking_directive = take_thinking_directive(&mut msg.content);
+    if let Some(level) = thinking_directive {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"thinking_level": thinking.level})),
+                .with_attrs(::serde_json::json!({"thinking_level": level})),
             "Thinking directive parsed from channel message"
         );
-        msg.content = thinking.effective_content.clone();
     }
 
     // Classify only the user's text. Media markers and later enrichment are
@@ -11645,67 +11644,9 @@ async fn process_channel_message_body(
     // here — it carries per-turn data that would invalidate the provider-side
     // prompt cache The preamble below carries it into the outgoing
     // user turn instead, matching the CLI shape.
-    if let Some(ref prefix) = thinking.params.system_prompt_prefix {
-        system_prompt = format!("{prefix}\n\n{system_prompt}");
-    }
-    // Attachments are loaded before this turn begins, but appended only after
-    // every host-authored channel addition so they remain a complete trailing
-    // section inside the final provider-bound budget.
-    let max = ctx.agent_cfg.resolved.max_system_prompt_chars;
-    if ctx.prompt_config.channels.session_prompts_enabled && session_prompt_attachments.is_empty() {
-        // Channel-specific host context is assembled after the agent's initial
-        // finalizer. With no mutable tail to reserve, this owner performs the
-        // canonical final character-budget pass over its completed host prompt.
-        system_prompt =
-            zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(system_prompt, max);
-    }
-    let session_prompt_budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
-        system_prompt.chars().count(),
-        max,
-    );
-    // The auxiliary classifier may use a different provider. Preserve the
-    // assembled host input before appending private primary-turn context;
-    // neither the classifier nor a heading-based projection owns that tail.
-    let classifier_host_prompt =
-        (!session_prompt_attachments.is_empty()).then(|| system_prompt.clone());
-    if append_session_prompts_to_channel_system_prompt(
-        &mut system_prompt,
-        &session_prompt_attachments,
-        max,
-    )
-    .is_err()
-    {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"max_system_prompt_chars": max})),
-            "Persistent session prompts exceed the system prompt budget; refusing to dispatch without them"
-        );
-        if let Some(channel) = target_channel.as_ref() {
-            let message =
-                channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
-            let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
-        }
-        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
-        reconcile_ack(
-            ctx.as_ref(),
-            &msg,
-            target_channel.as_ref(),
-            early_ack_task,
-            inbound_ack_completion,
-            &ack_emojis,
-            AckCompletion::Error,
-            &cancellation_token,
-        )
-        .await;
-        return;
-    }
-    // The admitted snapshot remains the source of truth for this turn. Move
-    // its rendered section into the loop scope, including same-agent steps;
-    // independent transcripts withhold it rather than borrowing this context.
-    let required_session_prompt_section = (!session_prompt_attachments.is_empty())
-        .then(|| std::sync::Arc::<str>::from(session_prompt_attachments));
+    // Until the message is known to need a reply, `history[0]` holds only the
+    // host prompt. The thinking prefix, the character budget and the private
+    // session prompts are applied after the reply-intent precheck.
     // Captured before the tool-call loop can drop whole turns, so the
     // post-loop resync below can detect that a trim happened.
     let prior_turns_len_before_loop = prior_turns.len();
@@ -11860,9 +11801,21 @@ async fn process_channel_message_body(
                     dispatch_model: classifier_model_owned.as_str(),
                     temperature: classifier_temperature.or(runtime_defaults.defaults.temperature),
                 };
+                // The primary prompt is budgeted only after thinking is
+                // resolved, so cap the classifier's copy here.
+                let classifier_host_prompt = if ctx.prompt_config.channels.session_prompts_enabled {
+                    std::borrow::Cow::Owned(
+                        zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(
+                            history[0].content.clone(),
+                            ctx.agent_cfg.resolved.max_system_prompt_chars,
+                        ),
+                    )
+                } else {
+                    std::borrow::Cow::Borrowed(history[0].content.as_str())
+                };
                 let precheck_future = classify_channel_reply_intent(
                     &classifier_access,
-                    classifier_host_prompt.as_deref().unwrap_or(history[0].content.as_str()),
+                    &classifier_host_prompt,
                     &history,
                 );
                 let precheck_future =
@@ -12079,6 +12032,103 @@ async fn process_channel_message_body(
         );
         return;
     }
+
+    // Resolved only now that the message will be answered, so a skipped
+    // message pays neither for classifier setup nor for a rating. Effort
+    // routing keeps request text on the route it selected, so auto rates the
+    // request locally there.
+    let thinking_config = &ctx.agent_cfg.resolved.thinking;
+    let auto_judge = async {
+        if !(thinking_config.auto
+            && thinking_directive.or(thinking_override).is_none()
+            && effort_policy.is_none())
+        {
+            return None;
+        }
+        resolve_classifier_route(
+            ctx.as_ref(),
+            &ctx.agent_cfg.classifier_provider,
+            &runtime_defaults,
+        )
+        .await
+        .map(
+            |(provider, _provider_name, model, temperature)| ThinkingJudge {
+                provider,
+                model,
+                temperature,
+            },
+        )
+    };
+    let thinking = resolve_channel_thinking(
+        thinking_directive,
+        thinking_override,
+        &effort_routing_content,
+        thinking_config,
+        runtime_defaults.defaults.temperature,
+        auto_judge,
+    )
+    .await;
+    let mut system_prompt = std::mem::take(&mut history[0].content);
+    if let Some(prefix) = &thinking.params.system_prompt_prefix {
+        system_prompt = format!("{prefix}\n\n{system_prompt}");
+    }
+    // Attachments are loaded before this turn begins, but appended only after
+    // every host-authored channel addition so they remain a complete trailing
+    // section inside the final provider-bound budget.
+    let max = ctx.agent_cfg.resolved.max_system_prompt_chars;
+    if ctx.prompt_config.channels.session_prompts_enabled && session_prompt_attachments.is_empty() {
+        // Channel-specific host context is assembled after the agent's initial
+        // finalizer. With no mutable tail to reserve, this owner performs the
+        // canonical final character-budget pass over its completed host prompt.
+        system_prompt =
+            zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(system_prompt, max);
+    }
+    let session_prompt_budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
+        system_prompt.chars().count(),
+        max,
+    );
+    if append_session_prompts_to_channel_system_prompt(
+        &mut system_prompt,
+        &session_prompt_attachments,
+        max,
+    )
+    .is_err()
+    {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"max_system_prompt_chars": max})),
+            "Persistent session prompts exceed the system prompt budget; refusing to dispatch without them"
+        );
+        if let Some(scope) = matrix_single_message_typing_scope.take() {
+            stop_matrix_single_message_typing_scope(scope).await;
+        }
+        if let Some(channel) = target_channel.as_ref() {
+            let message =
+                channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
+            let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
+        }
+        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+        reconcile_ack(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            early_ack_task,
+            inbound_ack_completion,
+            &ack_emojis,
+            AckCompletion::Error,
+            &cancellation_token,
+        )
+        .await;
+        return;
+    }
+    history[0].content = system_prompt;
+    // The admitted snapshot remains the source of truth for this turn. Move
+    // its rendered section into the loop scope, including same-agent steps;
+    // independent transcripts withhold it rather than borrowing this context.
+    let required_session_prompt_section = (!session_prompt_attachments.is_empty())
+        .then(|| std::sync::Arc::<str>::from(session_prompt_attachments));
 
     let use_draft_streaming = target_channel
         .as_ref()
@@ -44196,6 +44246,209 @@ api_key = "other-key"
     }
 
     #[tokio::test]
+    async fn process_channel_message_budgets_auto_thinking_prefix_before_session_prompts() {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        /// Rates difficulty requests as hard and answers the rest with `reply`.
+        struct Capture {
+            reply: &'static str,
+            requests: Mutex<Vec<Vec<ChatMessage>>>,
+        }
+
+        impl Capture {
+            fn new(reply: &'static str) -> Arc<Self> {
+                Arc::new(Self {
+                    reply,
+                    requests: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn answer(&self, messages: Vec<ChatMessage>) -> String {
+                let rating = messages.iter().any(|m| m.content.starts_with("<request>"));
+                self.requests.lock().unwrap().push(messages);
+                if rating { "hard" } else { self.reply }.to_string()
+            }
+        }
+
+        impl zeroclaw_api::attribution::Attributable for Capture {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "thinking-budget-capture"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for Capture {
+            async fn chat_with_system(
+                &self,
+                system: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(self.answer(vec![
+                    ChatMessage::system(system.unwrap_or_default()),
+                    ChatMessage::user(message),
+                ]))
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                Ok(zeroclaw_api::model_provider::ChatResponse {
+                    text: Some(self.answer(request.messages.to_vec())),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        struct Turn {
+            classifier: Vec<Vec<ChatMessage>>,
+            primary: Vec<Vec<ChatMessage>>,
+            sent: Vec<String>,
+            section: String,
+        }
+
+        const PRIVATE: &str = "stored-session-prompt-canary";
+
+        async fn run_turn(cap: usize, attached: bool, intent: &'static str) -> Turn {
+            let tmp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+            let channel = Arc::new(RecordingChannel::default());
+            let classifier = Capture::new(intent);
+            let primary = Capture::new("visible reply");
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.providers.models.openai.insert(
+                "judge".into(),
+                zeroclaw_config::schema::OpenAIModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        model: Some("judge-model".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            config.runtime_profiles.insert(
+                "thinking-budget".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    max_system_prompt_chars: Some(cap),
+                    ..Default::default()
+                },
+            );
+            let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "thinking-budget".into(),
+                classifier_provider: "openai.judge".into(),
+                ..Default::default()
+            };
+            agent.resolved.max_system_prompt_chars = cap;
+            agent.resolved.thinking.auto = true;
+            config.agents.insert("test-agent".into(), agent.clone());
+            let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                primary.clone(),
+                config,
+                agent,
+                "test-provider",
+                None,
+            );
+            let inner = Arc::make_mut(&mut ctx);
+            inner.session_store = Some(backend.clone());
+            inner.workspace_dir = Arc::new(tmp.path().to_path_buf());
+            inner.system_prompt = Arc::new("Host policy line.\n".repeat(200));
+            inner
+                .provider_cache
+                .lock()
+                .unwrap()
+                .insert("openai.judge".into(), classifier.clone());
+            let msg = ChannelMessage {
+                id: "thinking-budget".into(),
+                sender: "test-sender".into(),
+                reply_target: "test-room".into(),
+                content: "Please continue the task.".into(),
+                channel: "test-channel".into(),
+                ..Default::default()
+            };
+            let key = runtime_conversation_history_key(&ctx, &msg);
+            if attached {
+                let owner = backend.admit_session_prompt_owner(&key).unwrap();
+                backend
+                    .set_session_prompt_for_owner(&owner, "task", PRIVATE, None)
+                    .unwrap();
+            }
+            let section = zeroclaw_infra::session_prompts::render_session_prompts(
+                &backend.list_session_prompts(&key).unwrap(),
+            );
+            process_channel_message(ctx, msg, CancellationToken::new()).await;
+            let classifier_requests = classifier.requests.lock().unwrap().clone();
+            let primary_requests = primary.requests.lock().unwrap().clone();
+            let sent = channel.sent_messages.lock().await.clone();
+            Turn {
+                classifier: classifier_requests,
+                primary: primary_requests,
+                sent,
+                section,
+            }
+        }
+
+        let prefix = zeroclaw_runtime::agent::thinking::apply_thinking_level(ThinkingLevel::High)
+            .system_prompt_prefix
+            .unwrap();
+
+        let unlimited = run_turn(0, true, "REPLY").await;
+        assert_eq!(unlimited.classifier.len(), 2, "one precheck, one rating");
+        assert!(
+            unlimited
+                .classifier
+                .iter()
+                .flatten()
+                .all(|m| !m.content.contains(PRIVATE) && !m.content.contains(&prefix)),
+            "neither auxiliary call may see the session section or the prefix"
+        );
+        assert_eq!(unlimited.primary.len(), 1);
+        let full_prompt = &unlimited.primary[0][0].content;
+        assert!(full_prompt.starts_with(&prefix));
+        assert!(full_prompt.contains(PRIVATE));
+        assert!(full_prompt.ends_with(&unlimited.section));
+        let exact = full_prompt.chars().count();
+
+        let fits = run_turn(exact, true, "REPLY").await;
+        assert_eq!(&fits.primary[0][0].content, full_prompt);
+
+        // Without the prefix this prompt would fit, so the refusal shows that
+        // the budget counts it.
+        let over = run_turn(exact - 1, true, "REPLY").await;
+        assert!(over.primary.is_empty());
+        let refusal = channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
+        assert!(over.sent.iter().any(|m| m.contains(&refusal)));
+
+        // A message that gets no reply is neither rated nor refused.
+        let skipped = run_turn(exact - 1, true, "NO_REPLY[INFO]: chatter").await;
+        assert_eq!(skipped.classifier.len(), 1);
+        assert!(skipped.primary.is_empty());
+        assert!(skipped.sent.is_empty());
+
+        // With no attachment the host prompt is truncated, prefix included.
+        let cap = 1_000;
+        let truncated = run_turn(cap, false, "REPLY").await;
+        assert!(truncated.classifier[0][0].content.chars().count() <= cap);
+        let prompt = &truncated.primary[0][0].content;
+        assert!(prompt.starts_with(&prefix));
+        assert!(prompt.chars().count() <= cap);
+    }
+
+    #[tokio::test]
     async fn process_channel_message_uses_classifier_provider_for_precheck_model_selection() {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -59277,57 +59530,98 @@ api_key = "other-key"
         assert_eq!(provider.requests.lock().unwrap().last().unwrap().1, None);
     }
 
-    #[test]
-    fn resolve_channel_thinking_uses_session_override_without_inline_directive() {
+    #[tokio::test]
+    async fn resolve_channel_thinking_uses_session_override_without_inline_directive() {
         let config = ThinkingConfig {
             default_level: ThinkingLevel::Low,
             ..ThinkingConfig::default()
         };
         let resolved = resolve_channel_thinking(
-            "explain the tradeoff",
+            None,
             Some(ThinkingLevel::High),
+            "explain the tradeoff",
             &config,
             Some(0.5),
-        );
+            std::future::ready(None),
+        )
+        .await;
 
-        assert_eq!(resolved.effective_content, "explain the tradeoff");
-        assert_eq!(resolved.level, ThinkingLevel::High);
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::High,
+                &config
+            )
+        );
         assert!(resolved.effective_temperature.unwrap() > 0.5);
     }
 
-    #[test]
-    fn resolve_channel_thinking_inline_directive_beats_session_override() {
+    #[tokio::test]
+    async fn resolve_channel_thinking_inline_directive_beats_session_override() {
         let config = ThinkingConfig {
             default_level: ThinkingLevel::Low,
             ..ThinkingConfig::default()
         };
         let resolved = resolve_channel_thinking(
-            "/think:off explain briefly",
+            Some(ThinkingLevel::Off),
             Some(ThinkingLevel::Max),
+            "explain briefly",
             &config,
             Some(0.5),
-        );
+            std::future::ready(None),
+        )
+        .await;
 
-        assert_eq!(resolved.effective_content, "explain briefly");
-        assert_eq!(resolved.level, ThinkingLevel::Off);
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::Off,
+                &config
+            )
+        );
+        assert!(resolved.effective_temperature.unwrap() < 0.5);
+    }
+
+    #[tokio::test]
+    async fn resolve_channel_thinking_auto_rates_requests_without_an_explicit_level() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::Max,
+            auto: true,
+            ..ThinkingConfig::default()
+        };
+        let resolved = resolve_channel_thinking(
+            None,
+            None,
+            "thanks!",
+            &config,
+            Some(0.5),
+            std::future::ready(None),
+        )
+        .await;
+
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::Low,
+                &config
+            )
+        );
         assert!(resolved.effective_temperature.unwrap() < 0.5);
     }
 
     #[test]
-    fn resolve_channel_thinking_strips_directive_before_url_enrichment() {
-        let config = ThinkingConfig {
-            default_level: ThinkingLevel::Low,
-            ..ThinkingConfig::default()
-        };
-        let resolved = resolve_channel_thinking(
-            "/think:max summarize https://example.com",
-            None,
-            &config,
-            Some(0.5),
-        );
+    fn take_thinking_directive_strips_directive_before_url_enrichment() {
+        let mut content = "/think:max summarize https://example.com".to_string();
 
-        assert_eq!(resolved.effective_content, "summarize https://example.com");
-        assert_eq!(resolved.level, ThinkingLevel::Max);
+        assert_eq!(
+            take_thinking_directive(&mut content),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(content, "summarize https://example.com");
+
+        let mut plain = "summarize /think:max".to_string();
+        assert_eq!(take_thinking_directive(&mut plain), None);
+        assert_eq!(plain, "summarize /think:max");
     }
 
     #[test]
