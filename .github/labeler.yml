@@ -196,6 +196,7 @@
       - any-glob-to-any-file:
           - "src/channels/telegram.rs"
           - "crates/zeroclaw-channels/src/telegram.rs"
+          - "crates/zeroclaw-channels/src/telegram/**"
 
 "channel:twitter":
   - changed-files:
