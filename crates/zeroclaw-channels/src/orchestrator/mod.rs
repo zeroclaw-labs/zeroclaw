@@ -17463,6 +17463,8 @@ fn collect_configured_channels(
         sop_engine,
         sop_audit,
         sop_driver_sink,
+        #[cfg(feature = "channel-email")]
+        None,
     )
 }
 
@@ -17475,6 +17477,7 @@ fn collect_configured_channels_with_authority(
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    #[cfg(feature = "channel-email")] gmail: Option<&crate::gmail_push::GmailPushGeneration>,
 ) -> Vec<ConfiguredChannel> {
     let _ = authority;
     let _ = matrix_skip_context;
@@ -18405,14 +18408,18 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("gmail_push", &alias))
         };
+        let channel = GmailPushChannel::new(gp_cfg.clone(), alias.clone(), peer_resolver);
+        let channel = match gmail {
+            Some(generation) => generation.register(
+                channel,
+                config.agent_for_channel(&format!("gmail_push.{alias}")),
+            ),
+            None => Arc::new(channel),
+        };
         channels.push(ConfiguredChannel {
             display_name: "Gmail Push",
             alias: Some(alias.clone()),
-            channel: Arc::new(GmailPushChannel::new(
-                gp_cfg.clone(),
-                alias.clone(),
-                peer_resolver,
-            )),
+            channel,
         });
     }
 
@@ -20046,7 +20053,59 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    start_channels_with_webhook_services(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        ChannelWebhookServices::new(plugin_webhooks),
+        sop_driver_sink,
+    )
+    .await
+}
+
+/// Webhook handles belonging to a single daemon generation.
+#[derive(Clone, Default)]
+pub struct ChannelWebhookServices {
+    plugins: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    #[cfg(feature = "channel-email")]
+    gmail: Option<crate::gmail_push::GmailPushDirectory>,
+}
+
+impl ChannelWebhookServices {
+    #[must_use]
+    pub fn new(plugins: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>) -> Self {
+        Self {
+            plugins,
+            #[cfg(feature = "channel-email")]
+            gmail: None,
+        }
+    }
+    #[cfg(feature = "channel-email")]
+    #[must_use]
+    pub fn with_gmail(mut self, gmail: crate::gmail_push::GmailPushDirectory) -> Self {
+        self.gmail = Some(gmail);
+        self
+    }
+}
+
+pub async fn start_channels_with_webhook_services(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    services: ChannelWebhookServices,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
+    #[cfg(feature = "channel-email")]
+    let gmail = services
+        .gmail
+        .as_ref()
+        .map(crate::gmail_push::GmailPushDirectory::generation);
+    let plugin_webhooks = services.plugins;
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -20490,6 +20549,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     sop_engine.clone(),
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
+                    #[cfg(feature = "channel-email")]
+                    gmail.as_deref(),
                 );
 
             #[cfg(feature = "channel-nostr")]
@@ -20918,6 +20979,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     };
     if cancel.is_cancelled() {
         return Ok(());
+    }
+    #[cfg(feature = "channel-email")]
+    if let (Some(directory), Some(generation)) = (&services.gmail, &gmail) {
+        directory.publish(generation);
     }
     let (_, cron_channel_registry_lease) = publish_cron_channel_registry(&prepared_channels);
     // Published only now that this instance is committed: an instance that

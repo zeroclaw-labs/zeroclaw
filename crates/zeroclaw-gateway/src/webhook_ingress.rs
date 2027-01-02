@@ -1513,6 +1513,14 @@ mod tests {
              never dispatchable content; mail is fetched with operator \
              credentials and sender-allowlisted",
         ),
+        #[cfg(feature = "channel-email")]
+        (
+            "/webhook/gmail/{alias}",
+            "post",
+            "poll trigger: the envelope carries a numeric history cursor, \
+             never dispatchable content; mail is fetched with operator \
+             credentials and sender-allowlisted",
+        ),
     ];
 
     /// Extract `(path, method)` pairs from every `.route("...", method(...))`

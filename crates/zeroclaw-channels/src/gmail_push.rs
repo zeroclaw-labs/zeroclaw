@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc};
@@ -38,6 +38,29 @@ pub struct PubSubMessage {
     pub publish_time: String,
 }
 
+// Gmail sends decimal strings. Keep accepting integer IDs from existing senders.
+fn deserialize_history_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HistoryId {
+        Number(u64),
+        Decimal(String),
+    }
+
+    match HistoryId::deserialize(deserializer)? {
+        HistoryId::Number(id) => Ok(id),
+        HistoryId::Decimal(text) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse().map_err(serde::de::Error::custom)
+        }
+        HistoryId::Decimal(_) => Err(serde::de::Error::custom(
+            "expected a decimal Gmail history ID",
+        )),
+    }
+}
+
 /// The decoded payload inside `PubSubMessage.data`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct GmailNotification {
@@ -45,17 +68,24 @@ pub struct GmailNotification {
     #[serde(rename = "emailAddress")]
     pub email_address: String,
     /// History ID to use as `startHistoryId` for incremental sync.
-    #[serde(rename = "historyId")]
+    #[serde(rename = "historyId", deserialize_with = "deserialize_history_id")]
     pub history_id: u64,
 }
 
 // ── Gmail API response types ─────────────────────────────────────
 
 /// Response from `GET /gmail/v1/users/me/history`.
+pub type HistoryResponse = HistoryPage<HistoryRecord>;
+
+/// A page of Gmail history with a typed change record.
 #[derive(Debug, Deserialize)]
-pub struct HistoryResponse {
-    pub history: Option<Vec<HistoryRecord>>,
-    #[serde(default, rename = "historyId")]
+pub struct HistoryPage<Record> {
+    pub history: Option<Vec<Record>>,
+    #[serde(
+        default,
+        rename = "historyId",
+        deserialize_with = "deserialize_history_id"
+    )]
     pub history_id: u64,
     #[serde(default, rename = "nextPageToken")]
     pub next_page_token: Option<String>,
@@ -66,6 +96,26 @@ pub struct HistoryResponse {
 pub struct HistoryRecord {
     #[serde(default, rename = "messagesAdded")]
     pub messages_added: Vec<MessageAdded>,
+}
+
+#[derive(Deserialize)]
+struct DeliveryRecord {
+    #[serde(flatten)]
+    additions: HistoryRecord,
+    #[serde(default, rename = "messagesDeleted")]
+    deletions: Vec<DeletedMessage>,
+}
+
+#[derive(Deserialize)]
+struct DeletedMessage {
+    message: MessageRef,
+}
+
+#[derive(Default)]
+struct MailboxChanges {
+    added: Vec<String>,
+    deleted: HashSet<String>,
+    terminal: u64,
 }
 
 /// Wrapper for a newly added message reference.
@@ -93,6 +143,14 @@ pub struct GmailMessage {
     pub payload: Option<MessagePayload>,
     #[serde(default, rename = "internalDate")]
     pub internal_date: String,
+}
+
+#[derive(Deserialize)]
+struct DeliveryMessage {
+    #[serde(default, rename = "labelIds")]
+    label_ids: Vec<String>,
+    #[serde(flatten)]
+    message: GmailMessage,
 }
 
 /// Message payload with headers and parts.
@@ -138,13 +196,148 @@ pub struct MessagePart {
 /// Response from `POST /gmail/v1/users/me/watch`.
 #[derive(Debug, Deserialize)]
 pub struct WatchResponse {
-    #[serde(default, rename = "historyId")]
+    #[serde(
+        default,
+        rename = "historyId",
+        deserialize_with = "deserialize_history_id"
+    )]
     pub history_id: u64,
     #[serde(default)]
     pub expiration: String,
 }
 
 // ── Channel implementation ───────────────────────────────────────
+
+/// The daemon's view of the current Gmail listeners. Dropping a retired
+/// supervisor does not clear a successor that has already published.
+#[derive(Clone, Default)]
+pub struct GmailPushDirectory {
+    checkpoints: Arc<Checkpoints>,
+    current: Arc<std::sync::Mutex<std::sync::Weak<GmailPushGeneration>>>,
+}
+
+#[derive(Default)]
+pub struct GmailPushGeneration {
+    checkpoints: Arc<Checkpoints>,
+    channels:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<GmailPushChannel>>>,
+}
+
+/// Mailbox identity excludes the delivery credential. Rotating that credential
+/// changes who may notify the listener, but leaves Gmail's history intact.
+#[derive(Eq, Hash, PartialEq)]
+struct MailboxKey {
+    alias: String,
+    owner: String,
+    topic: String,
+    labels: Vec<String>,
+    token_digest: [u8; 32],
+}
+
+impl MailboxKey {
+    fn new(alias: &str, owner: &str, config: &GmailPushConfig) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            alias: alias.to_owned(),
+            owner: owner.to_owned(),
+            topic: config.topic.clone(),
+            labels: config.label_filter.clone(),
+            token_digest: Sha256::digest(config.oauth_token.as_bytes()).into(),
+        }
+    }
+}
+
+type Checkpoints = std::collections::HashMap<MailboxKey, Arc<Mutex<DeliveryHistory>>>;
+
+impl GmailPushDirectory {
+    /// Keep a checkpoint only for a continuously enabled, identically bound
+    /// mailbox. Each daemon iteration starts with a fresh routing directory.
+    #[must_use]
+    pub fn for_reload(&self, config: &zeroclaw_config::schema::Config) -> Self {
+        let mut checkpoints = Checkpoints::new();
+        for (alias, mailbox) in &config.channels.gmail_push {
+            if !mailbox.enabled || mailbox.oauth_token.is_empty() {
+                continue;
+            }
+            if let Some(owner) = config.agent_for_channel(&format!("gmail_push.{alias}")) {
+                let key = MailboxKey::new(alias, owner, mailbox);
+                let history = self.checkpoints.get(&key).cloned().unwrap_or_default();
+                checkpoints.insert(key, history);
+            }
+        }
+        Self {
+            current: Arc::default(),
+            checkpoints: Arc::new(checkpoints),
+        }
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> Arc<GmailPushGeneration> {
+        Arc::new(GmailPushGeneration {
+            channels: std::sync::Mutex::default(),
+            checkpoints: Arc::clone(&self.checkpoints),
+        })
+    }
+
+    /// Switch routes only once this supervisor has committed its prepared channels.
+    pub fn publish(&self, next: &Arc<GmailPushGeneration>) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(next);
+    }
+
+    #[must_use]
+    pub fn get(&self, alias: &str) -> Option<Arc<GmailPushChannel>> {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = current.upgrade()?;
+        generation
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(alias)
+            .and_then(std::sync::Weak::upgrade)
+    }
+}
+
+impl GmailPushGeneration {
+    /// Publish the same object that the channel supervisor will start.
+    pub fn register(
+        &self,
+        mut channel: GmailPushChannel,
+        owner: Option<&str>,
+    ) -> Arc<GmailPushChannel> {
+        if let Some(owner) = owner
+            && let Some(history) =
+                self.checkpoints
+                    .get(&MailboxKey::new(&channel.alias, owner, &channel.config))
+        {
+            channel.history = Arc::clone(history);
+        }
+        channel.registered_owner = owner.map(str::to_owned);
+        let channel = Arc::new(channel);
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel.alias.clone(), Arc::downgrade(&channel));
+        channel
+    }
+}
+
+#[derive(Default)]
+struct DeliveryHistory {
+    committed: u64,
+    // Keep accepted IDs across a failed or cancelled batch until its cursor commits.
+    accepted: Option<HashSet<String>>,
+}
+
+struct GmailDeliveryRequest {
+    notification: GmailNotification,
+    done: tokio::sync::oneshot::Sender<Result<()>>,
+}
 
 pub struct GmailPushChannel {
     pub config: GmailPushConfig,
@@ -155,12 +348,21 @@ pub struct GmailPushChannel {
     /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     http: Client,
-    last_history_id: Arc<Mutex<u64>>,
+    registered_owner: Option<String>,
+    history: Arc<Mutex<DeliveryHistory>>,
+    active_listener: Mutex<Option<mpsc::Sender<GmailDeliveryRequest>>>,
+    api_root: String,
     /// Sender half injected by the gateway to forward webhook-received messages.
     pub tx: Arc<Mutex<Option<mpsc::Sender<ChannelMessage>>>>,
 }
 
 impl GmailPushChannel {
+    /// The supervisor binding for this listener stays fixed until replacement.
+    #[must_use]
+    pub fn registered_owner(&self) -> Option<&str> {
+        self.registered_owner.as_deref()
+    }
+
     pub fn new(
         config: GmailPushConfig,
         alias: impl Into<String>,
@@ -177,9 +379,21 @@ impl GmailPushChannel {
             alias: alias.into(),
             peer_resolver,
             http,
-            last_history_id: Arc::new(Mutex::new(0)),
+            registered_owner: None,
+            history: Arc::default(),
+            active_listener: Mutex::new(None),
+            api_root: "https://gmail.googleapis.com/gmail/v1/users/me".into(),
             tx: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Point a synthetic test mailbox at a loopback fixture.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn with_test_mailbox(mut self, address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        self.api_root = format!("http://{address}");
+        self
     }
 
     /// Register a Gmail watch subscription via `POST /gmail/v1/users/me/watch`.
@@ -202,7 +416,7 @@ impl GmailPushChannel {
 
         let resp = self
             .http
-            .post("https://gmail.googleapis.com/gmail/v1/users/me/watch")
+            .post(format!("{}/watch", self.api_root))
             .bearer_auth(&token)
             .json(&body)
             .send()
@@ -229,9 +443,9 @@ impl GmailPushChannel {
         }
 
         let watch: WatchResponse = resp.json().await?;
-        let mut last_id = self.last_history_id.lock().await;
-        if *last_id == 0 {
-            *last_id = watch.history_id;
+        let mut history = self.history.lock().await;
+        if history.committed == 0 {
+            history.committed = watch.history_id;
         }
         ::zeroclaw_log::record!(
             INFO,
@@ -246,18 +460,16 @@ impl GmailPushChannel {
 
     /// Fetch new messages since the given `start_history_id` using the History API.
     pub async fn fetch_history(&self, start_history_id: u64) -> Result<Vec<String>> {
-        let mut last_id = self.last_history_id.lock().await;
-        self.fetch_history_inner(start_history_id, &mut last_id)
-            .await
+        let mut history = self.history.lock().await;
+        let changes = self.read_history_pages(start_history_id).await?;
+        // A separate history query must not consume a batch the listener still owes.
+        if history.accepted.is_none() {
+            history.committed = history.committed.max(changes.terminal);
+        }
+        Ok(changes.added)
     }
 
-    /// Inner history fetch that takes an already-locked history ID reference.
-    /// This allows callers that already hold the lock to avoid deadlock.
-    async fn fetch_history_inner(
-        &self,
-        start_history_id: u64,
-        last_id: &mut u64,
-    ) -> Result<Vec<String>> {
+    async fn read_history_pages(&self, start_history_id: u64) -> Result<MailboxChanges> {
         let token = self.config.oauth_token.clone();
         if token.is_empty() {
             ::zeroclaw_log::record!(
@@ -269,19 +481,23 @@ impl GmailPushChannel {
             anyhow::bail!("Gmail OAuth token is not configured");
         }
 
-        let mut message_ids = Vec::new();
+        let mut changes = MailboxChanges::default();
         let mut page_token: Option<String> = None;
 
         loop {
-            let mut url = format!(
-                "https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId={}&historyTypes=messageAdded",
-                start_history_id
-            );
-            if let Some(ref pt) = page_token {
-                let _ = write!(url, "&pageToken={pt}");
+            let mut query = self
+                .http
+                .get(format!("{}/history", self.api_root))
+                .bearer_auth(&token)
+                .query(&[("startHistoryId", start_history_id)])
+                .query(&[
+                    ("historyTypes", "messageAdded"),
+                    ("historyTypes", "messageDeleted"),
+                ]);
+            if let Some(token) = &page_token {
+                query = query.query(&[("pageToken", token)]);
             }
-
-            let resp = self.http.get(&url).bearer_auth(&token).send().await?;
+            let resp = query.send().await?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -303,37 +519,44 @@ impl GmailPushChannel {
                 )));
             }
 
-            let history_resp: HistoryResponse = resp.json().await?;
+            let history_resp: HistoryPage<DeliveryRecord> = resp.json().await?;
 
             if let Some(records) = history_resp.history {
                 for record in records {
-                    for added in record.messages_added {
-                        message_ids.push(added.message.id);
-                    }
+                    changes.added.extend(
+                        record
+                            .additions
+                            .messages_added
+                            .into_iter()
+                            .map(|added| added.message.id),
+                    );
+                    changes.deleted.extend(
+                        record
+                            .deletions
+                            .into_iter()
+                            .map(|deleted| deleted.message.id),
+                    );
                 }
-            }
-
-            // Update tracked history ID
-            if history_resp.history_id > 0 && history_resp.history_id > *last_id {
-                *last_id = history_resp.history_id;
             }
 
             match history_resp.next_page_token {
                 Some(token) => page_token = Some(token),
-                None => break,
+                None => {
+                    changes.terminal = history_resp.history_id;
+                    return Ok(changes);
+                }
             }
         }
-
-        Ok(message_ids)
     }
 
     /// Fetch a full message by ID from the Gmail API.
     pub async fn fetch_message(&self, message_id: &str) -> Result<GmailMessage> {
+        Ok(self.fetch_delivery_message(message_id).await?.message)
+    }
+
+    async fn fetch_delivery_message(&self, message_id: &str) -> Result<DeliveryMessage> {
         let token = self.config.oauth_token.clone();
-        let url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=full",
-            message_id
-        );
+        let url = format!("{}/messages/{}?format=full", self.api_root, message_id);
 
         let resp = self.http.get(&url).bearer_auth(&token).send().await?;
 
@@ -384,7 +607,23 @@ impl GmailPushChannel {
 
     /// Process a Pub/Sub push notification and dispatch new messages to the agent.
     pub async fn handle_notification(&self, envelope: &PubSubEnvelope) -> Result<()> {
-        let notification = parse_notification(&envelope.message)?;
+        self.deliver_notification(parse_notification(&envelope.message)?)
+            .await
+    }
+
+    fn listener_error(reason: &'static str) -> anyhow::Error {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": reason})),
+            "Gmail push listener could not deliver a notification"
+        );
+        anyhow::Error::msg(reason)
+    }
+
+    /// Attempt delivery using the currently running listener for this channel.
+    pub async fn deliver_notification(&self, notification: GmailNotification) -> Result<()> {
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -394,139 +633,120 @@ impl GmailPushChannel {
             )
         );
 
-        // Hold the lock across read-fetch-update to prevent duplicate
-        // processing when concurrent webhook notifications arrive.
-        let mut last_id = self.last_history_id.lock().await;
+        let (done, completion) = tokio::sync::oneshot::channel();
+        {
+            let listener = self.active_listener.lock().await;
+            let inbox = listener
+                .as_ref()
+                .ok_or_else(|| Self::listener_error("Gmail push listener is unavailable"))?;
+            inbox
+                .try_send(GmailDeliveryRequest { notification, done })
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => {
+                        Self::listener_error("Gmail push listener is busy")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        Self::listener_error("Gmail push listener stopped")
+                    }
+                })?;
+        }
+        completion
+            .await
+            .map_err(|_| Self::listener_error("Gmail push listener stopped before delivery"))?
+    }
 
-        if *last_id == 0 {
-            // First notification — just record the history ID.
-            *last_id = notification.history_id;
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                &format!(
-                    "Gmail push: first notification, seeding historyId={}",
-                    notification.history_id
-                )
-            );
+    async fn deliver_history(
+        &self,
+        notification: GmailNotification,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> Result<()> {
+        let mut history = self.history.lock().await;
+        if history.committed == 0 {
+            history.committed = notification.history_id;
+            return Ok(());
+        }
+        if notification.history_id <= history.committed && history.accepted.is_none() {
             return Ok(());
         }
 
-        let start_id = *last_id;
-        let message_ids = self.fetch_history_inner(start_id, &mut last_id).await?;
-        // Explicitly drop the lock before doing network-heavy message fetching.
-        drop(last_id);
-
-        if message_ids.is_empty() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                "Gmail push: no new messages in history"
-            );
-            return Ok(());
+        let start = history.committed;
+        let accepted = history.accepted.get_or_insert_with(HashSet::new);
+        let changes = self.read_history_pages(start).await?;
+        let terminal = changes.terminal;
+        // Gmail can answer before the notification's history is visible. Retain the
+        // checkpoint and accepted IDs so Pub/Sub can retry without replaying messages.
+        if terminal < notification.history_id || terminal < start {
+            anyhow::bail!("Gmail history has not reached the notified cursor");
         }
-
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!(
-                "Gmail push: {} new message(s) to process",
-                message_ids.len()
-            )
-        );
-
-        // Clone the sender and drop the mutex immediately to avoid holding it
-        // across network calls.
-        let tx = {
-            let tx_guard = self.tx.lock().await;
-            match tx_guard.clone() {
-                Some(tx) => tx,
-                None => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                        "Gmail push: no listener registered, dropping messages"
-                    );
-                    return Ok(());
-                }
-            }
-        };
-
-        for msg_id in message_ids {
-            match self.fetch_message(&msg_id).await {
-                Ok(gmail_msg) => {
-                    let sender = extract_header(&gmail_msg, "From").unwrap_or_default();
-                    let sender_email = extract_email_from_header(&sender);
-
-                    if !self.is_sender_allowed(&sender_email) {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                            &format!("Gmail push: blocked message from {}", sender_email)
-                        );
-                        continue;
-                    }
-
-                    let subject = extract_header(&gmail_msg, "Subject").unwrap_or_default();
-                    let body_text = extract_body_text(&gmail_msg);
-
-                    let content = format!("Subject: {subject}\n\n{body_text}");
-                    let timestamp = gmail_msg
-                        .internal_date
-                        .parse::<u64>()
-                        .map(|ms| ms / 1000)
-                        .unwrap_or_else(|_| {
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0)
-                        });
-
-                    let channel_msg = ChannelMessage {
-                        id: format!("gmail_{}", gmail_msg.id),
-                        reply_target: sender_email.clone(),
-                        sender: sender_email,
-                        content,
-                        channel: "gmail_push".to_string(),
-                        channel_alias: Some(self.alias.clone()),
-                        timestamp,
-                        thread_ts: Some(gmail_msg.thread_id),
-                        interruption_scope_id: None,
-                        attachments: Vec::new(),
-                        subject: None,
-
-                        ..Default::default()
-                    };
-
-                    if tx.send(channel_msg).await.is_err() {
-                        ::zeroclaw_log::record!(
-                            DEBUG,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            ),
-                            "Gmail push: listener channel closed"
-                        );
-                        return Ok(());
-                    }
-                }
-                Err(e) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                        &format!("Gmail push: failed to fetch message {}: {}", msg_id, e)
-                    );
-                }
+        for id in changes.added {
+            if !changes.deleted.contains(&id) && !accepted.contains(&id) {
+                self.deliver_message(&id, tx).await?;
+                accepted.insert(id);
             }
         }
-
+        history.committed = terminal;
+        history.accepted = None;
         Ok(())
+    }
+
+    async fn deliver_message(&self, id: &str, tx: &mpsc::Sender<ChannelMessage>) -> Result<()> {
+        // A watch limits notifications, but history can include unrelated additions.
+        // Check the labels on the same message snapshot as the body we would send.
+        let DeliveryMessage {
+            label_ids,
+            message: gmail_msg,
+        } = self.fetch_delivery_message(id).await?;
+        let filter = &self.config.label_filter;
+        if !filter.is_empty() && !label_ids.iter().any(|label| filter.contains(label)) {
+            return Ok(());
+        }
+
+        let sender = extract_header(&gmail_msg, "From").unwrap_or_default();
+        let sender_email = extract_email_from_header(&sender);
+
+        if !self.is_sender_allowed(&sender_email) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                &format!("Gmail push: blocked message from {}", sender_email)
+            );
+            return Ok(());
+        }
+
+        let subject = extract_header(&gmail_msg, "Subject").unwrap_or_default();
+        let body_text = extract_body_text(&gmail_msg);
+
+        let content = format!("Subject: {subject}\n\n{body_text}");
+        let timestamp = gmail_msg
+            .internal_date
+            .parse::<u64>()
+            .map(|ms| ms / 1000)
+            .unwrap_or_else(|_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+
+        let channel_msg = ChannelMessage {
+            id: format!("gmail_{}", gmail_msg.id),
+            reply_target: sender_email.clone(),
+            sender: sender_email,
+            content,
+            channel: "gmail_push".to_string(),
+            channel_alias: Some(self.alias.clone()),
+            timestamp,
+            thread_ts: Some(gmail_msg.thread_id),
+            interruption_scope_id: None,
+            attachments: Vec::new(),
+            subject: None,
+
+            ..Default::default()
+        };
+        tx.send(channel_msg)
+            .await
+            .map_err(|_| Self::listener_error("Gmail push listener closed"))
     }
 }
 
@@ -623,10 +843,20 @@ impl Channel for GmailPushChannel {
     }
 
     async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
-        // Store the sender for webhook-driven message dispatch
+        // One active delivery and at most one waiting notification per mailbox.
+        // The listener owns accepted work even if its HTTP caller times out.
+        let (send, mut inbox) = mpsc::channel::<GmailDeliveryRequest>(1);
+        {
+            let mut active = self.active_listener.lock().await;
+            if active.as_ref().is_some_and(|sender| !sender.is_closed()) {
+                anyhow::bail!("Gmail push listener already active");
+            }
+            *active = Some(send);
+        }
+        // Preserve the published channel sender for existing readers.
         {
             let mut tx_guard = self.tx.lock().await;
-            *tx_guard = Some(tx);
+            *tx_guard = Some(tx.clone());
         }
 
         ::zeroclaw_log::record!(
@@ -652,8 +882,26 @@ impl Channel for GmailPushChannel {
         // Renewal loop: Gmail watch subscriptions expire after 7 days.
         // Re-register every 6 days to maintain continuous coverage.
         let renewal_interval = Duration::from_secs(6 * 24 * 60 * 60); // 6 days
+        let mut renewals = tokio::time::interval_at(
+            tokio::time::Instant::now() + renewal_interval,
+            renewal_interval,
+        );
+        renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::time::sleep(renewal_interval).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                request = inbox.recv() => {
+                    let Some(request) = request else { return Ok(()) };
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = tx.closed() => Err(Self::listener_error("Gmail push receiver closed")),
+                        result = self.deliver_history(request.notification, &tx) => result,
+                    };
+                    let _ = request.done.send(outcome);
+                    continue;
+                }
+                _ = renewals.tick() => {}
+            }
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -679,7 +927,7 @@ impl Channel for GmailPushChannel {
 
         match self
             .http
-            .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+            .get(format!("{}/profile", self.api_root))
             .bearer_auth(&token)
             .timeout(Duration::from_secs(10))
             .send()
@@ -836,6 +1084,302 @@ fn strip_html(html: &str) -> String {
 mod tests {
     use super::*;
 
+    fn notification(id: u64) -> PubSubEnvelope {
+        let payload = serde_json::json!({"emailAddress": "mail@example.invalid", "historyId": id.to_string()});
+        PubSubEnvelope {
+            message: PubSubMessage {
+                data: BASE64.encode(payload.to_string()),
+                message_id: format!("event-{id}"),
+                publish_time: String::new(),
+            },
+            subscription: "local".to_owned(),
+        }
+    }
+
+    fn mock_channel(root: String) -> Arc<GmailPushChannel> {
+        let mut channel = GmailPushChannel::new(
+            GmailPushConfig {
+                enabled: true,
+                oauth_token: "unit-test".into(),
+                ..Default::default()
+            },
+            "work",
+            Arc::new(|| vec!["alice@example.invalid".into()]),
+        );
+        channel.api_root = root;
+        channel.http = Client::builder().no_proxy().build().unwrap();
+        Arc::new(channel)
+    }
+
+    async fn start_mock_listener(
+        channel: &Arc<GmailPushChannel>,
+    ) -> (
+        mpsc::Receiver<ChannelMessage>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (tx, rx) = mpsc::channel(8);
+        let owner = Arc::clone(channel);
+        let handle = zeroclaw_spawn::spawn!(async move { owner.listen(tx).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while channel.tx.lock().await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener installs sender");
+        (rx, handle)
+    }
+
+    fn history_page(ids: &[&str], terminal: u64) -> serde_json::Value {
+        serde_json::json!({
+            "historyId":terminal.to_string(), "history":[{"messagesAdded":ids.iter().map(|id| serde_json::json!({"message":{"id":id}})).collect::<Vec<_>>()}]
+        })
+    }
+
+    fn message(id: &str, from: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "threadId": "thread-1", "labelIds": ["INBOX"],
+            "payload": {"headers": [{"name": "From", "value": from}]}
+        })
+    }
+
+    #[tokio::test]
+    async fn gmail_delivery_uses_exact_label_ids_and_allows_an_empty_filter() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let mut channel = mock_channel(server.uri());
+        let channel = Arc::get_mut(&mut channel).unwrap();
+        let (tx, mut output) = mpsc::channel(4);
+        let mut unlabeled = message("unlabeled", "alice@example.invalid");
+        unlabeled.as_object_mut().unwrap().remove("labelIds");
+        let mut tagged = message("tagged", "alice@example.invalid");
+        tagged["labelIds"] = serde_json::json!(["UNREAD", "Label_42"]);
+        for (id, body, reads) in [
+            ("unlabeled", unlabeled, 2),
+            ("tagged", tagged, 2),
+            ("blocked", message("blocked", "other@example.invalid"), 1),
+        ] {
+            Mock::given(path(format!("/messages/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(reads)
+                .mount(&server)
+                .await;
+        }
+
+        channel.config.label_filter = vec!["INBOX".into(), "label_42".into()];
+        channel.deliver_message("unlabeled", &tx).await.unwrap();
+        channel.deliver_message("tagged", &tx).await.unwrap();
+        assert!(matches!(
+            output.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        channel.config.label_filter = vec!["INBOX".into(), "Label_42".into()];
+        channel.deliver_message("tagged", &tx).await.unwrap();
+        assert_eq!(output.try_recv().unwrap().id, "gmail_tagged");
+        channel.config.label_filter.clear();
+        channel.deliver_message("unlabeled", &tx).await.unwrap();
+        assert_eq!(output.try_recv().unwrap().id, "gmail_unlabeled");
+        channel.deliver_message("blocked", &tx).await.unwrap();
+        assert!(matches!(
+            output.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn gmail_retry_delivers_remaining_and_new_messages_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        let channel = mock_channel(server.uri());
+        let (mut output, listener) = start_mock_listener(&channel).await;
+        channel
+            .handle_notification(&notification(10))
+            .await
+            .unwrap();
+
+        let rounds = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/history"))
+            .and(query_param("startHistoryId", "10"))
+            .respond_with(move |_: &Request| {
+                let page = if rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                    history_page(&["m1", "m2"], 20)
+                } else {
+                    history_page(&["m1", "m2", "filtered", "m3"], 30)
+                };
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        for (id, from) in [
+            ("m1", "alice@example.invalid"),
+            ("m3", "alice@example.invalid"),
+            ("filtered", "other@example.invalid"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/messages/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(message(id, from)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let attempts = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/messages/m2"))
+            .respond_with(move |_: &Request| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(message("m2", "alice@example.invalid"))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        assert!(
+            channel
+                .handle_notification(&notification(20))
+                .await
+                .is_err()
+        );
+        assert_eq!(output.try_recv().unwrap().id, "gmail_m1");
+        assert!(output.try_recv().is_err());
+        channel
+            .handle_notification(&notification(30))
+            .await
+            .unwrap();
+        for expected in ["gmail_m2", "gmail_m3"] {
+            let delivered = output.try_recv().unwrap();
+            assert_eq!(delivered.id, expected);
+            assert_eq!(delivered.channel_alias.as_deref(), Some("work"));
+        }
+        channel
+            .handle_notification(&notification(30))
+            .await
+            .unwrap();
+        assert!(output.try_recv().is_err());
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn gmail_stopped_listener_cannot_deliver_into_a_still_open_receiver() {
+        let server = wiremock::MockServer::start().await;
+        let channel = mock_channel(server.uri());
+        let (mut output, listener) = start_mock_listener(&channel).await;
+        channel
+            .handle_notification(&notification(10))
+            .await
+            .unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        assert!(
+            channel
+                .handle_notification(&notification(11))
+                .await
+                .is_err()
+        );
+        assert!(output.try_recv().is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmail_inactive_receiver_cannot_consume_the_initial_cursor() {
+        let server = wiremock::MockServer::start().await;
+        let channel = mock_channel(server.uri());
+        assert!(channel.handle_notification(&notification(9)).await.is_err());
+        let (output, listener) = start_mock_listener(&channel).await;
+        drop(output);
+        assert!(
+            channel
+                .handle_notification(&notification(10))
+                .await
+                .is_err()
+        );
+        assert_eq!(channel.history.lock().await.committed, 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        listener.abort();
+        let _ = listener.await;
+    }
+
+    #[tokio::test]
+    async fn gmail_only_confirmed_deletion_releases_a_missing_message_on_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        let channel = mock_channel(server.uri());
+        let (mut output, listener) = start_mock_listener(&channel).await;
+        channel
+            .handle_notification(&notification(10))
+            .await
+            .unwrap();
+        let reads = AtomicUsize::new(0);
+        Mock::given(method("GET")).and(path("/history")).and(query_param("startHistoryId", "10"))
+            .respond_with(move |request: &Request| {
+                let count = reads.fetch_add(1,Ordering::SeqCst);
+                if count >= 3 { return ResponseTemplate::new(400); }
+                let retry = count != 0;
+                let mut page = history_page(&["gone","next"],20);
+                let deletions = request.url.query_pairs().any(|(key,value)| key=="historyTypes" && value=="messageDeleted");
+                if retry && deletions {
+                    if request.url.query_pairs().any(|(key,value)| key=="pageToken" && value=="A+B/&") {
+                        page = serde_json::json!({"historyId":"20","history":[{"messagesDeleted":[{"message":{"id":"gone"}}]}]});
+                    } else {
+                        page["nextPageToken"] = "A+B/&".into();
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(page)
+            }).expect(3).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/messages/gone"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/messages/next"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(message("next", "alice@example.invalid")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            channel
+                .handle_notification(&notification(20))
+                .await
+                .is_err(),
+            "an unexplained 404 must permit retry"
+        );
+        assert!(output.try_recv().is_err());
+        channel
+            .handle_notification(&notification(20))
+            .await
+            .expect("confirmed deletion must release the following message");
+        assert_eq!(output.try_recv().unwrap().id, "gmail_next");
+        channel
+            .handle_notification(&notification(20))
+            .await
+            .unwrap();
+        assert!(output.try_recv().is_err());
+        listener.abort();
+        let _ = listener.await;
+        server.verify().await;
+    }
+
     // ── Notification parsing ─────────────────────────────────────
 
     #[test]
@@ -881,10 +1425,65 @@ mod tests {
     // ── Envelope deserialization ─────────────────────────────────
 
     #[test]
+    fn watch_accepts_gmail_string_history_id() {
+        let response: WatchResponse = serde_json::from_str(
+            r#"{"historyId":"9007199254740993","expiration":"1700000000000"}"#,
+        )
+        .unwrap();
+        assert_eq!(response.history_id, 9_007_199_254_740_993);
+    }
+
+    #[test]
+    fn history_page_accepts_gmail_string_history_id() {
+        let page: HistoryResponse =
+            serde_json::from_str(r#"{"historyId":"18446744073709551615","nextPageToken":"next"}"#)
+                .unwrap();
+        assert_eq!(page.history_id, u64::MAX);
+        assert_eq!(page.next_page_token.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn history_ids_preserve_numeric_and_missing_field_behavior() {
+        for (json, expected) in [(r#"{"historyId":42}"#, 42), ("{}", 0)] {
+            assert_eq!(
+                serde_json::from_str::<WatchResponse>(json)
+                    .unwrap()
+                    .history_id,
+                expected
+            );
+            assert_eq!(
+                serde_json::from_str::<HistoryResponse>(json)
+                    .unwrap()
+                    .history_id,
+                expected
+            );
+        }
+        assert!(
+            serde_json::from_str::<GmailNotification>(r#"{"emailAddress":"user@example.com"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_history_ids_do_not_become_cursors() {
+        for id in ["", "+1", "-1", " 1", "1.5", "1e2", "18446744073709551616"] {
+            let value = serde_json::json!({"historyId": id});
+            assert!(serde_json::from_value::<HistoryResponse>(value).is_err());
+        }
+        for json in [
+            r#"{"historyId":null}"#,
+            r#"{"historyId":-1}"#,
+            r#"{"historyId":1.5}"#,
+        ] {
+            assert!(serde_json::from_str::<WatchResponse>(json).is_err());
+        }
+    }
+
+    #[test]
     fn pubsub_envelope_deserialize() {
         let payload = serde_json::json!({
             "emailAddress": "test@gmail.com",
-            "historyId": 999
+            "historyId": "999"
         });
         let encoded = BASE64.encode(serde_json::to_vec(&payload).unwrap());
 
@@ -1258,6 +1857,65 @@ mod tests {
     }
 
     // ── Config defaults ──────────────────────────────────────────
+
+    #[test]
+    fn reload_only_reuses_history_for_the_same_active_mailbox() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let mut config = Config::default();
+        config.agents.clear();
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        agent.channels.push("gmail_push.work".into());
+        config.agents.insert("mail".into(), agent);
+        config.channels.gmail_push.insert(
+            "work".into(),
+            GmailPushConfig {
+                enabled: true,
+                oauth_token: "fixture".into(),
+                topic: "original".into(),
+                ..Default::default()
+            },
+        );
+        let initial = GmailPushDirectory::default().for_reload(&config);
+        let shares_history = |next: &GmailPushDirectory| {
+            let original = initial.checkpoints.values().next().unwrap();
+            next.checkpoints
+                .values()
+                .any(|slot| Arc::ptr_eq(slot, original))
+        };
+        assert!(shares_history(&initial.for_reload(&config)));
+        for field in ["oauth", "topic", "labels", "owner", "alias", "disabled"] {
+            let mut changed = config.clone();
+            let mailbox = changed.channels.gmail_push.get_mut("work").unwrap();
+            match field {
+                "oauth" => mailbox.oauth_token = "different".into(),
+                "topic" => mailbox.topic = "other".into(),
+                "labels" => mailbox.label_filter.push("other".into()),
+                "owner" => {
+                    let agent = changed.agents.remove("mail").unwrap();
+                    changed.agents.insert("other".into(), agent);
+                }
+                "alias" => {
+                    let old = changed.channels.gmail_push.remove("work").unwrap();
+                    changed.channels.gmail_push.insert("other".into(), old);
+                    changed.agents.get_mut("mail").unwrap().channels =
+                        vec!["gmail_push.other".into()];
+                }
+                "disabled" => mailbox.enabled = false,
+                _ => unreachable!(),
+            }
+            let next = initial.for_reload(&changed);
+            assert_eq!(next.checkpoints.len(), usize::from(field != "disabled"));
+            assert!(!shares_history(&next), "{field}");
+            assert!(
+                !shares_history(&next.for_reload(&config)),
+                "{field} restored"
+            );
+        }
+    }
 
     #[test]
     fn config_default_values() {
