@@ -95,14 +95,32 @@ pub fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
     chunks
 }
 
-/// Split text into `(heading, body)` sections.
+/// Split text into `(heading, body)` sections. Lines inside a fenced code
+/// block stay in the body, so a `# comment` in a shell or Python snippet is
+/// not taken for a heading.
 fn split_on_headings(text: &str) -> Vec<(Option<String>, String)> {
     let mut sections = Vec::new();
     let mut current_heading: Option<String> = None;
     let mut current_body = String::new();
+    let mut open_fence: Option<(char, usize)> = None;
 
     for line in text.lines() {
-        if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
+        if let Some((marker, len)) = code_fence(line) {
+            match open_fence {
+                None => open_fence = Some((marker, len)),
+                Some((open, open_len))
+                    if marker == open
+                        && len >= open_len
+                        && line.trim().trim_start_matches(marker).is_empty() =>
+                {
+                    open_fence = None;
+                }
+                Some(_) => {}
+            }
+        }
+        if open_fence.is_none()
+            && (line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### "))
+        {
             if !current_body.trim().is_empty() || current_heading.is_some() {
                 sections.push((current_heading.take(), std::mem::take(&mut current_body)));
             }
@@ -118,6 +136,20 @@ fn split_on_headings(text: &str) -> Vec<(Option<String>, String)> {
     }
 
     sections
+}
+
+/// The fence character and run length when `line` opens or closes a fenced
+/// code block (three or more backticks or tildes, indented at most three
+/// spaces).
+fn code_fence(line: &str) -> Option<(char, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = line.trim_start_matches(' ');
+    let marker = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = rest.chars().take_while(|c| *c == marker).count();
+    (len >= 3).then_some((marker, len))
 }
 
 /// Split text on blank lines (paragraph boundaries)
@@ -400,5 +432,31 @@ mod tests {
                 "Missing word '{word}' in reassembled chunks"
             );
         }
+    }
+
+    #[test]
+    fn comment_lines_inside_a_code_fence_are_not_headings() {
+        let text = "## Flashing\nRun:\n\n```bash\n# erase first\nst-flash erase\n## then write\nst-flash write fw.bin 0x8000000\n```\n\n~~~python\n# blink\nled.on()\n~~~\nDone.\n";
+        let chunks = chunk_markdown(text, 512);
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
+        assert_eq!(chunks[0].heading.as_deref(), Some("## Flashing"));
+        assert!(
+            chunks[0]
+                .content
+                .contains("```bash\n# erase first\nst-flash erase\n## then write\n")
+        );
+        assert!(
+            chunks[0]
+                .content
+                .contains("~~~python\n# blink\nled.on()\n~~~\nDone.")
+        );
+    }
+
+    #[test]
+    fn a_heading_after_a_closed_fence_still_splits() {
+        let text = "## A\n```\n# not a heading\n```\n## B\nbody b\n";
+        let chunks = chunk_markdown(text, 512);
+        let headings: Vec<_> = chunks.iter().map(|c| c.heading.as_deref()).collect();
+        assert_eq!(headings, vec![Some("## A"), Some("## B")]);
     }
 }
