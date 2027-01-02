@@ -32,6 +32,22 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     raw.clamp(0.0, 1.0) as f32
 }
 
+/// Serialize an embedding as a pgvector text literal (`[1,2.5,...]`).
+///
+/// Returns `None` for empty vectors and vectors containing non-finite values
+/// (`NaN`, `±inf`) so callers never send an invalid literal to PostgreSQL.
+pub fn pgvector_literal(embedding: &[f32]) -> Option<String> {
+    if embedding.is_empty() || embedding.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let values = embedding
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("[{values}]"))
+}
+
 /// Serialize f32 vector to bytes (little-endian)
 pub fn vec_to_bytes(v: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(v.len() * 4);
@@ -185,6 +201,22 @@ mod tests {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 3.0];
         assert_eq!(cosine_similarity(&a, &b), 0.0);
+    }
+
+    #[test]
+    fn pgvector_literal_formats_finite_values() {
+        assert_eq!(
+            pgvector_literal(&[1.0, 2.5, -0.5]),
+            Some("[1,2.5,-0.5]".to_string())
+        );
+    }
+
+    #[test]
+    fn pgvector_literal_rejects_empty_and_non_finite_values() {
+        assert_eq!(pgvector_literal(&[]), None);
+        assert_eq!(pgvector_literal(&[1.0, f32::NAN]), None);
+        assert_eq!(pgvector_literal(&[f32::INFINITY, 0.0]), None);
+        assert_eq!(pgvector_literal(&[f32::NEG_INFINITY]), None);
     }
 
     #[test]
