@@ -56,9 +56,16 @@ fn standard_weekday_range_values(start: u8, end: u8) -> Vec<u8> {
         if day == end {
             break;
         }
-        // Step through the 0..=7 numbering used by standard crontab, treating 7
-        // as the Sunday alias so that a `…-7` endpoint terminates the loop.
-        day = if day >= 7 { 0 } else { day + 1 };
+        // Step through the 0..=7 numbering used by standard crontab. 0 and 7
+        // are both Sunday, so a range passes through only one of them: 7 when
+        // it ends there (so a `…-7` endpoint terminates the loop), 0
+        // otherwise. Visiting both would count Sunday twice and shift every
+        // step after it (`5-1/2` would include Monday).
+        day = match day {
+            6 if end == 7 => 7,
+            6 | 7 => 0,
+            _ => day + 1,
+        };
     }
 
     standard_days
@@ -203,6 +210,18 @@ mod tests {
         assert_eq!(normalize_weekday_field("1-5/2").unwrap(), "2-6/2");
         assert_eq!(normalize_weekday_field("0-6/2").unwrap(), "1-7/2");
         assert!(normalize_weekday_field("6-7/0").is_err());
+    }
+
+    #[test]
+    fn normalize_weekday_field_steps_wrapping_ranges_through_sunday_once() {
+        // Fri, Sat, Sun, Mon: every second day is Fri and Sun.
+        assert_eq!(normalize_weekday_field("5-1/2").unwrap(), "1,6");
+        // Sat, Sun, Mon: every second day is Sat and Mon.
+        assert_eq!(normalize_weekday_field("6-1/2").unwrap(), "2,7");
+        // Sat through Wed: Sat, Mon, Wed.
+        assert_eq!(normalize_weekday_field("6-3/2").unwrap(), "2,4,7");
+        // Without a step the days are the same as before.
+        assert_eq!(normalize_weekday_field("5-1").unwrap(), "1,2,6,7");
     }
 
     #[test]
