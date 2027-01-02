@@ -40,8 +40,8 @@ fn macos_desktop_sidecar_embeds_the_web_artifact() {
         .expect("macOS desktop release job should exist");
 
     assert!(
-        macos_job.contains("needs: [validate, web]"),
-        "macOS desktop release must wait for the canonical web-dist artifact"
+        macos_job.contains("needs: [validate, web, macos-cli-preflight]"),
+        "macOS desktop release must wait for web-dist and the CLI signing preflight"
     );
     assert!(
         macos_job.contains("uses: actions/download-artifact@")
@@ -192,8 +192,8 @@ fn linux_and_windows_desktop_sidecars_embed_the_web_artifact() {
         ),
     ] {
         assert!(
-            job.contains("needs: [validate, web]"),
-            "{platform} desktop release must wait for the canonical web-dist artifact"
+            job.contains("needs: [validate, web, macos-cli-preflight]"),
+            "{platform} desktop release must wait for web-dist and the CLI signing preflight"
         );
         let restore = job
             .find("uses: actions/download-artifact@")
