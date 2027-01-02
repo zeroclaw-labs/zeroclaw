@@ -1137,18 +1137,23 @@ const CODEX_USAGE_REFRESH: Duration = Duration::from_secs(2);
 
 /// What an operator's usage popover is told about a chat route: whether Codex
 /// usage checks apply, and which primary route turns start on.
-type OperatorRoute = (bool, crate::codex_usage_route::ActiveRouteSummary);
+#[derive(PartialEq, Eq)]
+struct OperatorRoute {
+    codex_usage_available: bool,
+    active_route: crate::codex_usage_route::ActiveRouteSummary,
+    agent_default_provider: Option<String>,
+}
 
-/// Add the operator route fields to a chat frame. `None` adds nothing.
 fn attach_operator_route(frame: &mut serde_json::Value, route: Option<&OperatorRoute>) {
-    if let Some((codex_usage_available, active_route)) = route {
-        frame["codex_usage_available"] = serde_json::Value::Bool(*codex_usage_available);
-        frame["active_route"] = serde_json::json!(active_route);
+    if let Some(route) = route {
+        frame["codex_usage_available"] = route.codex_usage_available.into();
+        frame["active_route"] = serde_json::json!(route.active_route);
+        if let Some(provider) = &route.agent_default_provider {
+            frame["agent_default_provider"] = serde_json::json!(provider);
+        }
     }
 }
 
-/// The installed route's operator fields. `None` for anyone else, so the
-/// fields stay off their frames.
 fn installed_route_for_operator(
     state: &AppState,
     auth_subject: Option<&str>,
@@ -1156,20 +1161,31 @@ fn installed_route_for_operator(
     agent: &zeroclaw_runtime::agent::Agent,
 ) -> Option<OperatorRoute> {
     let admin = session.is_some_and(crate::dashboard_session::SessionWatch::is_operator);
-    usage::operator(&state.pairing, auth_subject, admin).then(|| {
-        (
-            crate::codex_usage_route::supports_installed(agent),
-            crate::codex_usage_route::active_route_installed(agent),
-        )
+    usage::operator(&state.pairing, auth_subject, admin).then(|| OperatorRoute {
+        codex_usage_available: crate::codex_usage_route::supports_installed(agent),
+        active_route: crate::codex_usage_route::active_route_installed(agent),
+        agent_default_provider: state
+            .config
+            .read()
+            .agent(agent.installed_model_route().agent_alias)
+            .filter(|_| crate::chat_model::allowed(&state.pairing, auth_subject, admin))
+            .map(|cfg| cfg.model_provider.as_str().to_owned()),
     })
 }
 
-/// The configured route's operator fields, for a socket without an Agent.
-fn configured_route(config: &zeroclaw_config::schema::Config, agent_alias: &str) -> OperatorRoute {
-    (
-        crate::codex_usage_route::supports_configured(config, agent_alias),
-        crate::codex_usage_route::active_route_configured(config, agent_alias),
-    )
+fn configured_route(
+    config: &zeroclaw_config::schema::Config,
+    agent_alias: &str,
+    selectable: bool,
+) -> OperatorRoute {
+    OperatorRoute {
+        codex_usage_available: crate::codex_usage_route::supports_configured(config, agent_alias),
+        active_route: crate::codex_usage_route::active_route_configured(config, agent_alias),
+        agent_default_provider: config
+            .agent(agent_alias)
+            .filter(|_| selectable)
+            .map(|cfg| cfg.model_provider.as_str().to_owned()),
+    }
 }
 
 async fn handle_socket(
@@ -1319,7 +1335,11 @@ async fn handle_socket(
         usage::operator(&state.pairing, auth_subject.as_deref(), admin).then(|| {
             let live_config = state.config.read();
             (
-                configured_route(&live_config, &agent_alias),
+                configured_route(
+                    &live_config,
+                    &agent_alias,
+                    crate::chat_model::allowed(&state.pairing, auth_subject.as_deref(), admin),
+                ),
                 live_config.revision(),
             )
         });
@@ -1386,7 +1406,7 @@ async fn handle_socket(
                         continue;
                     }
                     *seen = live_config.revision();
-                    configured_route(&live_config, &agent_alias)
+                    configured_route(&live_config, &agent_alias, crate::chat_model::allowed(&state.pairing, auth_subject.as_deref(), admin))
                 };
                 let admin = session_watch
                     .as_ref()
@@ -1611,7 +1631,7 @@ async fn handle_socket(
     // have moved the agent's workspace, and the cwd resolved below is installed
     // as `policy.workspace_dir` on the agent built from current config. Resolve
     // it from the same generation of config the agent is about to read.
-    let (config, route_revision) = state.config.snapshot_with_revision();
+    let (config, mut route_revision) = state.config.snapshot_with_revision();
 
     let session_cwd = match resolve_ws_session_cwd(requested_cwd.as_deref(), &config, &agent_alias)
     {
@@ -1866,6 +1886,8 @@ async fn handle_socket(
                                 &ws_memory,
                                 &mut persisted_watermark,
                                 &mut title_settled,
+                                parsed.get("model_selection"),
+                                &mut route_revision,
                                 &content,
                                 trim_context.ok().flatten(),
                                 &session_key,
@@ -2168,6 +2190,8 @@ async fn handle_socket(
                     &ws_memory,
                     &mut persisted_watermark,
                     &mut title_settled,
+                    parsed.get("model_selection"),
+                    &mut route_revision,
                     &content,
                     trim_context,
                     &session_key,
@@ -2992,6 +3016,8 @@ async fn process_chat_message(
     // Set once this connection has asked for the session's generated title,
     // or found it named or titled already, so each socket asks at most once.
     title_settled: &mut bool,
+    selection: Option<&serde_json::Value>,
+    route_revision: &mut zeroclaw_config::live::ConfigRevision,
     content: &str,
     // Kept in the trim breadcrumb if this turn trims history.
     trim_context: Option<Arc<str>>,
@@ -3087,13 +3113,52 @@ async fn process_chat_message(
     // this turn are deliberately picked up only by the next turn.
     agent.set_session_prompt_attachments(attachments);
 
+    // Only a new, admitted prompt may change the route. Steering and approval
+    // replies stay with the running turn, including during a config write.
+    let prepared = if selection.is_some() || !agent.installed_model_route().automatic_model_routing
+    {
+        if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+            close_with(sender, receiver, code, "dashboard session ended").await;
+            return true;
+        }
+        let admin = session
+            .as_ref()
+            .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+        let allowed = crate::chat_model::allowed(&state.pairing, auth_subject, admin);
+        // Once a pin disables automatic routing, a late, unmarked steering
+        // frame must not become a new prompt on the last explicit profile.
+        let result = selection
+            .ok_or("Choose a chat model or restore the agent default")
+            .and_then(|choice| {
+                crate::chat_model::prepare(
+                    agent,
+                    &state.config,
+                    Some(*route_revision),
+                    choice,
+                    allowed,
+                )
+            });
+        match result {
+            Ok(update) => Some(update),
+            Err(message) => {
+                let frame = serde_json::json!({"type": "error", "code": "MODEL_SELECTION_REJECTED", "message": message});
+                return sender
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err();
+            }
+        }
+    } else {
+        None
+    };
+
     // Derive the best-effort admission snapshot before this function marks a
     // turn running. Its caller already published the cancellation handle after
     // queue admission; a construction error still leaves no started turn.
     let session_prompt_tools_allowed = session_prompts_enabled && state.session_backend.is_some();
     let session_prompt_budget =
         match websocket_session_prompt_budget(session_prompt_tools_allowed, || {
-            agent.session_prompt_budget()
+            agent.session_prompt_budget_with_provider(prepared.as_ref().map(|(update, _)| update))
         }) {
             Ok(budget) => budget,
             Err(error) => {
@@ -3101,6 +3166,29 @@ async fn process_chat_message(
                 return false;
             }
         };
+
+    if let Some((update, revision)) = prepared {
+        update.install(agent);
+        *route_revision = revision;
+        let mut frame = serde_json::json!({"type": "model_selected"});
+        let route = installed_route_for_operator(state, auth_subject, session.as_ref(), agent);
+        attach_operator_route(&mut frame, route.as_ref());
+        match send_unless_lost(
+            sender,
+            Message::Text(frame.to_string().into()),
+            session,
+            state,
+        )
+        .await
+        {
+            Sent::Delivered => {}
+            Sent::PeerGone => return true,
+            Sent::SessionLost(code) => {
+                close_with(sender, receiver, code, "dashboard session ended").await;
+                return true;
+            }
+        }
+    }
 
     let (turn_alias, turn_provider, turn_model) = agent.attribution_fields();
     let provider_label = turn_provider.clone();
@@ -5746,6 +5834,122 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn operator_chat_chooses_a_profile_per_prompt_without_changing_the_agent() {
+        run_ws_regression("ws-chat-provider-selection", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                let mut other = config.providers.models.anthropic["fixture"].clone();
+                other.base.model = Some("second-model".into());
+                config
+                    .providers
+                    .models
+                    .anthropic
+                    .insert("other".into(), other);
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut chat, start) = fixture.connect_signed_in("choose-provider", &cookie).await;
+            assert_eq!(start["agent_default_provider"], "anthropic.fixture");
+            let prompt = |content: &str, choice| {
+                serde_json::json!({
+                    "type": "message", "content": content, "model_selection": choice,
+                })
+            };
+            let pin = serde_json::json!({"scope":"conversation", "provider":"anthropic.other"});
+            let follow = serde_json::json!({"scope":"agent"});
+            send_raw(&mut chat, prompt("first message", pin.clone())).await;
+            let admitted = next_frame_of(&mut chat, "model_selected").await;
+            assert_eq!(
+                admitted["active_route"]["primary_provider_ref"],
+                "anthropic.other"
+            );
+            assert_eq!(
+                fixture.next_provider_request().await["model"],
+                "second-model"
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .config
+                    .read()
+                    .agent("web")
+                    .unwrap()
+                    .model_provider
+                    .as_str(),
+                "anthropic.fixture"
+            );
+            fixture.release_next();
+            next_frame_of(&mut chat, "done").await;
+
+            // A steering frame arriving after the previous turn ended must
+            // not inherit the previous pin as a new, unmarked prompt.
+            send_chat(&mut chat, "late steering").await;
+            assert_eq!(
+                next_frame_of(&mut chat, "error").await["code"],
+                "MODEL_SELECTION_REJECTED"
+            );
+            assert!(fixture.request_seen.is_empty());
+
+            // Change only the endpoint. Matching alias and model are not proof
+            // that a warm socket already has the published provider.
+            let mut replacement = ParkedTurnFixture::spawn().await;
+            let endpoint = replacement.state.config.read().providers.models.anthropic["fixture"]
+                .base
+                .uri
+                .clone();
+            fixture.state.publish_test_config(|config| {
+                config
+                    .providers
+                    .models
+                    .anthropic
+                    .get_mut("other")
+                    .unwrap()
+                    .base
+                    .uri = endpoint;
+            });
+            send_raw(&mut chat, prompt("new endpoint", pin.clone())).await;
+            next_frame_of(&mut chat, "model_selected").await;
+            assert_eq!(
+                replacement.next_provider_request().await["model"],
+                "second-model"
+            );
+            assert!(fixture.request_seen.is_empty());
+            replacement.release_next();
+            next_frame_of(&mut chat, "done").await;
+            replacement.shutdown();
+
+            // A removed pin may not silently send this prompt to the default.
+            fixture.state.publish_test_config(|config| {
+                config.providers.models.anthropic.remove("other");
+            });
+            for choice in [
+                pin,
+                serde_json::json!({"scope": "agent", "provider": "anthropic.fixture"}),
+            ] {
+                send_raw(&mut chat, prompt("must not enter history", choice)).await;
+                let refused = next_frame_of(&mut chat, "error").await;
+                assert_eq!(refused["code"], "MODEL_SELECTION_REJECTED");
+                assert!(fixture.request_seen.is_empty());
+            }
+
+            send_raw(&mut chat, prompt("restore", follow)).await;
+            let restored = next_frame_of(&mut chat, "model_selected").await;
+            assert_eq!(restored["active_route"], fixture_route());
+            let request = fixture.next_provider_request().await;
+            assert_eq!(request["model"], "claude-test");
+            assert!(request["messages"].to_string().contains("first message"));
+            assert!(
+                !request["messages"]
+                    .to_string()
+                    .contains("must not enter history")
+            );
+            fixture.release_next();
+            next_frame_of(&mut chat, "done").await;
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
     fn codex_usage_follows_operator_socket_admission() {
         run_ws_regression("ws-codex-usage-admission", async || {
             let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
@@ -5829,6 +6033,19 @@ data: {\"type\":\"message_stop\"}\n\n",
                     .pairing
                     .revoke_token("synthetic-operator-device")
             );
+            send_raw(
+                &mut paired,
+                serde_json::json!({
+                    "type":"message", "content":"after revocation",
+                    "model_selection":{"scope":"conversation", "provider":"anthropic.fixture"}
+                }),
+            )
+            .await;
+            assert_eq!(
+                next_frame_of(&mut paired, "error").await["code"],
+                "MODEL_SELECTION_REJECTED"
+            );
+            assert!(fixture.request_seen.is_empty());
             send_raw(&mut paired, request(5)).await;
             assert_eq!(
                 next_text_frame(&mut paired).await,
@@ -6214,6 +6431,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                     next_text_frame(&mut client).await,
                     serde_json::json!({
                         "type": "codex_usage_status",
+                        "agent_default_provider": provider,
                         "codex_usage_available": available,
                         "active_route": {
                             "primary_provider_ref": provider,

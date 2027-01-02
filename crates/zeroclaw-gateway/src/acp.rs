@@ -29,7 +29,7 @@ use zeroclaw_api::jsonrpc::error_codes::{
     FORBIDDEN, INVALID_REQUEST, SESSION_BUSY, SESSION_NOT_FOUND,
 };
 use zeroclaw_channels::orchestrator::acp_server::{
-    AcpServer, AcpServerConfig, OperatorRouteMeta, OperatorRouteProbe,
+    AcpServer, AcpServerConfig, GatewayModelSelector, OperatorRouteMeta, OperatorRouteProbe,
 };
 use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::session_queue::{SessionActorQueue, SessionGuard, SessionQueueError};
@@ -219,9 +219,15 @@ impl AcpTurnHub {
     ) -> Option<AcpTurnEventFrame> {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get_mut(session_id)?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&payload).ok()?;
+        // Selection acknowledges this socket's choice. The next socket gets
+        // fresh operator metadata on resume. Do not replay the old default
+        // or consume a sequence number for this connection-only notice.
+        if !is_terminal && parsed["method"] == "_zeroclaw/session/model_selected" {
+            return None;
+        }
         let seq = turn.next_seq;
         turn.next_seq = turn.next_seq.saturating_add(1);
-        let mut parsed: serde_json::Value = serde_json::from_str(&payload).ok()?;
         let envelope = if is_terminal {
             parsed.get_mut("result")
         } else {
@@ -788,9 +794,23 @@ async fn handle_socket(
             );
         })
         .ok();
-    // The same live operator boundary as `_zeroclaw/session/codex_usage` and
-    // the `/ws/chat` route fields; anyone else gets neither field.
+    // The dashboard sends the choice. This callback checks current authority
+    // when the ACP session admits that prompt, including after a queue wait.
+    let model_selector: Option<GatewayModelSelector> = operator_cutover.then(|| {
+        let pairing = Arc::clone(&state.pairing);
+        let auth_subject = auth_subject.clone();
+        let config = state.config.clone();
+        let admin_check = session_watch.as_ref().map(SessionWatch::operator_check);
+        Arc::new(
+            move |agent: &zeroclaw_runtime::agent::Agent, installed, choice: &serde_json::Value| {
+                let admin = admin_check.as_ref().is_some_and(|check| check());
+                let allowed = crate::chat_model::allowed(&pairing, auth_subject.as_deref(), admin);
+                crate::chat_model::prepare(agent, &config, installed, choice, allowed)
+            },
+        ) as GatewayModelSelector
+    });
     let operator_route_probe: Option<OperatorRouteProbe> = scoped.is_none().then(|| {
+        let published = state.config.clone();
         let pairing = Arc::clone(&state.pairing);
         let auth_subject = auth_subject.clone();
         let admin_check = session_watch
@@ -800,13 +820,22 @@ async fn handle_socket(
             let admin = admin_check.as_ref().is_some_and(|check| check());
             crate::api_codex_usage::operator(&pairing, auth_subject.as_deref(), admin).then(|| {
                 let route = crate::codex_usage_route::active_route_installed(agent);
+                let mut active_route = serde_json::json!({
+                    "primaryProviderRef": route.primary_provider_ref,
+                    "primaryModel": route.primary_model,
+                    "promptRouted": route.prompt_routed,
+                });
+                if operator_cutover
+                    && crate::chat_model::allowed(&pairing, auth_subject.as_deref(), admin)
+                    && let Some(cfg) = published
+                        .read()
+                        .agent(agent.installed_model_route().agent_alias)
+                {
+                    active_route["agentDefaultProvider"] = serde_json::json!(cfg.model_provider);
+                }
                 OperatorRouteMeta {
                     codex_usage_available: crate::codex_usage_route::supports_installed(agent),
-                    active_route: serde_json::json!({
-                        "primaryProviderRef": route.primary_provider_ref,
-                        "primaryModel": route.primary_model,
-                        "promptRouted": route.prompt_routed,
-                    }),
+                    active_route,
                 }
             })
         }) as OperatorRouteProbe
@@ -832,6 +861,7 @@ async fn handle_socket(
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
             .with_operator_route_probe(operator_route_probe.clone())
+            .with_gateway_model_selector(model_selector.clone())
             .with_connection_default_agent(default_agent),
         )
     } else {
@@ -850,6 +880,7 @@ async fn handle_socket(
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
             .with_operator_route_probe(operator_route_probe)
+            .with_gateway_model_selector(model_selector)
             .with_connection_default_agent(default_agent),
         )
     };
@@ -1130,7 +1161,7 @@ async fn handle_socket(
                         && let Some(origin) =
                             turn_hub.running_server(sid, principal_id.as_deref())
                         && !Arc::ptr_eq(&origin, &server)
-                        && let Some(result) = server
+                        && let Some(mut result) = server
                             .try_adopt_disconnected_session(&origin, sid)
                             .await
                     {
@@ -1138,6 +1169,18 @@ async fn handle_socket(
                             server.replay_loaded_session_history(sid).await;
                         }
                         if let Some(id) = parsed.get("id") {
+                            // A busy agent cannot report its installed route here. The
+                            // conversation still needs a fresh selection capability,
+                            // even if the turn finishes before the reattach request.
+                            if operator_cutover
+                                && let Some(alias) = server.gateway_session_agent_alias(sid).await
+                                && crate::chat_model::allowed(&state.pairing, auth_subject.as_deref(),
+                                    session_watch.as_ref().is_some_and(SessionWatch::is_operator))
+                                && let Some(agent) = state.config.read().agent(&alias)
+                            {
+                                result["_meta"]["zeroclaw"]["agentDefaultProvider"] =
+                                    serde_json::json!(agent.model_provider);
+                            }
                             server.write_rpc_result(id.clone(), result).await;
                         }
                         continue;
@@ -2234,6 +2277,14 @@ mod tests {
         .await
         .expect("first turn must acquire permit");
 
+        // The operator's choice goes to the originating socket only. Neither
+        // its metadata nor a sequence gap belongs in another socket's replay.
+        assert!(hub.record_frame(
+            "sess-reload",
+            serde_json::json!({"method":"_zeroclaw/session/model_selected",
+                "params":{"_meta":{"zeroclaw":{"activeRoute":{"agentDefaultProvider":"custom.first"}}}}}).to_string(),
+            false
+        ).is_none());
         // Emit 3 tool calls + partial output before the client reloads.
         assert_eq!(
             hub.record_frame(

@@ -646,9 +646,10 @@ export interface ConfigApiError {
   op_index?: number;
 }
 
-export function getProp(path: string): Promise<PropResponse> {
+export function getProp(path: string, signal?: AbortSignal): Promise<PropResponse> {
   return apiFetch<PropResponse>(
     `/api/config/prop?path=${encodeURIComponent(path)}`,
+    { signal },
   );
 }
 
@@ -685,17 +686,22 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
+    signal?: AbortSignal;
   },
 ): Promise<PatchResponse> {
   const result = await apiFetch<PatchResponse>("/api/config", {
     method: "PATCH",
     body: JSON.stringify(ops),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
   });
   // A post-save property list must not join a GET that started before commit.
-  if (result.saved) invalidateInFlightGet("/api/config/list", true);
+  if (result.saved) {
+    invalidateInFlightGet("/api/config/list", true);
+    invalidateInFlightGet("/api/config/prop", true);
+  }
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
   // so they can invalidate caches. Decoupled via a browser event to avoid a
   // circular import (configSearch.ts imports from this module).

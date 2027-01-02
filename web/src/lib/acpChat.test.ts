@@ -342,8 +342,9 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
 
   const first = await connect('turn-one');
   await t.test('forbidden steering refuses the follow-up without ending the active turn', async () => {
-    chat.sendMessage('follow up');
+    chat.sendMessage('follow up', { scope: 'conversation', provider: 'openai.next' });
     const steer = first.socket.sent[first.socket.sent.length - 1]!;
+    assert.deepEqual(steer.params, { sessionId: 'conversation', content: 'follow up' });
     assert.equal(steer.method, '_zeroclaw/session/steer');
     first.socket.receive({
       id: steer.id, error: { code: -32012, message: 'Scoped chat does not support steering' },
@@ -447,6 +448,41 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     socket.reply('_zeroclaw/session/reattach', { inFlight: false, replayed: 0 });
     await Promise.resolve();
     assert.deepEqual(events, ['turn_reset', 'open', 'session_start']);
+  });
+
+  await t.test('busy adoption restores the picker without inventing a serving route', async (t) => {
+    for (const inFlight of [true, false]) {
+      const resumed = new AcpChatSocket({ agentAlias: 'test', sessionId: 'pinned', autoReconnect: false });
+      t.after(() => resumed.disconnect());
+      const events: WsMessage[] = [];
+      resumed.onMessage = (message) => events.push(message);
+      resumed.connect();
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      socket.reply('session/resume', { _meta: { zeroclaw: { agentDefaultProvider: 'custom.live' } } });
+      await Promise.resolve();
+      socket.reply('_zeroclaw/session/reattach', { inFlight });
+      await Promise.resolve();
+      const start = events.find((event) => event.type === 'session_start');
+      assert.equal(start?.agent_default_provider, 'custom.live');
+      assert.equal(start?.active_route, undefined);
+      if (inFlight) {
+        socket.receive({
+          method: '_zeroclaw/turn_complete',
+          params: { sessionId: 'pinned', error: { message: 'missing', data: { code: 'MODEL_SELECTION_REJECTED' } } },
+        });
+        assert.equal(events[events.length - 1]?.code, 'MODEL_SELECTION_REJECTED');
+        assert.equal(events[events.length - 1]?.replayed_completion, false);
+      }
+      const selection = { scope: 'conversation' as const, provider: 'custom.other' };
+      resumed.sendMessage('continue', selection);
+      assert.deepEqual(socket.reply('session/prompt', { content: 'resumed', stopReason: 'end_turn' }), {
+        sessionId: 'pinned', prompt: 'continue', _meta: { zeroclaw: { modelSelection: selection } },
+      });
+      await Promise.resolve();
+    }
   });
 
   await t.test('Codex usage availability reaches session_start and replayed completion', async (t) => {
@@ -563,6 +599,7 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
 
   await t.test('the active route reaches session_start and replayed completion', async (t) => {
     const activeRoute = {
+      agentDefaultProvider: 'openai.primary',
       primaryProviderRef: 'openai.codex', primaryModel: 'codex-test', promptRouted: false,
     };
     const mapped = {
@@ -590,7 +627,18 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
         socket.reply('session/new', { sessionId: 'routed', ...meta });
       }
       await Promise.resolve();
-      assert.deepEqual(events.find((m) => m.type === 'session_start')?.active_route, mapped, method);
+      const start = events.find((m) => m.type === 'session_start');
+      assert.deepEqual(start?.active_route, mapped, method);
+      assert.equal(start?.agent_default_provider, 'openai.primary');
+      const choice = { scope: 'conversation' as const, provider: 'openai.codex' };
+      route.sendMessage('use this profile', choice);
+      socket.receive({ method: '_zeroclaw/session/model_selected', params: { sessionId: 'routed', ...meta } });
+      assert.deepEqual(events[events.length - 1], { type: 'model_selected', active_route: mapped, agent_default_provider: 'openai.primary' });
+      const request = socket.reply('session/prompt', { content: 'answer', stopReason: 'end_turn', ...meta });
+      assert.deepEqual(request, {
+        sessionId: 'routed', prompt: 'use this profile', _meta: { zeroclaw: { modelSelection: choice } },
+      });
+      await Promise.resolve();
 
       socket.receive({
         method: '_zeroclaw/turn_complete',

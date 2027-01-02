@@ -276,6 +276,11 @@ export interface SSEEvent {
   [key: string]: any;
 }
 
+/** A choice for a single admitted prompt. Omitted on older transports. */
+export type ChatModelSelection =
+  | { scope: "agent" }
+  | { scope: "conversation"; provider: string };
+
 export interface WsMessage {
   type:
     | "message"
@@ -296,6 +301,7 @@ export interface WsMessage {
     | "history_trimmed"
     | "safeguard_fallback"
     | "session_title"
+    | "model_selected"
     | "codex_usage_status"
     | "aborted";
   content?: string;
@@ -363,6 +369,8 @@ export interface WsMessage {
   codex_usage_available?: boolean;
   /** Primary route of an operator socket's chat; absent from older daemons. */
   active_route?: ActiveRouteMeta;
+  /** Present only on sockets offering operator-scoped model selection. */
+  agent_default_provider?: string;
   // Turn identity and usage (present on "done" frames; the `last_serving_*`
   // pair also on an operator's "aborted" frame). `provider` is the turn-start
   // ref; `provider_ref` and `model` name what served.

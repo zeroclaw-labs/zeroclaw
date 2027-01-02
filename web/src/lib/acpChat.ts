@@ -1,5 +1,6 @@
 import type {
   ActiveRouteMeta,
+  ChatModelSelection,
   ApprovalDecision,
   ProviderUsageEntry,
   WsMessage,
@@ -97,6 +98,9 @@ export function acpNotificationToWsMessage(notification: AcpNotification): WsMes
   }
   const params = record(notification.params);
   if (!params) return null;
+  if (notification.method === '_zeroclaw/session/model_selected') {
+    return { type: 'model_selected', ...operatorRouteFields(params?._meta) };
+  }
   if (notification.method === '_zeroclaw/session/title') {
     const sessionId = stringValue(params.sessionId);
     return sessionId ? { type: 'session_title', session_id: sessionId } : null;
@@ -136,7 +140,7 @@ export function acpNotificationToWsMessage(notification: AcpNotification): WsMes
   return null;
 }
 
-type OperatorRouteFields = Pick<WsMessage, 'codex_usage_available' | 'active_route'>;
+type OperatorRouteFields = Pick<WsMessage, 'codex_usage_available' | 'active_route' | 'agent_default_provider'>;
 
 function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === 'string';
@@ -190,7 +194,11 @@ function operatorRouteFields(meta: unknown): OperatorRouteFields {
   const available = zeroclaw?.codexUsageAvailable;
   if (typeof available === 'boolean') fields.codex_usage_available = available;
   const route = activeRouteMeta(zeroclaw?.activeRoute);
-  if (route) fields.active_route = route;
+  if (route) {
+    fields.active_route = route;
+    const provider = stringValue(record(zeroclaw?.activeRoute)?.agentDefaultProvider);
+    if (provider) fields.agent_default_provider = provider;
+  }
   return fields;
 }
 
@@ -346,12 +354,14 @@ export class AcpChatSocket {
           this.activePrompt = false;
           const params = record(notification.params);
           if (params?.error) {
+            const data = record(record(params.error)?.data);
+            const rejected = data?.code === 'MODEL_SELECTION_REJECTED';
             this.onMessage?.({
               type: 'error',
-              code: 'PROVIDER_ERROR',
+              code: rejected ? 'MODEL_SELECTION_REJECTED' : 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
-              replayed_completion: true,
-              ...operatorRouteFields(record(record(params.error)?.data)?._meta),
+              replayed_completion: !rejected,
+              ...operatorRouteFields(data?._meta),
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -400,7 +410,7 @@ export class AcpChatSocket {
     return this.ready && Boolean(this.client?.connected);
   }
 
-  sendMessage(content: string): void {
+  sendMessage(content: string, selection?: ChatModelSelection): void {
     const client = this.client;
     if (!client || !this.connected) {
       throw new Error('ACP session is not ready');
@@ -430,6 +440,7 @@ export class AcpChatSocket {
     void client.request<AcpSessionPromptResult>('session/prompt', {
       sessionId: this.sessionId,
       prompt: content,
+      ...(selection ? { _meta: { zeroclaw: { modelSelection: selection } } } : {}),
     }, 0).then((result) => {
       if (this.generation !== generation) return;
       this.activePrompt = false;
@@ -439,9 +450,11 @@ export class AcpChatSocket {
       if (this.generation !== generation) return;
       this.activePrompt = false;
       if (!client.connected) return;
-      const code = error instanceof AcpError && error.code === ACP_SESSION_LIMIT_REACHED
-        ? 'CONVERSATION_LIMIT'
-        : 'PROVIDER_ERROR';
+      const code = error instanceof AcpError && record(error.data)?.code === 'MODEL_SELECTION_REJECTED'
+        ? 'MODEL_SELECTION_REJECTED'
+        : error instanceof AcpError && error.code === ACP_SESSION_LIMIT_REACHED
+          ? 'CONVERSATION_LIMIT'
+          : 'PROVIDER_ERROR';
       this.onMessage?.({
         type: 'error',
         code,
@@ -542,6 +555,10 @@ export class AcpChatSocket {
         );
         messageCount = resumed.messageCount ?? 0;
         operatorRoute = operatorRouteFields(resumed._meta);
+        // On live adoption the agent can be busy. The gateway advertises the
+        // default independently, without claiming it served the current turn.
+        const adoptedDefault = stringValue(record(record(resumed._meta)?.zeroclaw)?.agentDefaultProvider);
+        if (adoptedDefault) operatorRoute.agent_default_provider = adoptedDefault;
         resumedExisting = true;
       } catch (error) {
         if (!(error instanceof AcpError) || error.code !== ACP_SESSION_NOT_FOUND) throw error;

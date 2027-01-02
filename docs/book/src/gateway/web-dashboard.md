@@ -113,6 +113,31 @@ The official Docker image places the bundle at `/zeroclaw-data/web/dist`
 (auto-detect candidate 3). It works out of the box; you only need to set
 `web_dist_dir` if you mount your own volume over that path.
 
+## Choose a model for web chat
+
+Open the model picker in the chat header and select a configured provider.
+The next reply can include earlier messages in the request to that provider.
+
+| Action | Effect |
+| --- | --- |
+| **Use for this conversation** | Pins the selection for this conversation in the open dashboard pane. Other conversations keep their choices. |
+| **Set as agent default** | Asks you to confirm the agent and the change. A successful save updates the default for everyone using that agent and survives a daemon restart. Pinned conversations keep their selections. |
+| **Restore agent default** | Clears this conversation's pin. Its next prompt uses the latest agent default. |
+
+Web chat `/model custom.local` pins the configured profile `custom.local`.
+Use `/model` to see the selection and `/model default` to clear the pin.
+Returning to a conversation in the same open pane restores its pin. Closing
+the pane or reloading the page clears temporary choices.
+
+You can choose a provider during a reply. The current turn keeps its provider
+and any outstanding approval. **Next** shows the pending selection. **Last reply**
+shows the model that answered when the gateway reports it, including a fallback.
+
+These controls require a shared operator pairing or a signed-in dashboard
+administrator. Scoped chat accounts keep a read-only model label. A gateway
+without conversation selection can still offer the existing default change
+while idle. The web chat command never falls back to saving the agent default.
+
 ## Override precedence
 
 The value is resolved with the standard config-layer order:

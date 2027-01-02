@@ -37,9 +37,7 @@ export const COMMANDS: readonly CommandSpec[] = [
 ] as const;
 
 /**
- * Commands that change the agent for everyone (`/model` writes its config) or
- * need the upload endpoint. A signed-in account without the operator dashboard
- * can use neither.
+ * Provider selection and uploads require operator dashboard access.
  */
 const OPERATOR_COMMANDS: ReadonlySet<CommandName> = new Set(['model', 'upload']);
 

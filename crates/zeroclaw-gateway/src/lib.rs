@@ -33,6 +33,7 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+mod chat_model;
 mod codex_usage_route;
 pub mod core_rpc;
 pub mod dashboard_core;

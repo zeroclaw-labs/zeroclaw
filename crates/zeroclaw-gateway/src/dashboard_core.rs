@@ -3294,6 +3294,11 @@ mod tests {
         )
         .await;
         assert!(resume["result"].is_object(), "{resume}");
+        assert!(
+            resume["result"]["_meta"]["zeroclaw"]
+                .get("agentDefaultProvider")
+                .is_none()
+        );
         let reattach = call_acp(
             &mut replacement,
             5,
@@ -9050,6 +9055,88 @@ mod tests {
                 "{frame}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn acp_operator_resuming_a_pinned_turn_can_choose_the_next_provider() {
+        let fixture = Fixture::with_config(|config| {
+            asking_file_read(config);
+            config.gateway.acp_webchat_cutover = true;
+        })
+        .await;
+        let addr = serve(fixture.router()).await;
+        let (cookie, _) = fixture.sign_in("root").await;
+        let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
+            .await
+            .unwrap();
+        call_acp(&mut origin, 1, "initialize", json!({"protocolVersion": 1})).await;
+        let created = call_acp(
+            &mut origin,
+            2,
+            "session/new",
+            json!({"agentAlias":"support", "interactionSurface":"webchat"}),
+        )
+        .await;
+        let sid = created["result"]["sessionId"].as_str().unwrap();
+        let choice = json!({"zeroclaw":{"modelSelection":{"scope":"conversation","provider":"openai.test-provider"}}});
+        send_acp(
+            &mut origin,
+            3,
+            "session/prompt",
+            json!({
+                "sessionId":sid, "prompt":"please read the note", "_meta":choice
+            }),
+        )
+        .await;
+        let parked = receive_acp_method(&mut origin, "session/request_permission").await;
+        origin.close(None).await.unwrap();
+        read_to_close(&mut origin).await;
+
+        let mut resumed = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+            .await
+            .unwrap();
+        call_acp(&mut resumed, 1, "initialize", json!({"protocolVersion": 1})).await;
+        let response = call_acp(&mut resumed, 2, "session/resume", json!({"sessionId":sid})).await;
+        let meta = &response["result"]["_meta"]["zeroclaw"];
+        assert_eq!(
+            meta["agentDefaultProvider"], "openai.test-provider",
+            "{response}"
+        );
+        assert!(
+            meta.get("activeRoute").is_none(),
+            "a busy route is not known"
+        );
+        let attached = call_acp(
+            &mut resumed,
+            3,
+            "_zeroclaw/session/reattach",
+            json!({"sessionId":sid}),
+        )
+        .await;
+        assert_eq!(attached["result"]["inFlight"], true);
+        let replay = receive_acp_method(&mut resumed, "session/request_permission").await;
+        assert_eq!(replay["id"], parked["id"]);
+        resumed
+            .send(ClientMessage::Text(
+                json!({
+                    "jsonrpc":"2.0", "id":replay["id"], "result":{"outcome":{"outcome":"cancelled"}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        receive_acp_method(&mut resumed, "_zeroclaw/turn_complete").await;
+        let next = call_acp(
+            &mut resumed,
+            4,
+            "session/prompt",
+            json!({
+                "sessionId":sid, "prompt":"follow up", "_meta":choice
+            }),
+        )
+        .await;
+        assert_eq!(next["result"]["stopReason"], "end_turn", "{next}");
     }
 
     #[tokio::test]
