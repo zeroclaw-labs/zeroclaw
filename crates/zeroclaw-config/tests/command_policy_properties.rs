@@ -948,6 +948,13 @@ proptest! {
         let workspace = workspace();
         let listed = ["python", "python3", "node", "pip", "pip3", "npm", "cargo"];
         let policy = policy(workspace.path(), &listed, true);
+        // npm and pip admit only subcommands the policy has reviewed.
+        let mut args = args;
+        match name {
+            "npm" => args.insert(0, "run".to_string()),
+            "pip" | "pip3" => args.insert(0, "list".to_string()),
+            _ => {}
+        }
         let plain = format!("{name} {}", args.join(" "));
         let dangerous = if quote { respell(&dangerous, style, at) } else { dangerous };
         let mut words = args.clone();
@@ -956,6 +963,56 @@ proptest! {
 
         prop_assert!(policy.is_command_allowed_for_shell(&plain, POSIX), "{:?}", plain);
         prop_assert!(!policy.is_command_allowed_for_shell(&line, POSIX), "{:?}", line);
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Python reads `-Ic` as `-I -c`, so the program can follow other flags.
+    #[test]
+    fn python_flag_group_carrying_the_program_is_refused(
+        name in prop::sample::select(vec!["python", "python3"]),
+        flags in "[BdEIOPqsSuvx]{1,4}",
+        program in prop::option::of(prop::sample::select(vec!["c", "m"])),
+        code in "[a-z]{0,4}",
+    ) {
+        let workspace = workspace();
+        let policy = policy(workspace.path(), &["python", "python3"], true);
+        let line = match program {
+            Some(program) => format!("{name} -{flags}{program}{code} a.py"),
+            None => format!("{name} -{flags} a.py"),
+        };
+
+        prop_assert_eq!(policy.is_command_allowed_for_shell(&line, POSIX), program.is_none(), "{:?}", line);
+    }
+
+    /// Input that the line supplies is data only when a script reads it.
+    #[test]
+    fn interpreter_with_supplied_input_needs_a_named_script(
+        (name, option) in prop_oneof![
+            (
+                prop::sample::select(vec!["python", "python3"]),
+                prop::sample::select(vec!["", "-u", "-W ignore", "-Xdev -B"]),
+            ),
+            (Just("node"), prop::sample::select(vec!["", "--no-warnings", "-r ./a.cjs"])),
+        ],
+        script in prop::option::of("[a-z]{1,5}\\.(py|js)"),
+        feed in prop::sample::select(vec![
+            "echo hello | {}",
+            "ls; cat a.txt | head -3 | {}",
+            "{} <<< hello",
+            "{} <<EOF\nhello\nEOF",
+            "{} <<'EOF'\nhello\nEOF",
+        ]),
+    ) {
+        let workspace = workspace();
+        let listed = ["python", "python3", "node", "ls", "cat", "echo", "head"];
+        let policy = policy(workspace.path(), &listed, true);
+        let call = format!("{name} {option} {}", script.as_deref().unwrap_or_default());
+        let line = feed.replace("{}", call.trim_end());
+
+        prop_assert_eq!(policy.is_command_allowed_for_shell(&line, POSIX), script.is_some(), "{:?}", line);
     }
 }
 

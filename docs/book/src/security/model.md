@@ -78,6 +78,26 @@ For shell invocations:
 
 The validator runs *before* the command hits the shell. A blocked command surfaces as a tool error the model sees and can react to.
 
+Listing a tool in `allowed_commands` does not admit every way to call it. The validator refuses calls that take a program from the command line, start a program the command line names, or fetch a package that can run code. Approval does not change that:
+
+| Tool | Refused |
+|---|---|
+| `python`, `python3` | `-c` and `-m`, also inside a flag group such as `-Ic`; a program from a pipe, heredoc or here-string |
+| `node` | `-e`, `-p`, `data:` URLs and `--entry-url`; a program from a pipe, heredoc or here-string |
+| `npm` | Every subcommand outside a reviewed list. `run`, `test`, `ls`, `view`, `outdated` and `audit` work; `exec`, `install`, `init <name>`, `pkg set` and their aliases do not. `view` and `publish` with a repository or URL, such as `view <user>/<repo>`, because npm can run that repository's scripts. Options that name a program, a settings file, build files, a proxy or a registry, such as `--script-shell`, `--node-options`, `--userconfig`, `--dist-url`, `--https-proxy` and `--registry`. Set a proxy or a registry in `.npmrc`. `-w <name>` in front of the subcommand, because older npm versions run that name; write `npm run build -w api` |
+| `pip`, `pip3` | Every subcommand outside a reviewed list. `list`, `show`, `check`, `freeze` and `uninstall` work; `install`, `download` and `wheel` do not. Options outside a reviewed list, such as `--python`, `--log` and `--cache-dir` |
+| `cargo` | `install` and `--config`; compiler flags `-C` and `-Z` after `--` for `rustc`, `rustdoc` and `clippy` |
+| `find` | `-exec`, `-ok` and their variants; `-delete`, `-fprint`, `-fprintf` and `-fls` |
+| `git` | Options and subcommands that start a helper program, such as `--upload-pack`, `difftool` and `submodule foreach` |
+
+Subcommands of these tools that commit, publish, sign in, delete files or change what is installed are rated medium risk and need approval, for example `npm version patch`, `pip uninstall` and `cargo publish`.
+
+A script may still read data from a pipe: `cat data.json | python3 report.py` is allowed.
+
+Under PowerShell, these tools also refuse an argument that Windows PowerShell 5.1 could pass on as several: an empty one, one with a double quote inside it, or a quoted path with spaces that ends in `\`. `git commit` messages may contain quotes.
+
+These rules narrow what one command line can do. They are not a sandbox: a script in the workspace runs with everything the agent's account can reach. `sh`, `perl`, `npx` and versioned names such as `python3.12` get no argument rules if you add them. `allowed_commands = ["*"]` together with `block_high_risk_commands = false` turns all of them off.
+
 ## OS-level sandbox
 
 When a sandbox backend is available, tool invocations run inside it. `sandbox_backend = "auto"` resolves one when the sandbox is created:
