@@ -333,6 +333,7 @@ dist_extra_features = [
     "channel-lark",
     "channel-git",
     "whatsapp-web",
+    "memory-turso",
     "plugins-wasm-cranelift",
     "tools-compat",
 ]
@@ -521,6 +522,7 @@ channel-line = ["zeroclaw-channels/channel-line"]
 channel-feishu = ["channel-lark"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-web"]
 voice-wake = ["zeroclaw-channels/voice-wake"]
+memory-turso = ["zeroclaw-memory/memory-turso"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
 memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
 memory-mysql = ["zeroclaw-memory/memory-mysql"]
@@ -603,7 +605,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres", "memory-mariadb", "memory-mysql",
+    "webauthn", "memory-postgres", "memory-mariadb", "memory-mysql", "memory-turso",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 

@@ -1563,6 +1563,7 @@ mod tests {
                 "channel-lark",
                 "channel-git",
                 "whatsapp-web",
+                "memory-turso",
                 "plugins-wasm-cranelift",
             ]
             .map(str::to_owned),
