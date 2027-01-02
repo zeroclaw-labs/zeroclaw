@@ -121,8 +121,8 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   config-load tracing) that need the diagnostic even when a config that
 ///   failed `validate()` is still allowed to boot.
 /// - `context_compression_unsupported`: a `runtime_profiles.<alias>.context_compression`
-///   knob that summary compaction does not read (`protect_first_n`,
-///   `protect_last_n`, `max_passes`, `summary_provider`, `identifier_policy`,
+///   knob that summary compaction does not read (`protect_last_n`,
+///   `max_passes`, `summary_provider`, `identifier_policy`,
 ///   `tool_result_trim_exempt`) is set to a non-default value, so it has no
 ///   effect. One warning per non-default field (see
 ///   `collect_context_compression_ignored_warnings` in `schema.rs`).

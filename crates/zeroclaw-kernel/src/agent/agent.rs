@@ -25662,6 +25662,40 @@ model_provider = "custom.only"
         );
     }
 
+    #[tokio::test]
+    async fn compaction_writes_back_a_single_unanswered_middle_turn() {
+        for has_crumb in [false, true] {
+            let mut agent = compaction_test_agent(
+                2,
+                vec![
+                    compaction_chat_response("answer"),
+                    compaction_chat_response("summary"),
+                ],
+            );
+            let mut rows = vec![ChatMessage::system("system")];
+            if has_crumb {
+                rows.push(crate::agent::history_trim::breadcrumb());
+            }
+            rows.extend([
+                ChatMessage::user("opening"),
+                ChatMessage::assistant("opening answer"),
+                ChatMessage::user("unanswered"),
+            ]);
+            agent.history = rows.into_iter().map(ConversationMessage::Chat).collect();
+            agent.set_history_has_trim_breadcrumb(has_crumb);
+            agent.turn("newest").await.unwrap();
+
+            assert_eq!(agent_summary_text(&agent).as_deref(), Some("summary"));
+            let saved = zeroclaw_providers::durable_chat_messages(agent.history());
+            assert_eq!(saved.len(), 5);
+            assert_eq!(saved[1].content, "opening");
+            assert_eq!(saved[2].content, "opening answer");
+            assert_eq!(saved[3].role, "user");
+            assert!(saved[3].content.ends_with("newest"));
+            assert_eq!(saved[4].content, "answer");
+        }
+    }
+
     /// Structured Agent: a summary must survive a later count trim, a restore
     /// that sets the durable breadcrumb flag first, and another compaction.
     #[tokio::test]
@@ -25691,6 +25725,24 @@ model_provider = "custom.only"
             "compaction must set the breadcrumb provenance flag"
         );
         assert_eq!(agent_summary_text(&agent).as_deref(), Some("first summary"));
+        // The default three opening turns must survive the loop's rewrite
+        // back into structured history alongside the current turn.
+        let retained_questions: Vec<_> = agent
+            .history()
+            .iter()
+            .filter_map(|message| match message {
+                ConversationMessage::Chat(chat)
+                    if chat.role == "user" && chat.content.starts_with("question ") =>
+                {
+                    Some(chat.content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retained_questions,
+            ["question 0", "question 1", "question 2"]
+        );
         assert_agent_tool_pairs_intact(&agent);
 
         for n in 7..11 {

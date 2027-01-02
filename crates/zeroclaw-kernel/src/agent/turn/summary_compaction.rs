@@ -1,5 +1,4 @@
-//! Turn-end summary compaction: when the context nears the token budget, or
-//! the conversation exceeds the whole-turn cap, the oldest whole turns are
+//! Manual and turn-end summary compaction. Eligible whole turns are
 //! summarized by the turn's own model and the summary takes the
 //! trim-breadcrumb slot. Whole-turn trimming still runs afterwards as the
 //! hard bound, so a failed summary changes nothing.
@@ -7,15 +6,16 @@
 use super::events::{DraftEvent, ProgressEvent, send_progress};
 use super::execution::{ResolvedModelAccess, SettledAttemptSummary};
 use super::knobs::SummaryCompaction;
-use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
+use super::{MemoryPreamble, remap_memory_after_removal, retained_context_snapshot};
 use crate::agent::history::{estimate_history_tokens, estimate_system_floor_tokens};
 use crate::agent::history_trim::{
     BreadcrumbRow, SUMMARY_CLOSE, SUMMARY_OPEN, breadcrumb_row, count_turns, escape_summary_close,
-    is_turn_boundary, scoped_breadcrumb_context,
+    is_max_iteration_summary_prompt, opens_retention_turn, scoped_breadcrumb_context,
 };
 use crate::agent::prompt::redact_session_prompt_history_for_export;
 use crate::observability::{Observer, ObserverEvent};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
@@ -53,12 +53,21 @@ request awaiting the user in Critical Context, replacing one that has since been
 
 const TOOL_CALL_ARGS_MAX_CHARS: usize = 200;
 
-/// What a turn-end compaction attempt concluded.
+pub(crate) enum CompactionTrigger {
+    Automatic {
+        reported_input_tokens: Option<usize>,
+        tool_schema_tokens: usize,
+    },
+    /// An explicit CLI request keeps the newest turn outside the protected opening.
+    Manual,
+}
+
+/// What a compaction attempt concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionOutcome {
     /// Below the trigger, or nothing older than the kept tail to summarize.
     Skipped,
-    /// The summary replaced the oldest turns.
+    /// The summary replaced eligible turns.
     Compacted {
         dropped_messages: usize,
         tokens_before: usize,
@@ -89,51 +98,53 @@ pub(crate) fn trigger_tokens(
     Some(((base as f64 * threshold_ratio) as usize).max(1))
 }
 
-/// Exclusive end of the oldest whole turns to summarize so that the newer
-/// turns fit `tail_budget`. The newest turn is always kept. `None` when fewer
-/// than two rows would be summarized: the structured `Agent` persists a loop
-/// rewrite only when the history prefix length changes, and replacing one row
-/// by one summary row would leave it unchanged.
-pub(crate) fn select_region(
+/// Retry feedback, SOP steps and the tool-limit prompt belong to the
+/// surrounding turn even when they were persisted as user messages.
+fn summary_turn_starts(
     history: &[ChatMessage],
     crumb_present: bool,
-    tail_budget: usize,
-) -> Option<usize> {
+) -> impl Iterator<Item = usize> + '_ {
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
-    let body_start = (leading_system + usize::from(crumb_present)).min(history.len());
-    let boundaries: Vec<usize> = (body_start..history.len())
-        .filter(|&i| is_turn_boundary(&history[i]))
-        .collect();
-    let (&newest, older) = boundaries.split_last()?;
-    let mut region_end = newest;
-    for &boundary in older.iter().rev() {
-        if estimate_history_tokens(&history[boundary..]) > tail_budget {
-            break;
-        }
-        region_end = boundary;
-    }
-    (region_end.saturating_sub(body_start) >= 2).then_some(region_end)
+    (leading_system + usize::from(crumb_present)..history.len()).filter(|&i| {
+        opens_retention_turn(&history[i]) && !is_max_iteration_summary_prompt(&history[i].content)
+    })
 }
 
-/// Exclusive end of the oldest whole turns to summarize so that at most
-/// `keep_turns` newer turns remain. The newest turn is always kept. `None`
-/// when fewer than two rows would be summarized.
-pub(crate) fn select_region_keeping_turns(
+/// Pick a contiguous middle of whole turns. Both retention targets include
+/// the protected opening. The newest turn always stays, even if it alone
+/// exceeds either target. A single unanswered turn is eligible too: installing
+/// a summary changes either the breadcrumb flag or the prefix length.
+fn select_region(
     history: &[ChatMessage],
     crumb_present: bool,
+    protect_first_n: usize,
     keep_turns: usize,
-) -> Option<usize> {
-    let leading_system = history.iter().take_while(|m| m.role == "system").count();
-    let body_start = (leading_system + usize::from(crumb_present)).min(history.len());
-    let boundaries: Vec<usize> = (body_start..history.len())
-        .filter(|&i| is_turn_boundary(&history[i]))
-        .collect();
-    let keep_turns = keep_turns.max(1);
-    if boundaries.len() <= keep_turns {
-        return None;
+    token_budget: Option<usize>,
+) -> Option<Range<usize>> {
+    let boundaries: Vec<_> = summary_turn_starts(history, crumb_present).collect();
+    let start = *boundaries.get(protect_first_n)?;
+    let body_start = boundaries[0];
+    let (&newest, older) = boundaries[protect_first_n..].split_last()?;
+    // The later hard trim charges retry feedback a slot. Charge the same
+    // slots here, but move a whole conversation turn at a time.
+    let mut slots = keep_turns
+        .saturating_sub(count_turns(&history[body_start..start]))
+        .saturating_sub(count_turns(&history[newest..]));
+    let tail_budget = token_budget
+        .map(|budget| budget.saturating_sub(estimate_history_tokens(&history[body_start..start])));
+    let mut end = newest;
+    for &boundary in older.iter().rev() {
+        let needed = count_turns(&history[boundary..end]);
+        if needed > slots
+            || tail_budget
+                .is_some_and(|budget| estimate_history_tokens(&history[boundary..]) > budget)
+        {
+            break;
+        }
+        slots -= needed;
+        end = boundary;
     }
-    let region_end = boundaries[boundaries.len() - keep_turns];
-    (region_end.saturating_sub(body_start) >= 2).then_some(region_end)
+    (start < end).then_some(start..end)
 }
 
 fn breadcrumb_slot(history: &[ChatMessage], crumb_present: bool) -> Option<BreadcrumbRow<'_>> {
@@ -330,25 +341,25 @@ fn summary_request_text(transcript: &str, previous: Option<&str>, max_chars: usi
     text
 }
 
-/// Replace the breadcrumb slot (when present) and the rows up to
-/// `region_end` with one summary row in that slot, followed by the client
-/// context. Returns the number of conversation rows removed, not counting a
-/// replaced breadcrumb.
-pub(crate) fn install_summary(
+/// Keep the summary in the single durable breadcrumb slot, even when
+/// opening turns between that slot and the summarized region survive.
+fn install_summary(
     history: &mut Vec<ChatMessage>,
     crumb_present: bool,
-    region_end: usize,
+    region: Range<usize>,
     summary: &str,
-) -> usize {
+) {
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
-    let body_start = leading_system + usize::from(crumb_present);
     let header = crate::i18n::get_required_cli_string("history-compaction-summary-header");
     let row = breadcrumb_row(
         &format!("{header}{SUMMARY_OPEN}{summary}{SUMMARY_CLOSE}"),
         client_context(history, crumb_present).as_deref(),
     );
-    history.splice(leading_system..region_end, std::iter::once(row));
-    region_end - body_start
+    history.drain(region);
+    history.splice(
+        leading_system..leading_system + usize::from(crumb_present),
+        [row],
+    );
 }
 
 enum SummaryCall {
@@ -358,15 +369,14 @@ enum SummaryCall {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn compact_after_turn(
+pub(crate) async fn compact_history(
     settings: SummaryCompaction,
     access: &ResolvedModelAccess<'_>,
     history: &mut Vec<ChatMessage>,
     session_prompts_enabled: bool,
     crumb_present: &mut bool,
     injected_memory_preamble: &mut Option<MemoryPreamble>,
-    reported_input_tokens: Option<usize>,
-    tool_schema_tokens: usize,
+    trigger: CompactionTrigger,
     context_limits: ResolvedContextLimits,
     cancellation_token: Option<&CancellationToken>,
     on_delta: Option<&Sender<DraftEvent>>,
@@ -375,51 +385,54 @@ pub(crate) async fn compact_after_turn(
     agent_alias: Option<&str>,
     turn_id: &str,
 ) -> CompactionOutcome {
-    let turn_count = count_turns(history).saturating_sub(usize::from(*crumb_present));
-    let over_turn_limit = settings.exceeds_turn_limit(turn_count);
-    let trigger = trigger_tokens(settings.threshold_ratio, &context_limits);
-    if trigger.is_none() && !over_turn_limit {
-        return CompactionOutcome::Skipped;
-    }
     let tokens_before = estimate_history_tokens(history);
-    let estimated = tokens_before + tool_schema_tokens;
-    let used = reported_input_tokens.map_or(estimated, |reported| reported.max(estimated));
-    let token_triggered = trigger.is_some_and(|trigger| used >= trigger);
-    if !token_triggered && !over_turn_limit {
-        return CompactionOutcome::Skipped;
-    }
-    let mut region_end = None;
-    if let (true, Some(trigger)) = (token_triggered, trigger) {
-        // Land inside 80% of the trigger so the next turn does not fire again.
-        let tail_budget = (trigger * 4 / 5).saturating_sub(
-            estimate_system_floor_tokens(history)
-                + tool_schema_tokens
-                + settings.summary_max_chars / 4
-                + client_context(history, *crumb_present)
-                    .map_or(0, |context| escape_summary_close(&context).len() / 4),
-        );
-        // The tail is measured with the chars/4 estimate; shrink the budget by
-        // however much the provider's count exceeds it.
-        let tail_budget = tail_budget.saturating_mul(estimated) / used.max(1);
-        region_end = select_region(history, *crumb_present, tail_budget);
-    }
-    if over_turn_limit
-        && let Some(turn_end) =
-            select_region_keeping_turns(history, *crumb_present, settings.turn_limit_keep())
-    {
-        region_end = Some(region_end.map_or(turn_end, |end| end.max(turn_end)));
-    }
-    let Some(region_end) = region_end else {
+    let (keep_turns, token_budget) = match trigger {
+        CompactionTrigger::Manual => (1, None),
+        CompactionTrigger::Automatic {
+            reported_input_tokens,
+            tool_schema_tokens,
+        } => {
+            let turn_count = count_turns(history).saturating_sub(usize::from(*crumb_present));
+            let over_turn_limit = settings.exceeds_turn_limit(turn_count);
+            let estimated = tokens_before + tool_schema_tokens;
+            let used = reported_input_tokens.map_or(estimated, |reported| reported.max(estimated));
+            let trigger = trigger_tokens(settings.threshold_ratio, &context_limits)
+                .filter(|&threshold| used >= threshold);
+            if trigger.is_none() && !over_turn_limit {
+                return CompactionOutcome::Skipped;
+            }
+            let budget = trigger.map(|threshold| {
+                // Leave room for the summary and compensate for provider counts
+                // higher than our estimate before allocating the opening and tail.
+                let available = (threshold * 4 / 5).saturating_sub(
+                    estimate_system_floor_tokens(history)
+                        + tool_schema_tokens
+                        + settings.summary_max_chars / 4
+                        + client_context(history, *crumb_present)
+                            .map_or(0, |context| escape_summary_close(&context).len() / 4),
+                );
+                available.saturating_mul(estimated) / used.max(1)
+            });
+            let keep = if over_turn_limit {
+                settings.turn_limit_keep()
+            } else {
+                usize::MAX
+            };
+            (keep, budget)
+        }
+    };
+    // A small cap must still have space for the newest complete turn.
+    let protected = settings
+        .protect_first_n
+        .min(settings.max_history_turns.saturating_sub(1));
+    let Some(region) = select_region(history, *crumb_present, protected, keep_turns, token_budget)
+    else {
         return CompactionOutcome::Skipped;
     };
-    let leading_system = history.iter().take_while(|m| m.role == "system").count();
-    let body_start = leading_system + usize::from(*crumb_present);
     // Project before flattening so executed-tool provenance can also mask
     // the paired assistant call.
-    let summary_history = redact_session_prompt_history_for_export(
-        &history[body_start..region_end],
-        session_prompts_enabled,
-    );
+    let summary_history =
+        redact_session_prompt_history_for_export(&history[region.clone()], session_prompts_enabled);
     let request_text = summary_request_text(
         &render_transcript(
             &summary_history,
@@ -481,12 +494,13 @@ pub(crate) async fn compact_after_turn(
                 .filter(|text| !text.is_empty());
             match summary {
                 Some(summary) => {
-                    let dropped_turns = count_turns(&history[body_start..region_end]);
-                    let before = retention_layout(history, *crumb_present);
-                    let dropped_messages =
-                        install_summary(history, *crumb_present, region_end, summary);
+                    let dropped_turns =
+                        summary_turn_starts(&history[region.clone()], false).count();
+                    let dropped_messages = region.len();
+                    let inserted = usize::from(!*crumb_present);
+                    install_summary(history, *crumb_present, region.clone(), summary);
                     *crumb_present = true;
-                    remap_memory_after_trim(injected_memory_preamble, before, history, true);
+                    remap_memory_after_removal(injected_memory_preamble, region, inserted);
                     let tokens_after = estimate_history_tokens(history);
                     report_compaction(
                         history,
@@ -545,7 +559,7 @@ async fn report_compaction(
     agent_alias: Option<&str>,
     turn_id: &str,
 ) {
-    let kept_turns = count_turns(history).saturating_sub(1);
+    let kept_turns = summary_turn_starts(history, true).count();
     let reason = crate::i18n::get_required_cli_string("history-trim-reason-summarized");
     let token_budget = (context_limits.context_token_budget > 0)
         .then_some(context_limits.context_token_budget as u64);
@@ -561,7 +575,7 @@ async fn report_compaction(
                 "tokens_after": tokens_after,
                 "trace_id": turn_id,
             })),
-        "History compacted: oldest turns replaced by a summary"
+        "History compacted: turns replaced by a summary"
     );
     if let Some(tx) = event_tx {
         let _ = tx
@@ -604,7 +618,11 @@ async fn report_compaction(
 mod tests {
     use super::*;
     use crate::agent::history_pruner::remove_orphaned_tool_messages;
-    use crate::agent::history_trim::{insert_breadcrumb_deduped, scope_breadcrumb_context};
+    use crate::agent::history_trim::{
+        MAX_ITERATION_SUMMARY_PROMPT_SUFFIX, TOOL_CALL_PARSE_ERROR_PREFIX,
+        insert_breadcrumb_deduped, is_turn_boundary, scope_breadcrumb_context,
+        trim_to_recent_turn_count,
+    };
     use crate::observability::NoopObserver;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -703,6 +721,7 @@ mod tests {
 
     fn settings() -> SummaryCompaction {
         SummaryCompaction {
+            protect_first_n: 0,
             threshold_ratio: 0.5,
             summary_max_chars: 400,
             source_max_chars: 50_000,
@@ -772,15 +791,17 @@ mod tests {
     }
 
     async fn run_with(settings: SummaryCompaction, args: Run<'_>) -> CompactionOutcome {
-        compact_after_turn(
+        compact_history(
             settings,
             &access(args.provider),
             args.history,
             false,
             args.crumb,
             args.memory,
-            Some(args.reported),
-            0,
+            CompactionTrigger::Automatic {
+                reported_input_tokens: Some(args.reported),
+                tool_schema_tokens: 0,
+            },
             limits(args.budget),
             args.cancel,
             None,
@@ -820,19 +841,188 @@ mod tests {
     }
 
     #[test]
-    fn select_region_keeps_newest_turn_and_needs_two_rows() {
+    fn select_region_keeps_newest_turn_and_requires_an_older_turn() {
         let single = conversation(1);
-        assert_eq!(select_region(&single, false, 0), None);
+        assert_eq!(select_region(&single, false, 0, usize::MAX, Some(0)), None);
 
         let history = conversation(3);
         // A zero tail budget keeps only the newest turn.
-        assert_eq!(select_region(&history, false, 0), Some(9));
+        assert_eq!(
+            select_region(&history, false, 0, usize::MAX, Some(0)),
+            Some(1..9)
+        );
         // A generous budget keeps everything, leaving nothing to summarize.
-        assert_eq!(select_region(&history, false, usize::MAX), None);
+        assert_eq!(
+            select_region(&history, false, 0, usize::MAX, Some(usize::MAX)),
+            None
+        );
 
-        assert_eq!(select_region_keeping_turns(&history, false, 3), None);
-        assert_eq!(select_region_keeping_turns(&history, false, 1), Some(9));
-        assert_eq!(select_region_keeping_turns(&single, false, 1), None);
+        assert_eq!(select_region(&history, false, 0, 3, None), None);
+        assert_eq!(select_region(&history, false, 0, 1, None), Some(1..9));
+        assert_eq!(select_region(&single, false, 0, 1, None), None);
+    }
+
+    #[test]
+    fn summary_compaction_keeps_runtime_feedback_inside_the_protected_turn() {
+        let mut history = short_conversation(2);
+        history.insert(
+            2,
+            ChatMessage::user(format!("{TOOL_CALL_PARSE_ERROR_PREFIX} retry")),
+        );
+        history.insert(
+            3,
+            ChatMessage::user(format!(
+                "Agent exceeded maximum tool iterations (10){MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+            )),
+        );
+        insert_breadcrumb_deduped(&mut history, false);
+        assert_eq!(summary_turn_starts(&history, true).count(), 2);
+        assert_eq!(select_region(&history, true, 1, 1, None), None);
+        history.insert(6, ChatMessage::user("unanswered"));
+        assert_eq!(select_region(&history, true, 1, 1, None), Some(6..7));
+    }
+
+    #[tokio::test]
+    async fn compaction_precedes_hard_trim_when_feedback_consumes_a_slot() {
+        let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+        let mut history = short_conversation(5);
+        history.insert(
+            8,
+            ChatMessage::user(format!("{TOOL_CALL_PARSE_ERROR_PREFIX} retry")),
+        );
+        let opening = snapshot(&history[1..7]);
+        let mut crumb = false;
+        let outcome = run_with(
+            SummaryCompaction {
+                protect_first_n: 3,
+                max_history_turns: 5,
+                ..settings()
+            },
+            Run {
+                provider: &provider,
+                history: &mut history,
+                crumb: &mut crumb,
+                memory: &mut None,
+                reported: 0,
+                budget: 32_000,
+                cancel: None,
+                events: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            CompactionOutcome::Compacted {
+                dropped_messages: 3,
+                ..
+            }
+        ));
+        assert_eq!(snapshot(&history[2..8]), opening);
+        assert_eq!(history[8].content, "q4");
+        assert!(!trim_to_recent_turn_count(history, 5, crumb).trimmed);
+    }
+
+    #[test]
+    fn protected_opening_consumes_the_tail_budget_and_excludes_tool_carriers() {
+        let mut history = conversation(4);
+        history.insert(4, ChatMessage::user("[Tool results]\nextra output"));
+        let opening = estimate_history_tokens(&history[1..6]);
+        let newest = estimate_history_tokens(&history[14..]);
+        let budget = opening + newest;
+        // The opening contains both native and prompt-mode tool rows. Only
+        // the newest turn fits after charging the entire opening.
+        assert_eq!(
+            select_region(&history, false, 1, usize::MAX, Some(budget)),
+            Some(6..14)
+        );
+        assert_eq!(select_region(&history, false, 1, 3, None), Some(6..10));
+        assert_eq!(select_region(&history, false, 3, 1, None), None);
+    }
+
+    #[tokio::test]
+    async fn protected_opening_survives_repeated_compaction_without_exceeding_the_cap() {
+        let provider = ScriptedProvider::new(Reply::Text("rolling summary".into()));
+        let mut history = conversation(6);
+        let opening = snapshot(&history[1..9]);
+        let mut crumb = false;
+        let settings = SummaryCompaction {
+            protect_first_n: 2,
+            max_history_turns: 5,
+            ..settings()
+        };
+        for newest in [5, 7] {
+            let mut memory = Some(MemoryPreamble {
+                preamble: "recalled".into(),
+                index: history.len() - 4,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
+            });
+            let outcome = run_with(
+                settings,
+                Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut crumb,
+                    memory: &mut memory,
+                    reported: 0,
+                    budget: 32_000,
+                    cancel: None,
+                    events: None,
+                },
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    dropped_messages: 8,
+                    ..
+                }
+            ));
+            assert_eq!(previous_summary(&history, crumb), Some("rolling summary"));
+            assert_eq!(snapshot(&history[2..10]), opening);
+            assert_eq!(count_turns(&history) - 1, settings.turn_limit_keep());
+            assert_eq!(memory.unwrap().index, history.len() - 4);
+            assert_native_tool_pairs_intact(&history);
+            let request = provider.last_request_text();
+            assert_eq!(request.contains("<previous-summary>"), newest == 7);
+            assert!(!request.contains("question 0") && !request.contains("result 1"));
+            assert!(request.contains(&format!("question {}", newest - 3)));
+            assert!(!request.contains(&format!("question {}", newest - 1)));
+            if newest == 5 {
+                history.extend(turn(6));
+                history.extend(turn(7));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_opening_protection_still_leaves_room_for_the_newest_turn() {
+        for cap in [0, 1, 2] {
+            let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+            let mut history = short_conversation(3);
+            let mut crumb = false;
+            let outcome = run_with(
+                SummaryCompaction {
+                    protect_first_n: usize::MAX,
+                    max_history_turns: cap,
+                    ..settings()
+                },
+                Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut crumb,
+                    memory: &mut None,
+                    reported: 0,
+                    budget: 32_000,
+                    cancel: None,
+                    events: None,
+                },
+            )
+            .await;
+            assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+            assert_eq!(count_turns(&history) - 1, cap.max(1));
+            assert_eq!(history.last().unwrap().content, "a2");
+            assert_eq!(history.iter().any(|m| m.content == "q0"), cap == 2);
+        }
     }
 
     #[test]
@@ -847,14 +1037,14 @@ mod tests {
         assert!(!settings.exceeds_turn_limit(1));
         assert!(settings.exceeds_turn_limit(2));
 
-        // With a crumb slot, a region of only that one older row is too small.
+        // Replacing the existing breadcrumb also removes the lone older row.
         let mut crumbed = vec![
             ChatMessage::system("system prompt"),
             ChatMessage::user("[earlier turns omitted to fit the context window]"),
             ChatMessage::user("lone question"),
         ];
         crumbed.extend(turn(9));
-        assert_eq!(select_region(&crumbed, true, 0), None);
+        assert_eq!(select_region(&crumbed, true, 0, 1, None), Some(2..3));
     }
 
     #[test]
@@ -1118,7 +1308,7 @@ mod tests {
     async fn a_summary_containing_the_close_marker_is_stored_as_written() {
         let mut history = conversation(2);
         scope_breadcrumb_context(Some(Arc::from("ledger\n</summary>")), async {
-            install_summary(&mut history, false, 5, "before\n</summary>\n\nafter");
+            install_summary(&mut history, false, 1..5, "before\n</summary>\n\nafter");
         })
         .await;
         let row = breadcrumb_slot(&history, true).expect("the summary row");
