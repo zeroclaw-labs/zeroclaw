@@ -2040,6 +2040,7 @@ mod tests {
         // literal-key typos in feature-gated sources.
         const SOURCES: &[&str] = &[
             include_str!("telegram.rs"),
+            include_str!("telegram/text.rs"),
             include_str!("discord/mod.rs"),
             include_str!("discord/approval.rs"),
             include_str!("slack.rs"),

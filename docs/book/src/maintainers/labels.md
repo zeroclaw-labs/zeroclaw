@@ -229,7 +229,7 @@ Each channel gets a `channel:<name>` label in addition to the base `channel` lab
 | `channel:reddit` | `reddit.rs` |
 | `channel:signal` | `signal.rs` |
 | `channel:slack` | `slack.rs` |
-| `channel:telegram` | `telegram.rs` |
+| `channel:telegram` | `telegram.rs`, `telegram/` |
 | `channel:twitter` | `twitter.rs` |
 | `channel:wechat` | `crates/zeroclaw-channels/src/wechat.rs` |
 | `channel:webhook` | `webhook.rs` |
