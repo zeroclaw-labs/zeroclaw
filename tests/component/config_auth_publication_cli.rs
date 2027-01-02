@@ -12,10 +12,10 @@
 //! the config dir's ownership lock, the CLI saves the file directly and
 //! reports the edit as pending a reload, unless the policy it would leave
 //! there stops compiling. When the daemon binds a principal and refuses it
-//! the edit, or rejects the edit as invalid, nothing is saved. Edits outside
-//! those sections, and every edit made while no daemon serves the CLI's
-//! config dir, keep the direct save and today's output, and contact no
-//! daemon.
+//! the edit, or rejects the edit as invalid, nothing is saved. A `config set`
+//! of a live setting uses the same client. All other edits, and
+//! every edit made while no daemon serves the CLI's config dir, keep the
+//! direct save and today's output, and contact no daemon.
 //!
 //! The tests drive real CLI processes with a `zeroclaw daemon` on a private
 //! config dir and port, ownership locks, or a scripted same-account Unix
@@ -34,7 +34,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zeroclaw_api::jsonrpc::error_codes::{AUTH_REQUIRED, FORBIDDEN};
+use zeroclaw_api::jsonrpc::error_codes::{
+    AUTH_REQUIRED, FORBIDDEN, INTERNAL_ERROR, INVALID_PARAMS, SESSION_BUSY,
+};
 use zeroclaw_api::principal::PrincipalId;
 use zeroclaw_runtime::live_config_authority::ConfigOwnershipGuard;
 use zeroclaw_runtime::rpc::dispatch::RPC_PROTOCOL_VERSION;
@@ -99,6 +101,10 @@ admin = true
 
 [permission_profiles.reader]
 grants = {{ sessions = ["read"], config = ["read"] }}
+
+[permission_profiles.editor]
+grants = {{ config = ["read", "update"] }}
+config_write_paths = ["*"]
 
 [users.me]
 uid = {uid}
@@ -216,6 +222,10 @@ impl Daemon {
     }
 
     fn start_expecting(fixture: &Fixture, handshake: Handshake) -> Self {
+        Self::start_with_env(fixture, handshake, &[])
+    }
+
+    fn start_with_env(fixture: &Fixture, handshake: Handshake, env: &[(&str, &str)]) -> Self {
         // A file rather than a pipe: nothing drains a pipe while the test
         // runs, and a full one would stall the daemon mid-test.
         let log = fixture.path().join("daemon.log");
@@ -226,6 +236,7 @@ impl Daemon {
             .expect("create the daemon log");
         let stderr = stdout.try_clone().expect("share the daemon log");
         let child = zeroclaw_command(fixture.path())
+            .envs(env.iter().copied())
             .arg("--config-dir")
             .arg(fixture.path())
             .args(["daemon", "--host", "127.0.0.1", "--port"])
@@ -1086,6 +1097,463 @@ fn config_set_outside_authorization_never_contacts_the_daemon() {
         live["value"], "127.0.0.1",
         "the daemon's live config must be untouched: {live}"
     );
+}
+
+/// The four settings the running daemon takes from `config set` besides the
+/// authorization inputs, each with a value the fixture does not start with.
+const LIVE_SETTINGS: [(&str, &str); 4] = [
+    ("pacing.step_timeout_secs", "90"),
+    ("cost.daily_limit_usd", "17.5"),
+    ("cost.monthly_limit_usd", "220.5"),
+    ("runtime_profiles.default.max_history_messages", "7"),
+];
+
+/// The value at `path` in `config.toml`, as text.
+fn saved_value(fixture: &Fixture, path: &str) -> Option<String> {
+    toml_at(&fixture.config_toml(), path).map(|value| match value {
+        toml::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// A live setting reaches the running daemon without a reload, for a
+/// principal that holds the config grants and no other.
+#[test]
+fn config_set_of_a_live_setting_is_committed_by_the_daemon() {
+    let fixture = Fixture::new("editor");
+    let daemon = Daemon::start(&fixture);
+    let mut probe = daemon.probe();
+
+    for (path, value) in LIVE_SETTINGS {
+        let output = config_set_json(&fixture, path, value);
+        assert!(
+            output.status.success(),
+            "the daemon grants {path} to this principal\n{}",
+            describe(&output)
+        );
+        let envelope = stdout_json(&output);
+        assert_eq!(envelope["path"], path, "{envelope}");
+        assert_eq!(envelope["daemon"], json!({"applied": true}), "{envelope}");
+        assert_clean_stderr(&output);
+        let live = probe
+            .config_get(path)
+            .unwrap_or_else(|error| panic!("the editor profile reads config: {error}"));
+        assert_eq!(live["value"], value, "{path} must be live: {live}");
+        assert_eq!(
+            saved_value(&fixture, path).as_deref(),
+            Some(value),
+            "the daemon must have saved {path}:\n{}",
+            fixture.config_text()
+        );
+    }
+
+    let human = run_cli(
+        &fixture,
+        &[
+            "config",
+            "set",
+            "--no-interactive",
+            "cost.daily_limit_usd",
+            "18.5",
+        ],
+        None,
+    );
+    let notice = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human.status.success() && notice.contains("now has this value"),
+        "an applied setting prints its notice on stderr in human mode\n{}",
+        describe(&human)
+    );
+}
+
+/// A principal the daemon identified and refused an edit cannot make it
+/// through the file either.
+#[test]
+fn config_set_of_a_live_setting_refused_to_the_bound_principal_saves_nothing() {
+    let fixture = Fixture::new("reader");
+    let _daemon = Daemon::start(&fixture);
+    let before = fixture.config_text();
+
+    let output = config_set_json(&fixture, "cost.daily_limit_usd", "17.5");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("identified you and refused this edit"),
+        "an edit the daemon refused the bound principal must fail and say so\n{}",
+        describe(&output)
+    );
+    assert_eq!(fixture.config_text(), before, "nothing may be saved");
+}
+
+/// A daemon that binds this caller no principal says nothing about the edit,
+/// so the CLI saves the file and reports the setting as pending.
+#[test]
+fn config_set_of_a_live_setting_refused_at_the_handshake_is_saved_and_pending() {
+    let fixture = Fixture::unmapped("reader");
+    let _daemon = Daemon::start_expecting(&fixture, Handshake::Refuses(AUTH_REQUIRED));
+
+    let output = config_set_json(&fixture, "cost.daily_limit_usd", "17.5");
+    assert!(
+        output.status.success(),
+        "a setting the daemon was never sent is saved\n{}",
+        describe(&output)
+    );
+    let envelope = stdout_json(&output);
+    assert_eq!(
+        envelope["daemon"],
+        json!({"applied": false, "pending_reload": true, "reason": "refused"}),
+        "{envelope}"
+    );
+    assert_clean_stderr(&output);
+    assert_eq!(
+        saved_value(&fixture, "cost.daily_limit_usd").as_deref(),
+        Some("17.5")
+    );
+
+    let human = run_cli(
+        &fixture,
+        &[
+            "config",
+            "set",
+            "--no-interactive",
+            "cost.daily_limit_usd",
+            "18.5",
+        ],
+        None,
+    );
+    let notice = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human.status.success()
+            && notice.contains("has not confirmed the change")
+            && notice.contains("refused this caller")
+            && !notice.contains("authorization policy"),
+        "a pending setting reports the missing confirmation and reason\n{}",
+        describe(&human)
+    );
+    assert_eq!(
+        saved_value(&fixture, "cost.daily_limit_usd").as_deref(),
+        Some("18.5")
+    );
+}
+
+#[test]
+fn config_set_refuses_live_limits_owned_only_by_the_daemon_environment() {
+    let fixture = Fixture::new("admin");
+    fixture.write_config_text(&format!(
+        "{}\n[cost]\nenabled = true\ndaily_limit_usd = 12.0\nmonthly_limit_usd = 210.0\n",
+        fixture.config_text()
+    ));
+    let limits = [
+        ("cost.daily_limit_usd", 5.0, "17.5", 12.0),
+        ("cost.monthly_limit_usd", 120.0, "220.5", 210.0),
+    ];
+    let env = [
+        ("ZEROCLAW_cost__daily_limit_usd", "5"),
+        ("ZEROCLAW_cost__monthly_limit_usd", "120"),
+    ];
+    let read_limit = |probe: &mut RpcProbe, path: &str| {
+        probe.config_get(path).unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    {
+        let daemon = Daemon::start_with_env(&fixture, Handshake::BindsMe, &env);
+        let mut probe = daemon.probe();
+        let before = fixture.config_text();
+        let revision = |probe: &mut RpcProbe| {
+            probe.call("config/status", json!({})).unwrap()["application"]["published_revision"]
+                .clone()
+        };
+        let initial = revision(&mut probe);
+        assert!(!initial.is_null());
+        for (path, live, requested, _) in limits {
+            let output = config_set_json(&fixture, path, requested);
+            assert!(!output.status.success(), "{}", describe(&output));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(path),
+                "{}",
+                describe(&output)
+            );
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("config patch"));
+            assert_eq!(fixture.config_text(), before);
+            assert_eq!(revision(&mut probe), initial);
+            assert_eq!(read_limit(&mut probe, path), live);
+        }
+    }
+    // Restart with the same overrides, then without them. Neither restart
+    // should expose an edit that the CLI reported as refused.
+    for overridden in [true, false] {
+        let vars = if overridden { &env[..] } else { &[] };
+        let daemon = Daemon::start_with_env(&fixture, Handshake::BindsMe, vars);
+        let mut probe = daemon.probe();
+        for (path, live, _, stored) in limits {
+            assert_eq!(
+                read_limit(&mut probe, path),
+                if overridden { live } else { stored }
+            );
+        }
+    }
+}
+
+#[test]
+fn config_set_keeps_a_client_only_override_out_of_the_daemon() {
+    let fixture = Fixture::new("admin");
+    let daemon = Daemon::start(&fixture);
+    let mut probe = daemon.probe();
+    let path = "cost.daily_limit_usd";
+    let before = fixture.config_text();
+    let live = probe.config_get(path).unwrap();
+    let mut command = zeroclaw_command(fixture.path());
+    command.env("ZEROCLAW_cost__daily_limit_usd", "5");
+    let output = run(
+        command,
+        &["config", "set", "--no-interactive", path, "17.5", "--json"],
+        None,
+    );
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert_eq!(fixture.config_text(), before);
+    assert_eq!(probe.config_get(path).unwrap(), live);
+}
+
+#[test]
+fn config_set_matches_an_existing_dotted_runtime_profile_exactly() {
+    let fixture = Fixture::new("admin");
+    fixture.write_config_text(&format!(
+        "{}\n[runtime_profiles.slow]\nmax_history_messages = 11\n[runtime_profiles.\"slow.prod\"]\nmax_history_messages = 13\n",
+        fixture.config_text()
+    ));
+    let daemon = Daemon::start(&fixture);
+    let mut probe = daemon.probe();
+    let path = "runtime_profiles.slow.prod.max_history_messages";
+    let output = config_set_json(&fixture, path, "7");
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(stdout_json(&output)["daemon"]["applied"], true);
+    assert_eq!(probe.config_get(path).unwrap()["value"], "7");
+    assert_eq!(
+        probe
+            .config_get("runtime_profiles.slow.max_history_messages")
+            .unwrap()["value"],
+        "11"
+    );
+    let saved = fixture.config_toml();
+    assert_eq!(
+        saved["runtime_profiles"]["slow.prod"]["max_history_messages"].as_integer(),
+        Some(7)
+    );
+}
+
+#[test]
+fn config_set_refuses_env_owned_live_limits_offline() {
+    let fixture = Fixture::new("admin");
+    for (path, value) in LIVE_SETTINGS {
+        let before = fixture.config_text();
+        let mut command = zeroclaw_command(fixture.path());
+        command.env(format!("ZEROCLAW_{}", path.replace('.', "__")), "5");
+        let output = run(
+            command,
+            &["config", "set", "--no-interactive", path, value, "--json"],
+            None,
+        );
+        assert!(!output.status.success(), "{path}: {}", describe(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(path),
+            "{}",
+            describe(&output)
+        );
+        assert_eq!(fixture.config_text(), before);
+    }
+}
+
+#[test]
+fn config_set_of_a_live_setting_without_a_daemon_is_unchanged() {
+    let fixture = Fixture::new("admin");
+    for (path, value) in LIVE_SETTINGS {
+        let output = config_set_json(&fixture, path, value);
+        assert!(output.status.success(), "{path}\n{}", describe(&output));
+        assert_eq!(
+            stdout_json(&output),
+            json!({"path": path, "value": value}),
+            "with no daemon the envelope has no daemon member"
+        );
+        assert_clean_stderr(&output);
+        assert_eq!(saved_value(&fixture, path).as_deref(), Some(value));
+    }
+}
+
+/// Serve `listener` the way a daemon of this release, serving `config_file`
+/// as process `pid`, answers: `initialize` and `status` truthfully for that
+/// daemon, and any other request with `reply`. Returns every line received.
+fn answer_as_daemon(
+    listener: UnixListener,
+    pid: u32,
+    config_file: PathBuf,
+    reply: Value,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept the CLI");
+        if let Err(error) = stream.set_read_timeout(Some(RPC_TIMEOUT)) {
+            // Darwin can return EINVAL if the CLI already closed the
+            // rejected connection. Verify what it sent even in that race.
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            stream.set_nonblocking(true).unwrap();
+            let mut received = String::new();
+            (&stream)
+                .read_to_string(&mut received)
+                .expect("peer closed");
+            return received;
+        }
+        let mut writer = stream.try_clone().unwrap();
+        let mut received = String::new();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            received.push_str(&line);
+            received.push('\n');
+            let request: Value = serde_json::from_str(&line).expect("a JSON-RPC request");
+            let mut answer = match request["method"].as_str() {
+                Some("initialize") => json!({"result": {
+                    "protocol_version": RPC_PROTOCOL_VERSION,
+                    "server_version": env!("CARGO_PKG_VERSION"),
+                    "server_pid": pid,
+                }}),
+                Some("status") => json!({"result": {"config_file": config_file}}),
+                _ => reply.clone(),
+            };
+            answer["jsonrpc"] = json!("2.0");
+            answer["id"] = request["id"].clone();
+            if writeln!(writer, "{answer}").is_err() {
+                break;
+            }
+        }
+        received
+    })
+}
+
+/// Set `path` to `value` with `ZEROCLAW_SOCKET` naming a stand-in that
+/// repeats this release, `daemon_pid` and this configuration's path, and
+/// require that it was sent nothing. Returns the envelope.
+fn set_past_a_stand_in(fixture: &Fixture, daemon_pid: u32, path: &str, value: &str) -> Value {
+    let endpoint = fixture.path().join("stand-in.sock");
+    let _ = std::fs::remove_file(&endpoint);
+    let listener = UnixListener::bind(&endpoint).expect("bind the stand-in");
+    let stand_in = answer_as_daemon(
+        listener,
+        daemon_pid,
+        fixture.path().join("config.toml"),
+        json!({"result": {"prop": path, "set": true}}),
+    );
+    let output = run_cli_with_socket(
+        fixture,
+        &endpoint,
+        &["config", "set", "--no-interactive", path, value, "--json"],
+    );
+    // Ends the accept when the CLI never connected.
+    drop(UnixStream::connect(&endpoint));
+    let received = stand_in.join().expect("the stand-in ran");
+    assert!(
+        received.is_empty(),
+        "a process that is not this configuration's daemon was sent:\n{received}\n{}",
+        describe(&output)
+    );
+    assert!(
+        output.status.success(),
+        "an edit no daemon took is saved\n{}",
+        describe(&output)
+    );
+    assert_clean_stderr(&output);
+    stdout_json(&output)
+}
+
+/// A process can repeat the daemon's release, its pid and this
+/// configuration's path, but not the pid the kernel reports for its end of
+/// the socket, so it is sent nothing, whether or not the daemon runs.
+#[test]
+fn config_set_sends_a_live_setting_to_no_stand_in_for_the_daemon() {
+    let fixture = Fixture::new("admin");
+    let (path, value) = ("cost.daily_limit_usd", "17.5");
+    let envelope = set_past_a_stand_in(&fixture, std::process::id(), path, value);
+    assert_eq!(
+        envelope,
+        json!({"path": path, "value": value}),
+        "with no daemon the envelope has no daemon member"
+    );
+    assert_eq!(saved_value(&fixture, path).as_deref(), Some(value));
+
+    let daemon = Daemon::start(&fixture);
+    let value = "18.5";
+    let envelope = set_past_a_stand_in(&fixture, daemon.child.id(), path, value);
+    assert_eq!(
+        envelope["daemon"],
+        json!({"applied": false, "pending_reload": true, "reason": "other_daemon"}),
+        "{envelope}"
+    );
+    assert_eq!(saved_value(&fixture, path).as_deref(), Some(value));
+    let live = daemon
+        .probe()
+        .config_get(path)
+        .expect("read the live value");
+    assert_eq!(live["value"], "17.5", "the daemon was sent nothing: {live}");
+}
+
+/// Once the daemon has received the command, failure or an ambiguous
+/// reply must not cause a second write from the CLI.
+#[test]
+fn config_set_does_not_retry_rejected_or_unconfirmed_live_writes_locally() {
+    let path = "cost.daily_limit_usd";
+    let revision = json!({"epoch":"test","sequence":1});
+    for reply in [
+        json!({"error":{"code":INTERNAL_ERROR, "message":"write failed"}}),
+        json!({"error":{"code":SESSION_BUSY, "message":"busy"}}),
+        json!({"error":{"code":INVALID_PARAMS, "message":"invalid value"}}),
+        json!({"result":null}),
+        json!({"result":{"prop":path,"set":true}}),
+        json!({"result":{"prop":path,"set":true,"revision":null}}),
+        json!({"result":{"prop":path,"set":false,"revision":revision}}),
+        json!({"result":{"prop":"cost.monthly_limit_usd","set":true,"revision":revision}}),
+        json!({"result":{"prop":path,"set":true,"revision":revision,
+            "pre_existing_validation_error":"agents.other.model_provider"}}),
+    ] {
+        let fixture = Fixture::new("admin");
+        let before = fixture.config_text();
+        // This process serves the endpoint and the heartbeat names it, so
+        // the CLI takes it for the daemon.
+        std::fs::create_dir_all(fixture.data_dir()).unwrap();
+        std::fs::create_dir_all(fixture.path().join("state")).unwrap();
+        std::fs::write(
+            fixture.path().join("state/daemon_state.json"),
+            json!({
+                "pid": std::process::id(),
+                "written_at": chrono::Utc::now().to_rfc3339(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = answer_as_daemon(
+            UnixListener::bind(fixture.socket()).unwrap(),
+            std::process::id(),
+            fixture.path().join("config.toml"),
+            reply.clone(),
+        );
+        let output = config_set_json(&fixture, path, "17.5");
+        let received = daemon.join().expect("the scripted daemon ran");
+        assert!(received.contains("config/set"), "{}", describe(&output));
+        // This stand-in never writes. Even a confirmed reply must not
+        // cause the CLI to save the edit a second time.
+        assert_eq!(fixture.config_text(), before, "{reply}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if reply["result"]["pre_existing_validation_error"].is_string() {
+            assert!(output.status.success(), "{}", describe(&output));
+            assert_eq!(stdout_json(&output)["daemon"]["applied"], true);
+            assert!(stderr.contains("agents.other.model_provider"), "{stderr}");
+        } else {
+            assert!(!output.status.success(), "{reply}: {}", describe(&output));
+            if reply["error"]["code"] == INTERNAL_ERROR || reply.get("result").is_some() {
+                assert!(stderr.contains("zeroclaw config get"), "{stderr}");
+                assert!(!stderr.contains("nothing was saved"), "{stderr}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -948,7 +948,7 @@ fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
 }
 
 /// `envelope` with a `daemon` member saying what the running daemon did with
-/// an authorization edit, or unchanged when the daemon had no part in it.
+/// an edit it has to know about, or unchanged when the daemon had no part in it.
 #[cfg(feature = "agent-runtime")]
 fn with_daemon_member(
     mut envelope: serde_json::Value,
@@ -14137,6 +14137,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
+                if zeroclaw_config::live::is_live_limit(&config, &path)
+                    && config.prop_is_env_overridden(&path)
+                {
+                    anyhow::bail!(
+                        "{}",
+                        ta(
+                            "cli-config-live-env-owned",
+                            &[("path", &path)],
+                            "An environment variable sets {$path}. Nothing was saved.",
+                        )
+                    );
+                }
                 let pre_existing = config.set_prop_persistent_validated(&path, &selected_value)?;
                 // An offline agent route already holds the configuration's
                 // ownership lock, which no daemon can hold meanwhile.
@@ -14170,12 +14182,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .collect();
                 Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
                 publication.report(json);
-                if let Some(warning) = pre_existing {
+                let warning = match &publication {
+                    config_publication::Publication::Applied(_, Some(warning)) => {
+                        Some(warning.clone())
+                    }
+                    _ => pre_existing.map(|warning| warning.to_string()),
+                };
+                if let Some(warning) = warning {
                     eprintln!(
                         "{}",
                         ta(
                             "cli-config-pre-existing-validation-warning",
-                            &[("error", &warning.to_string())],
+                            &[("error", &warning)],
                             "warning: config still has a pre-existing validation error: {$error}",
                         )
                     );

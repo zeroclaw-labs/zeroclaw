@@ -32,6 +32,21 @@ use uuid::Uuid;
 
 use crate::schema::Config;
 
+/// Single-property limits the supervised CLI can publish to running consumers.
+/// The RPC writer and CLI must agree on which environment overrides to protect.
+pub fn is_live_limit(config: &Config, path: &str) -> bool {
+    matches!(
+        path,
+        "pacing.step_timeout_secs" | "cost.daily_limit_usd" | "cost.monthly_limit_usd"
+    ) || path
+        .strip_prefix("runtime_profiles.")
+        .and_then(|rest| rest.strip_suffix(".max_history_messages"))
+        .is_some_and(|alias| {
+            !alias.is_empty()
+                && (!alias.contains('.') || config.runtime_profiles.contains_key(alias))
+        })
+}
+
 /// Opaque identity of one authority generation's publication domain.
 ///
 /// Random (UUID v4) and deliberately unordered: two epochs are either

@@ -20,7 +20,8 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Generated reference | `cargo mdbook refs` / `markdown-schema` | `docs/book/src/reference/config.md` at build time | Documentation only |
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
-| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
+| Disk-only CLI config writes | Config and alias writes outside the daemon-routed paths below | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
+| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention and daily or monthly cost limits | Daemon RPC while running; `save_dirty()` when no daemon runs or it did not take the edit | Each consumer uses the published value at its next applicable boundary. An edit the daemon did not take is reported as pending until the next load/reload |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -30,6 +31,50 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 Do not hand-edit the generated config reference. If a field, enum, alias
 section, secret marker, or description is wrong there, fix the schema or the
 generator and regenerate the reference.
+
+## Changing running settings from the CLI
+
+With the supervised daemon running, use one `zeroclaw config set` command
+per setting. For example, `zeroclaw config set pacing.step_timeout_secs 90`
+sets a 90-second limit for non-streaming inference steps starting with
+the next structured agent turn. An active turn keeps its original pacing.
+Provider streams use their own timeout policy.
+
+| Setting | When it takes effect |
+| --- | --- |
+| `pacing.step_timeout_secs` | The next structured turn reads this limit for non-streaming inference. It does not set a deadline for streams. |
+| `runtime_profiles.<alias>.max_history_messages` | When a structured agent using that profile next trims its history, including at turn completion. Lowering the limit can discard earlier turns. |
+| `cost.daily_limit_usd` and `cost.monthly_limit_usd` | At the next budget check by an existing cost tracker. The edit preserves recorded usage and does not enable tracking. |
+
+The CLI hands these edits over the way it hands over
+[authorization edits](../security/authentication.md#when-authorization-edits-take-effect):
+it sends nothing until it has checked that the process at the endpoint is
+this configuration's daemon. The daemon then saves the value and publishes a
+revision. When no daemon runs, the CLI saves `config.toml` as it does for any
+other setting.
+
+If an environment variable controls the setting in the CLI or the running
+daemon, the command refuses the edit. Change the environment and restart
+the affected process. This keeps a temporary value from being reported
+as a permanent change.
+
+If the CLI cannot connect to or verify the daemon, it saves the file and
+reports a pending reload. This includes mismatched versions and a refused
+handshake before a caller is identified. The Unix file observer may still
+apply an eligible step timeout independently. Check RPC `config/get` to
+see the current value.
+
+The command fails and saves nothing when the daemon rejects the value, or
+identifies the caller and refuses it the edit. An internal error, missing
+acknowledgement or lost reply leaves the outcome uncertain. The command
+fails without retrying the write and names the property to check.
+
+With `--json`, the outcome is in the `daemon` member described for
+authorization edits. For these settings `applied` means that the daemon has
+the value. Individual consumers may apply it later.
+
+Other consumers may still report a queued reload. Batch edits and direct file
+changes keep their existing reload behavior.
 
 ## Setup guidance
 
@@ -154,12 +199,12 @@ for connection revalidation and the separate pairing-token revocation boundary.
 
 The reload banner still tells the operator that channels, providers, scheduler,
 or other daemon-owned components may be running from the previous subsystem
-instance. Direct file edits, and CLI writes outside daemon-routed agent-alias
-paths, do not use that in-process publication
-path: they take effect at the next load, reload, or restart. These disk-only CLI
-writes do not trigger a daemon reload after saving. With `agent-runtime`, supported
-agent-alias mutations use the running daemon's RPC; agent-targeting
-`config patch` refuses while the daemon owns config.
+instance. With `agent-runtime`, supported agent-alias mutations and the
+[running settings](#changing-running-settings-from-the-cli) use the daemon's
+RPC. Agent-targeting `config patch` refuses while the daemon owns config.
+Other disk-only writes take effect on the next load, reload or restart unless
+the Unix observer described below can adopt them. Saving them does not
+trigger a daemon reload.
 
 Authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
 `security.trust_daemon_uid`) are the exception: this configuration's running
