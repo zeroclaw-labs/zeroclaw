@@ -458,9 +458,29 @@ impl Tool for ShellTool {
         // environment has been rebuilt.
         let builder_env = command_env_snapshot(&cmd);
 
+        // Join the memory cgroup before a sandbox restrict hook. Landlock and
+        // similar backends deny opening cgroup.procs after they confine the child.
+        let memory_ceiling =
+            super::memory_ceiling::MemoryCeiling::prepare(self.security.shell_max_memory_mb)
+                .map_err(|error| {
+                    anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                        "tool-shell-memory-prepare-failed",
+                        &[("error", &error.to_string())],
+                    ))
+                })?;
+        if let Some(ceiling) = memory_ceiling.as_ref() {
+            ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
+                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-memory-prepare-failed",
+                    &[("error", &error.to_string())],
+                ))
+            })?;
+        }
+
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
+        let program_before_wrap = cmd.as_std().get_program().to_os_string();
         self.sandbox
             .wrap_shell_command(cmd.as_std_mut(), self.runtime.shell_program())
             .map_err(|e| {
@@ -473,6 +493,20 @@ impl Tool for ShellTool {
                 );
                 anyhow::Error::msg(format!("Sandbox error: {e}"))
             })?;
+        // Bubblewrap, Firejail, and other launchers replace the command and
+        // drop the earlier join hook. Reattach on the command that will spawn.
+        // Landlock keeps the same program, so its restrict hook stays after
+        // the original join.
+        if cmd.as_std().get_program() != program_before_wrap.as_os_str()
+            && let Some(ceiling) = memory_ceiling.as_ref()
+        {
+            ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
+                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-memory-prepare-failed",
+                    &[("error", &error.to_string())],
+                ))
+            })?;
+        }
 
         cmd.env_clear();
         apply_allowed_shell_env_vars(&mut cmd, &self.security);
@@ -563,6 +597,7 @@ impl Tool for ShellTool {
                 self.timeout_secs,
                 self.security.shell_max_memory_mb,
                 Some((command, target.dialect)),
+                memory_ceiling,
             )
             .await
         };
@@ -590,7 +625,7 @@ pub async fn run_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
 ) -> ToolResult {
-    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
+    capture_shell_command(cmd, timeout_secs, memory_mb, None, None).await
 }
 
 /// Runner counts for SOP bindings. Never infer command success from output.
@@ -643,10 +678,15 @@ async fn capture_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
     command: Option<(&str, ShellDialect)>,
+    prepared_ceiling: Option<super::memory_ceiling::MemoryCeiling>,
 ) -> ToolResult {
     prepare_shell_command(&mut cmd);
 
-    let mut child = match super::subprocess_memory::ManagedChild::spawn(cmd, memory_mb) {
+    let mut child = match super::subprocess_memory::ManagedChild::spawn_prepared(
+        cmd,
+        memory_mb,
+        prepared_ceiling,
+    ) {
         Ok(child) => child,
         Err(error) => {
             return ToolResult {
@@ -675,11 +715,24 @@ async fn capture_shell_command(
                 tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
             return completed_shell_result(status, stdout_capture, stderr_capture, command);
         }
-        Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
+        Ok(Err(error)) => {
+            let reaped = error.root_already_reaped();
+            let message = super::runtime_command_error::format_memory_wait_error(&error);
+            if reaped {
+                // The root is already reaped, so the saved process-group id may
+                // already belong to an unrelated group.
+                #[cfg(unix)]
+                group_guard.disarm();
+                let (stdout_capture, stderr_capture) =
+                    tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+                return partial_shell_result(message, stdout_capture, stderr_capture);
+            }
+            message
+        }
         Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
     };
-    // Kill the still-owned group before reaping its leader. The Windows child
-    // wrapper terminates its owned Job Object through start_kill.
+    // Kill the still-owned group before reaping its leader. On Windows,
+    // start_kill closes the command's kill-on-close Job Object.
     #[cfg(unix)]
     drop(group_guard);
     let _ = child.start_kill();
@@ -1281,6 +1334,7 @@ mod tests {
             10,
             0,
             Some(("python -m unittest discover", ShellDialect::Posix)),
+            None,
         )
         .await;
         assert!(result.success);
@@ -1302,7 +1356,8 @@ mod tests {
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
+        let result =
+            capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix)), None).await;
         assert!(result.success);
         assert_eq!(
             result.output.data().unwrap()["verification"]["status"],
@@ -1408,6 +1463,7 @@ mod tests {
                 10,
                 0,
                 Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
+                None,
             )
             .await;
             assert_eq!(result.success, verified);
@@ -1562,7 +1618,7 @@ mod tests {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", "echo '2 passed in 0.12s'"]);
             let result =
-                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
+                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix)), None).await;
             assert!(result.success);
             assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
             let wire = serde_json::to_value(&result.output).unwrap();
@@ -1583,9 +1639,14 @@ mod tests {
             "-c",
             "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
         ]);
-        let result =
-            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
-                .await;
+        let result = capture_shell_command(
+            cmd,
+            10,
+            0,
+            Some(("python -m pytest", ShellDialect::Posix)),
+            None,
+        )
+        .await;
         assert!(!result.success);
         assert!(result.output.is_empty());
         assert!(result.error.unwrap().contains("1 failed, 2 passed"));
@@ -1707,9 +1768,252 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "resident");
+        #[cfg(windows)]
+        let result = {
+            // Exercise the real port and live wait without depending on Windows
+            // delivering a best-effort packet for a particular allocation.
+            command.env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "lingering");
+            let ceiling = super::super::memory_ceiling::MemoryCeiling::prepare(128)
+                .unwrap()
+                .unwrap();
+            ceiling.post_windows_limit();
+            capture_shell_command(command, 10, 128, None, Some(ceiling)).await
+        };
+        #[cfg(not(windows))]
         let result = run_shell_command(command, 10, 128).await;
         assert!(!result.success);
-        assert!(result.error.unwrap().contains("resident-memory threshold"));
+        let error = result.error.unwrap();
+        #[cfg(target_os = "linux")]
+        if error.contains("cgroup v2 memory delegation required") {
+            return;
+        }
+        assert!(
+            error.contains("128") && error.contains("memory limit"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn limited_native_shell(workspace: &std::path::Path) -> ShellTool {
+        let security = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.to_owned(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            shell_max_memory_mb: 128,
+            ..SecurityPolicy::default()
+        };
+        ShellTool::new(
+            Arc::new(security),
+            Arc::new(crate::platform::NativeRuntime::new()),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_memory_requires_delegation_before_payload() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tool = limited_native_shell(workspace.path());
+        let result = tool
+            .execute(json!({"command":"echo started > marker"}))
+            .await;
+        let marker = workspace.path().join("marker");
+        match result {
+            Err(error) => {
+                eprintln!("{error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required")
+                );
+                assert!(!marker.exists(), "payload ran before setup failed");
+            }
+            Ok(result) => {
+                assert!(result.success, "{:?}", result.error);
+                assert!(marker.exists());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    #[ignore = "run under systemd-run -p Delegate=yes as the sole service process"]
+    async fn delegated_shell_memory_limits_burst_but_allows_reservation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let workspace = tempfile::tempdir().unwrap();
+        let tool = limited_native_shell(workspace.path());
+        symlink(
+            std::env::current_exe().unwrap(),
+            workspace.path().join("fixture"),
+        )
+        .unwrap();
+        let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let service = membership
+            .lines()
+            .find(|l| l.starts_with("0::"))
+            .unwrap()
+            .split("/zeroclaw-daemon-")
+            .next()
+            .unwrap()
+            .trim_end_matches('/');
+        for case in ["virtual", "burst"] {
+            let script = workspace.path().join(case);
+            std::fs::write(&script, format!(
+                "#!/bin/sh\ncat /proc/self/cgroup\nexport ZEROCLAW_RESIDENT_MEMORY_FIXTURE={case}\nexec ./fixture --exact tools::subprocess_memory::tests::memory_fixture --nocapture --test-threads=1\n"
+            )).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = tool
+                .execute(json!({"command":format!("./{case}")}))
+                .await
+                .unwrap();
+            eprintln!("{case}: {} {:?}", result.output.as_str(), result.error);
+            assert!(
+                result
+                    .output
+                    .as_str()
+                    .contains(&format!("{service}/zeroclaw-shell-"))
+            );
+            assert!(result.output.as_str().contains("MEMORY_FIXTURE_READY"));
+            if case == "virtual" {
+                assert!(result.success);
+            } else {
+                assert!(!result.success);
+                assert!(result.error.unwrap().contains("memory limit"));
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox-landlock"))]
+    #[tokio::test]
+    async fn landlock_shell_starts_when_memory_limit_is_set() {
+        use crate::platform::NativeRuntime;
+        use crate::security::landlock::LandlockSandbox;
+        use crate::security::traits::Sandbox;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox = match LandlockSandbox::with_workspace(Some(workspace.path().to_path_buf())) {
+            Ok(sandbox) if sandbox.is_available() => sandbox,
+            _ => return,
+        };
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["echo".into()],
+            shell_max_memory_mb: 128,
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new_with_sandbox(
+            security,
+            Arc::new(NativeRuntime::new()),
+            Arc::new(sandbox),
+        );
+        let result = match tool
+            .execute(json!({"command": "echo landlock-memory"}))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required"),
+                    "{error}"
+                );
+                return;
+            }
+        };
+        assert!(
+            result.success,
+            "landlock command failed to start under a memory limit: {:?}",
+            result.error
+        );
+        assert!(result.output.as_str().contains("landlock-memory"));
+    }
+
+    /// Bubblewrap and Firejail replace the command after the shell tool builds
+    /// it. The memory ceiling has to be joined on that final command, or the
+    /// child stays outside `memory.max`.
+    #[cfg(target_os = "linux")]
+    struct ReplacingSandbox {
+        launcher: std::path::PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Sandbox for ReplacingSandbox {
+        fn wrap_command(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+            let mut wrapped = std::process::Command::new(&self.launcher);
+            wrapped.arg(cmd.get_program()).args(cmd.get_args());
+            if let Some(dir) = cmd.get_current_dir() {
+                wrapped.current_dir(dir);
+            }
+            *cmd = wrapped;
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn name(&self) -> &str {
+            "replacing-test"
+        }
+
+        fn description(&self) -> &str {
+            "replaces the command the way Bubblewrap and Firejail do"
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn replacing_sandbox_keeps_linux_memory_ceiling() {
+        use crate::platform::NativeRuntime;
+
+        let Ok(launcher) = zeroclaw_config::platform::resolve_executable(OsStr::new("env")) else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let printer = workspace.path().join("print-cgroup");
+        std::fs::write(&printer, "#!/bin/sh\ncat /proc/self/cgroup\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let security = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            shell_max_memory_mb: 128,
+            sandbox_enabled: Some(true),
+            ..SecurityPolicy::default()
+        };
+        let tool = ShellTool::new_with_sandbox(
+            Arc::new(security),
+            Arc::new(NativeRuntime::new()),
+            Arc::new(ReplacingSandbox { launcher }),
+        );
+        let result = match tool.execute(json!({"command": "./print-cgroup"})).await {
+            Ok(result) => result,
+            Err(error) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cgroup v2 memory delegation required"),
+                    "{error}"
+                );
+                return;
+            }
+        };
+        assert!(
+            result.success,
+            "replacing sandbox command failed under a memory limit: {:?}",
+            result.error
+        );
+        assert!(
+            result.output.as_str().contains("zeroclaw-shell-"),
+            "replacing sandbox dropped the memory cgroup join: {}",
+            result.output.as_str()
+        );
     }
 
     #[tokio::test]

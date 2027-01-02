@@ -2338,6 +2338,13 @@ async fn run_job_command_with_runtime_and_timeout(
         );
     }
 
+    // Cron spawns directly, outside the shell tool's memory guard. A prior
+    // approval cannot waive the owning agent's current runtime profile.
+    if security.shell_max_memory_mb != 0 && runtime.name() == "native" {
+        let reason = crate::i18n::get_required_cli_string("cron-shell-memory-unsupported");
+        return (false, format!("blocked by security policy: {reason}"));
+    }
+
     // Unified command validation: allowlist + risk + path checks in one call.
     // Jobs created via the validated helpers were already checked at creation
     // time, but we re-validate at execution time to catch policy changes and
@@ -3552,6 +3559,27 @@ mod tests {
         assert!(!success);
         assert!(output.contains("blocked by security policy"));
         assert!(output.contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn run_job_command_refuses_native_shell_with_profile_memory_limit() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let job = test_job("echo should-not-run");
+        let profile = config.runtime_profiles.get_mut(TEST_AGENT).unwrap();
+        profile.shell_max_memory_mb = 128;
+        profile.max_actions_per_hour = 1;
+        let security = test_security(&config);
+        let runtime = crate::platform::NativeRuntime::new();
+        let reason = crate::i18n::get_required_cli_string("cron-shell-memory-unsupported");
+
+        for approved in [false, true] {
+            let (success, output) =
+                run_job_command_with_runtime(&config, &runtime, &security, &job, approved).await;
+            assert!(!success);
+            assert_eq!(output, format!("blocked by security policy: {reason}"));
+            assert!(!security.is_rate_limited(), "refusal spent the only action");
+        }
     }
 
     #[tokio::test]

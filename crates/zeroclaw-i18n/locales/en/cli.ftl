@@ -2121,6 +2121,7 @@ rpc-auth-first-call-initialize = First call must be 'initialize'
 rpc-auth-revalidation-due = Credential revalidation due: re-initialize to revalidate
 rpc-auth-pairing-revoked = Pairing token revoked: re-pair and re-initialize
 
+cron-shell-memory-unsupported = Native cron shell jobs cannot enforce the owning agent's shell_max_memory_mb limit. The command was not started.
 cron-agent-job-failed = The scheduled task could not be completed. Please try again or ask an administrator to check the logs.
 
 # Principal-owned delegation
@@ -2150,8 +2151,9 @@ rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restr
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
 tool-shell-memory-unsupported = The shell memory watchdog requires a native Linux, macOS, or Windows command without a Docker sandbox. Use the container runtime's memory limit for containers.
-tool-shell-memory-exceeded = Command exceeded its { $limit } MiB resident-memory threshold (observed { $rss } MiB) and was stopped.
+tool-shell-memory-exceeded = Command stopped by its { $limit } MiB memory limit (observed { $rss } MiB).
 tool-shell-memory-unavailable = Command stopped because resident-memory monitoring failed: { $error }
+tool-shell-memory-prepare-failed = Failed to prepare memory limit: { $error }
 skill-http-request-timeout = HTTP request timed out
 sop-store-busy = SOP storage is busy or unavailable; retry the request.
 sop-store-nonblocking-unavailable = SOP storage cannot provide immediate access; this request was refused.
