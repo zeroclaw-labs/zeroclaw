@@ -50,7 +50,9 @@ class SigningTest(unittest.TestCase):
                 self.assertEqual(plist, {"com.apple.security.cs.allow-unsigned-executable-memory": True})
             binary.write_bytes(b"signed")
         if args[:2] == ("codesign", "--verify"):
-            self.assertIn(self.env["APPLE_TEAM_ID"], args[args.index("-R") + 1])
+            requirement = args[args.index("-R") + 1]
+            self.assertTrue(requirement.startswith("=anchor apple generic and "))
+            self.assertIn(self.env["APPLE_TEAM_ID"], requirement)
             self.assertEqual(args[-1].read_bytes(), b"signed")
         if args[:2] == ("security", "import"):
             self.assertEqual(args[args.index("-P") + 1], "")

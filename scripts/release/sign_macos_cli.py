@@ -49,8 +49,9 @@ def sign(directory, tmp, credentials):
             "com.apple.security.cs.allow-unsigned-executable-memory": True,
         }))
         team = credentials["APPLE_TEAM_ID"]
+        # codesign -R treats a requirement without a leading "=" as a file path.
         requirement = (
-            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+            "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
             "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
             f'and certificate leaf[subject.OU] = "{team}"'
         )
