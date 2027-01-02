@@ -7,11 +7,11 @@
 //! a Discord ops channel where a maintainer approves it through the normal HTTP/WS/
 //! tool surfaces (which already route back through the broker + chokepoint).
 //!
-//! Layering: this lives in `zeroclaw-runtime` because it needs only
-//! [`zeroclaw_api::channel::Channel`] (a runtime dependency already), never the
+//! Layering: this lives in `zeroclaw-sop` because it needs only
+//! [`zeroclaw_api::channel::Channel`] (a dependency already), never the
 //! `zeroclaw-channels` implementations. The DAEMON builds the concrete channel map
 //! (via `zeroclaw_channels::orchestrator::build_channel_map`) and injects it here, so
-//! there is no runtime -> channels layering inversion.
+//! there is no sop -> channels layering inversion.
 //!
 //! Delivery is best-effort and fire-and-forget: [`ApprovalRouteAdapter::deliver`] is
 //! a SYNC call made under the engine `Mutex` (on park, and on the maintenance-tick

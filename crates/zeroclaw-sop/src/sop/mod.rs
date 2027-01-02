@@ -35,7 +35,7 @@ mod session_prompt_turn_tests;
 #[cfg(test)]
 mod turn_reassembly_tests;
 
-pub(crate) use port::default_sop_runtime_port;
+pub use port::default_sop_runtime_port;
 pub use tools::{sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop};
 
 pub use approval::ApprovalDecision;
@@ -292,7 +292,7 @@ pub fn resolve_sops_dir(install_root: &Path, config_dir: Option<&str>) -> PathBu
 
 /// Resolve `<sops_dir>/<name>`, accepting only a single normal path
 /// component so caller-controlled names cannot escape the SOP root.
-pub(crate) fn resolve_sop_dir(sops_dir: &Path, name: &str) -> Result<PathBuf> {
+pub fn resolve_sop_dir(sops_dir: &Path, name: &str) -> Result<PathBuf> {
     let mut components = Path::new(name).components();
     let single_normal = matches!(
         (components.next(), components.next()),

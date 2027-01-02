@@ -8384,9 +8384,9 @@
       "result": {
         "name": "result",
         "schema": {
-          "description": "`Sop`, defined in `zeroclaw-runtime`; no schema is exported yet."
+          "description": "`Sop`, defined in `zeroclaw-sop`; no schema is exported yet."
         },
-        "x-zeroclaw-owner": "zeroclaw-runtime",
+        "x-zeroclaw-owner": "zeroclaw-sop",
         "x-zeroclaw-shape": "external"
       },
       "x-zeroclaw-authorization": {
@@ -8501,9 +8501,9 @@
       "result": {
         "name": "result",
         "schema": {
-          "description": "`RunOverlay`, defined in `zeroclaw-runtime`; no schema is exported yet."
+          "description": "`RunOverlay`, defined in `zeroclaw-sop`; no schema is exported yet."
         },
-        "x-zeroclaw-owner": "zeroclaw-runtime",
+        "x-zeroclaw-owner": "zeroclaw-sop",
         "x-zeroclaw-shape": "external"
       },
       "x-zeroclaw-authorization": {
@@ -8638,9 +8638,9 @@
       "result": {
         "name": "result",
         "schema": {
-          "description": "`RunOverlay`, defined in `zeroclaw-runtime`; no schema is exported yet."
+          "description": "`RunOverlay`, defined in `zeroclaw-sop`; no schema is exported yet."
         },
-        "x-zeroclaw-owner": "zeroclaw-runtime",
+        "x-zeroclaw-owner": "zeroclaw-sop",
         "x-zeroclaw-shape": "external"
       },
       "x-zeroclaw-authorization": {
@@ -8704,9 +8704,9 @@
       "result": {
         "name": "result",
         "schema": {
-          "description": "`TriggerSourceRegistry`, defined in `zeroclaw-runtime`; no schema is exported yet."
+          "description": "`TriggerSourceRegistry`, defined in `zeroclaw-sop`; no schema is exported yet."
         },
-        "x-zeroclaw-owner": "zeroclaw-runtime",
+        "x-zeroclaw-owner": "zeroclaw-sop",
         "x-zeroclaw-shape": "external"
       },
       "x-zeroclaw-authorization": {

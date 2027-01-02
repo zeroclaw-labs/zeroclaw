@@ -78,7 +78,7 @@ For background-work changes, answer these before reviewer sign-off:
 ## Source pointers
 
 - Cron scheduler and persistence: `crates/zeroclaw-runtime/src/cron/scheduler.rs`, `crates/zeroclaw-runtime/src/cron/store.rs`
-- SOP engine and run stores: `crates/zeroclaw-runtime/src/sop/engine.rs`, `crates/zeroclaw-runtime/src/sop/store/`
+- SOP engine and run stores: `crates/zeroclaw-sop/src/sop/engine.rs`, `crates/zeroclaw-sop/src/sop/store/`
 - Delegation and subagent behavior: [Delegation & SubAgents](../agents/delegation.md), `crates/zeroclaw-runtime/src/tools/delegate.rs`, `crates/zeroclaw-runtime/src/tools/spawn_subagent.rs`, `crates/zeroclaw-runtime/src/subagent/mod.rs`
 - Durable task control plane and recovery: `crates/zeroclaw-runtime/src/control_plane/`
 - Goal-mode decision: [ADR-008](./decisions/ADR-008-goal-mode-control-plane-and-usage-accounting.md)

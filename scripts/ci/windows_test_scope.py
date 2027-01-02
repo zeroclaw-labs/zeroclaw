@@ -33,6 +33,7 @@ PLUGIN_HOST_PATH_PREFIXES = (
     "crates/zeroclaw-kernel/",
     "crates/zeroclaw-runtime/",
     "crates/zeroclaw-skills/",
+    "crates/zeroclaw-sop/",
     "crates/zeroclaw-config/",
     "wit/",
 )

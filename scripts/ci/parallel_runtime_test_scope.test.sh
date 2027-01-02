@@ -46,6 +46,8 @@ expect_skip() {
 
 expect_run "kernel source" "all" \
     "crates/zeroclaw-kernel/src/agent/loop_.rs"
+expect_run "SOP source" "all" \
+    "crates/zeroclaw-sop/src/sop/engine.rs"
 expect_run "channel source" "channels" \
     "crates/zeroclaw-channels/src/orchestrator/mod.rs"
 expect_run "workspace manifest" "all" "Cargo.toml"
@@ -116,6 +118,8 @@ PATH="${mock_dir}:$PATH" \
 expect_cargo_log "default scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib --no-run' \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-sop --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-sop --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-skills --lib --no-run' \
@@ -133,6 +137,8 @@ PATH="${mock_dir}:$PATH" \
 expect_cargo_log "empty scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib --no-run' \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-sop --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-sop --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-skills --lib --no-run' \

@@ -63,7 +63,8 @@ This table is the official record of each crate's tier.
 | Reads and saves [settings](../architecture/config-lifecycle.md) | `zeroclaw-config` | Beta | Stable at v0.8.0 |
 | [Serves the web dashboard](../gateway/web-dashboard.md) and gateway | `zeroclaw-gateway` | Experimental | Separate binary at v0.9.0 |
 | [Provides the terminal interface](../zerocode/overview.md) | `zerocode` | Experimental | |
-| Runs [scheduled jobs](../agents/scheduled-jobs.md) and [SOPs](../sop/index.md) | `zeroclaw-runtime` | Experimental | |
+| Runs [scheduled jobs](../agents/scheduled-jobs.md) | `zeroclaw-runtime` | Experimental | |
+| Runs [SOPs](../sop/index.md): loading, the run engine, approvals, triggers, and agent-facing SOP tools | `zeroclaw-sop` | Experimental | |
 | [Runs plugins](../plugins/index.md) | `zeroclaw-plugins` | Experimental | |
 | [Connects to hardware](../hardware/index.md) | `zeroclaw-hardware` | Experimental | |
 | Tracks activity, usage and [cost](../ops/cost-tracking.md) | `zeroclaw-observability` | Not assigned | |
@@ -117,7 +118,7 @@ To judge a feature, look up its crates in [Crate tiers](#crate-tiers). The first
 | Long-term memory | [SQLite, Markdown, PostgreSQL, MariaDB, Qdrant](../architecture/decisions/ADR-005-pluggable-memory-backends.md) | `zeroclaw-memory`, `zeroclaw-tools`, `zeroclaw-kernel` |
 | Skills | [Skills and skill bundles](../tools/skills.md) | `zeroclaw-runtime`, `zeroclaw-kernel`, `zeroclaw-gateway`, `zerocode`, `zeroclaw-channels` |
 | Scheduled jobs | [`cron_*`](../agents/scheduled-jobs.md) | `zeroclaw-runtime`, `zeroclaw-gateway`, `zerocode` |
-| SOPs | [Standard operating procedures](../sop/index.md) | `zeroclaw-runtime`, `zeroclaw-gateway`, `zeroclaw-kernel`, `zerocode`, `zeroclaw-channels`, `zeroclaw-sop-graph` |
+| SOPs | [Standard operating procedures](../sop/index.md) | `zeroclaw-sop`, `zeroclaw-runtime`, `zeroclaw-gateway`, `zeroclaw-kernel`, `zerocode`, `zeroclaw-channels`, `zeroclaw-sop-graph` |
 | Web dashboard and HTTP API | [Dashboard](../gateway/web-dashboard.md), [API](../gateway/api.md) | `zeroclaw-gateway` |
 | Terminal interface | [ZeroCode](../zerocode/overview.md) | `zerocode`, `zeroclaw-runtime`, `zeroclaw-rpc-proto` |
 | Plugins | [Tool, channel and memory plugins](../plugins/index.md) | `zeroclaw-plugins`, `zeroclaw-kernel`, `zeroclaw-gateway` |

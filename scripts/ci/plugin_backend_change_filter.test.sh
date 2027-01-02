@@ -40,6 +40,8 @@ expect "runtime elsewhere" "true" \
     "crates/zeroclaw-runtime/src/tools/mod.rs"
 expect "skills crate source" "true" \
     "crates/zeroclaw-skills/src/suggestions.rs"
+expect "SOP crate the runtime builds on" "true" \
+    "crates/zeroclaw-sop/src/sop/engine.rs"
 
 # Config-only changes must run the backend job: zeroclaw-config owns the
 # operator-facing plugin config surface that zeroclaw-plugins compiles
